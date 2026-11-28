@@ -1,0 +1,599 @@
+<!doctype html>
+<html lang="en-GB"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex,nofollow,noarchive,nosnippet">
+<meta name="referrer" content="no-referrer">
+<title>DDIA 7: Sharding</title>
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/book-digest/style.css">
+<script>
+(function(){var d=document.documentElement,q=location.search,m=null;
+try{if(/[?&]kindle=1/.test(q)){localStorage.setItem('kmode','1');document.cookie='kmode=1;path=/book-digest;max-age=31536000';}
+else if(/[?&]kindle=0/.test(q)){localStorage.setItem('kmode','0');document.cookie='kmode=0;path=/book-digest;max-age=31536000';}}catch(e){}
+try{m=localStorage.getItem('kmode');}catch(e){}
+if(m===null){var c=document.cookie.match(/(?:^|; )kmode=(\d)/);if(c)m=c[1];}
+if(/[?&]kindle=1/.test(q))m='1';else if(/[?&]kindle=0/.test(q))m='0';
+if(m==='1'||(m!=='0'&&/Kindle|Silk|KF[A-Z]{2,}|Kobo/i.test(navigator.userAgent)))d.className+=' k';})();
+</script></head><body>
+<div class="top"><a class="btn" href="/book-digest/">&#9776; Index</a><a class="btn" href="/book-digest/designing-data-intensive-applications/">Contents</a><span class="ttl">Designing Data Intensive Applications</span><span class="sp"></span><a class="btn" href="/book-digest/designing-data-intensive-applications/ddia-06-replication/" aria-label="Previous">&lsaquo; Prev</a><a class="btn" href="/book-digest/designing-data-intensive-applications/ddia-08-transactions/" aria-label="Next">Next &rsaquo;</a><a class="btn" id="kt" href="?kindle=1" title="Page-turning view for e-readers">Kindle</a></div>
+<main>
+<h1 id="ddia-7-sharding">DDIA 7: Sharding</h1>
+<p>Source: Martin Kleppmann and Chris Riccomini, <em>Designing Data-Intensive Applications</em>, 2nd edition (O'Reilly, 2026), chapter 7. Previous: <a href="/book-digest/designing-data-intensive-applications/ddia-06-replication/">DDIA 6: Replication</a>. Next: <a href="/book-digest/designing-data-intensive-applications/ddia-08-transactions/">DDIA 8: Transactions</a>.</p>
+<div class="callout c-abstract"><div class="callout-title">Takeaways</div><div class="callout-body">
+<ul>
+<li>Sharding (partitioning) splits a dataset that is too big, or too write-heavy, for one node into shards stored on different nodes. Each record belongs to exactly one shard. It is usually combined with replication.</li>
+<li>Sharding adds complexity: you choose a partition key, searches without it hit every shard, cross-shard writes need distributed transactions, and the scheme is hard to change. If one machine can cope, avoid it.</li>
+<li>Two main schemes: key-range sharding (sorted, good range scans, hot-spot risk) and hash sharding (even load, no key order). Compound keys give both.</li>
+<li>Hot keys and skew need extra handling; rebalancing can be automatic or manual, and automatic plus failure detection can cascade.</li>
+<li>Secondary indexes must be sharded too: local (cheap writes, scatter-gather reads) or global (single-shard index reads, costlier writes).</li>
+</ul>
+</div></div>
+<h2 id="7-1-what-sharding-is">7.1 What sharding is</h2>
+<ul>
+<li>A distributed database spreads data in two ways: <strong>replication</strong> (a copy on several nodes, chapter 6) and, when data or write throughput is too much for one node, <strong>sharding</strong>: splitting into smaller <strong>shards</strong> or <strong>partitions</strong> stored on different nodes.</li>
+<li>Normally each record (row, document) belongs to exactly one shard; each shard is like a small database of its own, though some systems support operations across shards.</li>
+<li>Sharding is usually combined with replication, so each record lives in one shard but on several nodes. A node may hold several shards
+<ul>
+<li>with single-leader replication each shard's leader sits on one node and its followers on others, so a node leads some shards and follows others, but each shard has one leader (Figure 7-1).</li>
+</ul>
+</li>
+</ul>
+<p><img src="/book-digest/designing-data-intensive-applications/img/ddia-07-replication-and-sharding.svg" alt="Figure 7-1: replication and sharding together" loading="lazy" /></p>
+<div class="callout c-info"><div class="callout-title">Sharding and partitioning: names</div><div class="callout-body">
+<ul>
+<li>A shard is called a <strong>partition</strong> in Kafka, a <strong>range</strong> in CockroachDB, a <strong>region</strong> in HBase and TiDB, a <strong>vBucket</strong> in Couchbase, a <strong>vnode</strong> in Riak, a <strong>token range</strong> in Cassandra, a <strong>tablet</strong> in Bigtable, YugabyteDB and ScyllaDB.</li>
+<li>Some databases separate the two: in PostgreSQL, partitioning splits a large table into several files on the same machine (for example making it very fast to delete a whole partition), while sharding splits across machines. Elsewhere they mean the same.</li>
+<li>Origin of &quot;shard&quot;: one theory says the online role-playing game Ultima Online, where a magic crystal shattered into shards, each refracting a copy of the game world, so a shard became one of a set of parallel game servers and the term moved to databases. Another says it was an acronym for System for Highly Available Replicated Data, reportedly a 1980s database whose details are lost.</li>
+<li>Partitioning has nothing to do with network partitions (netsplits), a network fault (chapter 9).</li>
+<li>Everything about replication in chapter 6 applies to replicating shards; sharding is mostly independent of the replication scheme, so this chapter ignores replication.</li>
+</ul>
+</div></div>
+<h2 id="7-2-pros-and-cons-of-sharding">7.2 Pros and cons of sharding</h2>
+<ul>
+<li>The primary reason is <strong>scalability</strong>: when data volume or write throughput is too great for one node. If the problem is read throughput, read scaling (chapter 6) may be enough.</li>
+<li>Sharding is a main tool for <strong>horizontal scaling</strong> (scale-out; see chapter 2): add machines instead of a bigger one
+<ul>
+<li>If each shard handles a roughly equal share, shards on different machines process data and queries in parallel.</li>
+</ul>
+</li>
+<li>Replication helps at any scale (fault tolerance, offline operation)
+<ul>
+<li>Sharding is heavyweight and mostly relevant at large scale</li>
+<li>If one machine can handle your data and write throughput (&quot;and a single machine can do a lot nowadays&quot;), often avoid sharding and use a single-shard database.</li>
+</ul>
+</li>
+<li>Why: it adds complexity.
+<ul>
+<li>You choose a <strong>partition key</strong>
+<ul>
+<li>all records with the same key go to the same shard. Accessing a record is fast if you know its shard, otherwise you search all shards. The scheme is difficult to change.</li>
+</ul>
+</li>
+<li>It works well for key-value data; it is harder for relational data where you search by secondary index or join records on different shards (see &quot;Sharding and secondary indexes&quot;).</li>
+<li>A write may need to update related records in several shards: consistency across shards needs a <strong>distributed transaction</strong> (chapter 8), usually much slower than single-node transactions and a possible system bottleneck.</li>
+</ul>
+</li>
+<li>Some systems shard even on one machine, running one single-threaded process per CPU core to use CPU parallelism or a <strong>NUMA</strong> (nonuniform memory access) architecture where some memory is closer to one CPU
+<ul>
+<li>Redis, VoltDB and FoundationDB use one process per core and rely on sharding across cores.</li>
+</ul>
+</li>
+</ul>
+<h3 id="sharding-for-multitenancy">Sharding for multitenancy</h3>
+<ul>
+<li>SaaS and cloud services are often <strong>multitenant</strong>: each tenant is a customer with a self-contained dataset (an email marketing service: each signed-up business is a tenant; several users may log in to one tenant).</li>
+<li>Sharding can implement it:
+<ul>
+<li>a shard per tenant, or several small tenants grouped into one larger shard, as separate physical databases or separately manageable parts of a larger logical database</li>
+<li>Advantages:</li>
+<li><strong>resource isolation:</strong> an expensive operation by one tenant is less likely to slow others</li>
+<li><strong>permission isolation:</strong> a bug in access control is less likely to expose one tenant's data to another if datasets are physically separate</li>
+<li><strong>cell-based architecture:</strong> services and storage for a set of tenants form a self-contained <strong>cell</strong>, cells run mostly independently, and a fault stays in its cell</li>
+<li><strong>per-tenant backup and restore:</strong> restore one tenant after an accidental delete without affecting others</li>
+<li><strong>regulatory compliance:</strong> GDPR and CCPA access and deletion become simple export and delete on one shard</li>
+<li><strong>data residence:</strong> a region-aware database can place a tenant's shard in a required jurisdiction</li>
+<li><strong>gradual schema rollout:</strong> migrate one tenant at a time to catch problems early, though doing it transactionally is hard</li>
+</ul>
+</li>
+<li>Challenges:
+<ul>
+<li>assumes each tenant fits on one node; a too-big tenant needs sharding within it</li>
+<li>many small tenants make a shard per tenant too costly, so you group them and must then move tenants between shards as they grow</li>
+<li>features connecting data across tenants need joins across shards</li>
+</ul>
+</li>
+</ul>
+<p><img src="/book-digest/designing-data-intensive-applications/img/ddia-07-why-shard.svg" alt="Why shard, and multitenancy" loading="lazy" /></p>
+<h2 id="7-3-sharding-of-key-value-data">7.3 Sharding of key-value data</h2>
+<ul>
+<li>The goal is to spread data and query load evenly:
+<ul>
+<li>in theory 10 nodes handle 10 times the data and throughput of one (ignoring replication)</li>
+<li>When nodes are added or removed you must rebalance.</li>
+</ul>
+</li>
+<li><strong>Skew:</strong>
+<ul>
+<li>shards with more data or queries than others, which makes sharding much less effective: in the extreme all load hits one shard and 9 of 10 nodes idle
+<ul>
+<li>A shard with disproportionately high load is a <strong>hot shard</strong> or <strong>hot spot</strong></li>
+</ul>
+</li>
+<li>a single key with high load (a celebrity) is a <strong>hot key</strong>.</li>
+</ul>
+</li>
+<li>You need an algorithm from a record's partition key to its shard: in a key-value store usually the key or its first part
+<ul>
+<li>in a relational model a column (not necessarily the primary key). It must allow rebalancing to relieve hot spots.</li>
+</ul>
+</li>
+</ul>
+<h3 id="sharding-by-key-range">Sharding by key range</h3>
+<ul>
+<li>Assign each shard a contiguous range of partition keys, like the volumes of a paper encyclopedia (Figure 7-2): find the volume whose range contains the title.</li>
+<li>Ranges need not be evenly spaced, because data is not evenly distributed: volume 1 holds A and B, volume 12 holds T to Z
+<ul>
+<li>Boundaries must adapt to the data, chosen manually or automatically:</li>
+<li>manual: Vitess (a sharding layer for MySQL)</li>
+<li>automatic: Bigtable and HBase, MongoDB's range option, CockroachDB, RethinkDB, FoundationDB</li>
+<li>YugabyteDB offers both manual and automatic tablet splitting</li>
+</ul>
+</li>
+<li>Inside each shard keys are sorted (B-tree or SSTables, chapter 4), so range scans are easy and the key works as a concatenated index
+<ul>
+<li>Example: sensor data keyed by timestamp lets you fetch all readings for a month.</li>
+</ul>
+</li>
+<li>Downside: hot shards when many writes go to nearby keys. With timestamp keys and one shard per month, all current writes hit the month's shard while others idle.</li>
+<li>Fix for the sensor database:
+<ul>
+<li>do not put the timestamp first; prefix with the sensor ID so order is by sensor then time</li>
+<li>With many active sensors writes spread</li>
+<li>Cost: a query over several sensors in a time range needs a range query per sensor.</li>
+</ul>
+</li>
+</ul>
+<p><img src="/book-digest/designing-data-intensive-applications/img/ddia-07-key-range.svg" alt="Figure 7-2: key-range sharding" loading="lazy" /></p>
+<p><strong>Rebalancing key-range sharded data</strong></p>
+<ul>
+<li>An empty database has no ranges. HBase and MongoDB allow <strong>pre-splitting</strong>: configure an initial set of shards, which needs some idea of the key distribution.</li>
+<li>Later the system grows by <strong>splitting</strong> a shard into two or more subranges, spread across nodes; after big deletions adjacent small shards may be <strong>merged</strong> (like the top of a B-tree).</li>
+<li>With automatic boundaries a split is triggered by size (HBase default: 10 GB) or, in some systems, persistently high write throughput
+<ul>
+<li>So a hot shard may split even if it stores little data, spreading its writes.</li>
+</ul>
+</li>
+<li>The number of shards adapts to the data volume: few shards for little data (low overhead), and for huge data each shard is limited to a configured maximum.</li>
+<li>Splitting is expensive:
+<ul>
+<li>all data is rewritten into new files, like a compaction in a log-structured engine</li>
+<li>A shard needing a split is often under high load, so the split can worsen it and risk overload.</li>
+</ul>
+</li>
+</ul>
+<p><img src="/book-digest/designing-data-intensive-applications/img/ddia-07-range-rebalancing.svg" alt="Rebalancing key-range shards" loading="lazy" /></p>
+<h3 id="sharding-by-hash-of-key">Sharding by hash of key</h3>
+<ul>
+<li>Key-range suits grouping nearby keys (timestamps). If you do not care whether partition keys are near each other (tenant IDs), a common approach is to <strong>hash the partition key</strong> first.</li>
+<li>A good hash function turns skewed data into a uniform distribution. A 32-bit hash of a string returns a seemingly random number from 0 to 2^32 - 1
+<ul>
+<li>similar inputs spread evenly, and the same input always gives the same output.</li>
+</ul>
+</li>
+<li>It need not be cryptographically strong:
+<ul>
+<li>MongoDB uses MD5</li>
+<li>Cassandra and ScyllaDB use Murmur3
+<ul>
+<li>Many languages have built-in hash functions for hash tables, but Java's <code>Object.hashCode()</code> and Ruby's <code>Object#hash</code> can give a different value for the same key in different processes, so they are unsuitable for sharding.</li>
+</ul>
+</li>
+</ul>
+</li>
+</ul>
+<p><strong>Hash modulo number of nodes</strong></p>
+<ul>
+<li>First idea:
+<ul>
+<li>hash modulo the node count (<code>hash(key) % 10</code>)</li>
+<li>The problem: when N changes, most keys move (Figure 7-3)</li>
+<li>With three nodes, node 0 holds hashes 0, 3, 6, 9...; add a fourth and hash 3 moves to node 3, hash 6 to node 2, hash 9 to node 1</li>
+<li>Easy to compute, but wasteful rebalancing.</li>
+</ul>
+</li>
+</ul>
+<p><img src="/book-digest/designing-data-intensive-applications/img/ddia-07-hash-mod-n.svg" alt="Figure 7-3: hash mod N" loading="lazy" /></p>
+<p><strong>Fixed number of shards</strong></p>
+<ul>
+<li>Create many more shards than nodes and assign several to each node: for example 1,000 shards on 10 nodes, 100 each
+<ul>
+<li>A key goes to shard <code>hash(key) % 1000</code>, and the system separately tracks which node holds which shard.</li>
+</ul>
+</li>
+<li>Adding a node:
+<ul>
+<li>reassign some whole shards from existing nodes until balanced</li>
+<li>removing reverses it (Figure 7-4). Only whole shards move, which is cheaper than splitting. The number of shards and the key-to-shard mapping never change</li>
+<li>only shards-to-nodes does. The transfer takes time, so the old assignment serves requests meanwhile.</li>
+</ul>
+</li>
+<li>Choose a number divisible by many factors so any node count splits evenly (not only powers of 2); give powerful nodes more shards.</li>
+<li>Used by Citus (a sharding layer for PostgreSQL), Riak, Elasticsearch and Couchbase. It works if you can estimate the shard count at creation. You cannot have more nodes than shards.</li>
+<li>If the number is wrong (you need more nodes than shards), an expensive <strong>resharding</strong> is needed: split every shard and write new files with lots of extra disk
+<ul>
+<li>Some systems forbid resharding during concurrent writes, so changing the count needs downtime.</li>
+</ul>
+</li>
+<li>Hard when dataset size varies a lot:
+<ul>
+<li>each shard is a fixed fraction of the data, so shard size grows with the data</li>
+<li>Very large shards make rebalancing and recovery expensive; too small ones carry overhead</li>
+<li>Best performance is when they are &quot;just right&quot;.</li>
+</ul>
+</li>
+</ul>
+<p><img src="/book-digest/designing-data-intensive-applications/img/ddia-07-fixed-shards.svg" alt="Figure 7-4: fixed shards moved whole" loading="lazy" /></p>
+<p><strong>Sharding by hash range</strong></p>
+<ul>
+<li>If the shard count cannot be predicted, use a scheme where it adapts
+<ul>
+<li>Key-range does but has hot spots</li>
+<li>Combine them: each shard holds a <strong>range of hash values</strong> instead of a range of keys.</li>
+</ul>
+</li>
+<li>Figure 7-5 with a 16-bit hash (0 to 65,535; real hashes are 32 bits or more): values 0 to 16,383 to shard 0, 16,384 to 32,767 to shard 1, and so on
+<ul>
+<li>Similar keys (consecutive timestamps) hash uniformly.</li>
+</ul>
+</li>
+<li>A shard splits when too big or too loaded, an expensive operation but on demand, so shard count follows data volume.</li>
+<li>Downside versus key-range:
+<ul>
+<li>range queries on the partition key are inefficient, because keys scatter across shards</li>
+<li>If a key has two or more columns and only the first is the partition key, ranges over the second and later columns are still efficient when all records share that partition key (same shard).</li>
+</ul>
+</li>
+</ul>
+<div class="callout c-info"><div class="callout-title">Partitioning and range queries in data warehouses</div><div class="callout-body">
+<ul>
+<li>BigQuery: the partition key decides which partition a record is in, and <strong>cluster columns</strong> decide the sort within a partition. Snowflake assigns records to <strong>micro-partitions</strong> automatically with user-defined cluster keys. Delta Lake supports manual and automatic partitions and cluster keys. Clustering improves range scans, compression and filtering.</li>
+</ul>
+</div></div>
+<ul>
+<li>YugabyteDB and DynamoDB use hash-range sharding (an option in MongoDB)
+<ul>
+<li>Cassandra and ScyllaDB use a variant (Figure 7-6): the hash space (0 to 1024 in the figure) is split into a number of ranges proportional to the node count, with random boundaries, several ranges per node (16 per node by default in Cassandra, 256 in ScyllaDB)</li>
+<li>Some ranges are bigger, but several per node even out the imbalance.</li>
+</ul>
+</li>
+<li>When a node is added or removed, boundaries adjust and ranges split or merge
+<ul>
+<li>In Figure 7-6 adding node 3 takes parts of two of node 1's ranges and part of one of node 2's, giving a fair share without extra transfers.</li>
+</ul>
+</li>
+</ul>
+<p><img src="/book-digest/designing-data-intensive-applications/img/ddia-07-hash-range.svg" alt="Figures 7-5 and 7-6: hash-range sharding" loading="lazy" /></p>
+<p><strong>Consistent hashing</strong></p>
+<ul>
+<li>A <strong>consistent hashing</strong> algorithm maps keys to a given number of shards so that</li>
+<li>each shard gets roughly equal numbers of keys and</li>
+<li>when the number of shards changes, as few keys as possible move. &quot;Consistent&quot; here means a key tends to stay in its shard, not replica or ACID consistency</li>
+<li>Cassandra and ScyllaDB's algorithm is similar to the original definition; others include <strong>highest random weight (rendezvous hashing)</strong> and <strong>jump consistent hashing</strong>
+<ul>
+<li>With these, a new node is assigned individual keys previously scattered across all nodes, rather than splitting a few existing shards into subranges</li>
+<li>Which is better depends on the application.</li>
+</ul>
+</li>
+</ul>
+<h3 id="skewed-workloads-and-relieving-hot-spots">Skewed workloads and relieving hot spots</h3>
+<ul>
+<li>Uniform key distribution does not mean uniform load
+<ul>
+<li>With highly skewed workloads (much more data under some keys, or far more requests to some keys) servers can still be overloaded while others idle</li>
+<li>Example: a celebrity's post causing a storm of reads and writes to one key (the user ID or the ID being commented on).</li>
+</ul>
+</li>
+<li>Needed: a more flexible policy. Range-based or hash-range systems can put an individual hot key in a shard by itself, even on a dedicated machine.</li>
+<li>Application level: add a random number at the start or end of a known hot key. Two random digits split writes over 100 keys on different shards.
+<ul>
+<li>Cost: reads must fetch all 100 keys and combine, and read volume per shard is not reduced; only writes are split.</li>
+<li>Bookkeeping: do it only for the few hot keys, and track which keys are split and how a normal key becomes managed.</li>
+</ul>
+</li>
+<li>Load changes over time (a viral post is hot for days), and some keys are hot for writes while others are hot for reads, needing different strategies.</li>
+<li>Some cloud services automate it: Amazon calls it <strong>heat management</strong> or <strong>adaptive capacity</strong> (details beyond the book).</li>
+</ul>
+<p><img src="/book-digest/designing-data-intensive-applications/img/ddia-07-skew.svg" alt="Consistent hashing and skew" loading="lazy" /></p>
+<h3 id="operations-automatic-versus-manual-rebalancing">Operations: automatic versus manual rebalancing</h3>
+<ul>
+<li>Does splitting and rebalancing happen automatically or manually? Some systems decide when to split and move shards without human interaction
+<ul>
+<li>others leave it to an administrator. A middle ground: Couchbase and Riak generate a suggested assignment that an administrator must commit.</li>
+</ul>
+</li>
+<li>Automatic is convenient (less routine work, even autoscaling); DynamoDB-style cloud databases are promoted as adding and removing shards within minutes after big load changes.</li>
+<li>But automatic can be unpredictable
+<ul>
+<li>Rebalancing is expensive: it reroutes requests and moves much data, and done carelessly it overloads the network or nodes and hurts other requests</li>
+<li>The system must keep processing writes during rebalancing; near maximum write throughput a split may not keep up.</li>
+</ul>
+</li>
+<li>Dangerous with automatic failure detection: an overloaded node is slow, others conclude it is dead and rebalance load away, loading others and the network more: a <strong>cascading failure</strong> with other nodes falsely suspected.</li>
+<li>So a human in the loop is good: slower but prevents surprises. Manual rebalancing also helps before a known surge (Cyber Monday, World Cup ticket sales).</li>
+</ul>
+<p><img src="/book-digest/designing-data-intensive-applications/img/ddia-07-rebalancing-ops.svg" alt="Automatic versus manual rebalancing" loading="lazy" /></p>
+<h2 id="7-4-request-routing">7.4 Request routing</h2>
+<ul>
+<li>To read or write a key, which node (IP address and port) do you connect to? This <strong>request routing</strong> problem resembles service discovery (chapter 5), but stateless application instances can all serve any request, while in a sharded database only a node holding a replica of the key's shard can
+<ul>
+<li>Routing must know key-to-shard and shard-to-node assignment</li>
+<li>Three approaches (Figure 7-7):</li>
+</ul>
+<ol>
+<li><strong>Any node:</strong> clients contact any node (for example via a round-robin load balancer); if it owns the shard it handles the request, otherwise it forwards to the right node and relays the reply.</li>
+<li><strong>Routing tier:</strong> all requests go to a shard-aware load balancer that forwards each to the right node; it handles no requests itself.</li>
+<li><strong>Shard-aware client:</strong> the client knows the assignment and connects directly.</li>
+</ol>
+</li>
+<li>Problems in each:
+<ul>
+<li>who decides which shard lives on which node? A single coordinator is simplest, but how is it fault tolerant, and if it fails over how do you avoid split brain with two coordinators making contradictory assignments?</li>
+<li>how does the routing component learn of changes in assignment?</li>
+<li>during a move there is a <strong>cutover</strong> period in which the new node has taken over but requests to the old node may be in flight</li>
+</ul>
+</li>
+<li>Many systems use a separate coordination service such as <strong>ZooKeeper</strong> or <strong>etcd</strong> to track shard assignments (Figure 7-8), with consensus (chapter 10) for fault tolerance and split-brain protection
+<ul>
+<li>Each node registers</li>
+<li>the service holds the authoritative map</li>
+<li>routers and clients subscribe and are notified of changes.</li>
+<li>HBase and SolrCloud use ZooKeeper; Kubernetes uses etcd to track which service instance runs where.</li>
+<li>MongoDB has a similar design with its own config server and <code>mongos</code> routing daemons.</li>
+<li>Kafka, YugabyteDB, TiDB and ScyllaDB use built-in Raft.</li>
+<li>Riak uses a <strong>gossip protocol</strong> among nodes to spread cluster state: much weaker consistency, split brain is possible (different parts of the cluster with different assignments), tolerable because leaderless databases make weak guarantees anyway.</li>
+</ul>
+</li>
+<li>With a routing tier or random nodes, clients still need IP addresses; these change less than shard assignments, so DNS is often enough.</li>
+<li>This is key-level routing for sharded OLTP databases. Analytical databases usually run a query across many shards in parallel, aggregating and joining (chapter 11).</li>
+</ul>
+<p><img src="/book-digest/designing-data-intensive-applications/img/ddia-07-routing.svg" alt="Figures 7-7 and 7-8: request routing and ZooKeeper" loading="lazy" /></p>
+<h2 id="7-5-sharding-and-secondary-indexes">7.5 Sharding and secondary indexes</h2>
+<ul>
+<li>Schemes so far assume the client knows the partition key, easy in a key-value model where it is the first part of the primary key
+<ul>
+<li>A <strong>secondary index</strong> does not identify a record uniquely: it finds occurrences of a value (all actions by user 123, all articles containing &quot;hogwash&quot;, all red cars).</li>
+</ul>
+</li>
+<li>Key-value stores often lack them
+<ul>
+<li>relational and many document databases have them</li>
+<li>full-text engines such as Solr and Elasticsearch exist for them. They do not map neatly to shards. Two approaches: local and global.</li>
+</ul>
+</li>
+</ul>
+<h3 id="local-secondary-indexes">Local secondary indexes</h3>
+<ul>
+<li>Each shard keeps its own secondary indexes, covering only its records. A write touches only the shard holding the record. Also called a <strong>local index</strong> or <strong>document-partitioned index</strong>.</li>
+<li>Used-car site (Figure 7-9):
+<ul>
+<li>listing ID is the partition key (0 to 499 in shard 0, 500 to 999 in shard 1) with indexes on color and make</li>
+<li>When a red car is added, its shard adds the ID to the list for <code>color:red</code>, a postings list (chapter 4).</li>
+</ul>
+</li>
+</ul>
+<p><img src="/book-digest/designing-data-intensive-applications/img/ddia-07-local-index.svg" alt="Figure 7-9: local secondary indexes" loading="lazy" /></p>
+<div class="callout c-warning"><div class="callout-title">Building your own index</div><div class="callout-body">
+<ul>
+<li>With a key-value-only database you might create a value-to-ID mapping in application code. Race conditions and intermittent write failures (some changes saved, others not) easily put it out of sync; see &quot;The need for multi-object transactions&quot;.</li>
+</ul>
+</div></div>
+<ul>
+<li>Reading:
+<ul>
+<li>if you know the record's partition key, search that shard</li>
+<li>If you want only some results, any shard will do</li>
+<li>If you want all results and do not know the partition key, send the query to <strong>all shards</strong> and combine results (<strong>scatter-gather</strong>): red cars are in both shards of the example.</li>
+</ul>
+</li>
+<li>This makes secondary-index reads expensive: even in parallel they suffer tail latency amplification, and they cap scalability (more shards give more storage, not more query throughput, if every shard handles every query).</li>
+<li>Still widely used: MongoDB, Riak, Cassandra, Elasticsearch, SolrCloud and VoltDB.</li>
+</ul>
+<h3 id="global-secondary-indexes">Global secondary indexes</h3>
+<ul>
+<li>A <strong>global index</strong> covers data in all shards
+<ul>
+<li>It cannot sit on one node (a bottleneck), so it is sharded itself, differently from the primary key</li>
+<li>Figure 7-10: IDs of red cars from all shards sit under <code>color:red</code></li>
+<li>colors a to r are in index shard 0 and s to z in shard 1</li>
+<li>the make index splits between f and h.</li>
+</ul>
+</li>
+<li>Also <strong>term-partitioned</strong> (a term is any value you can search for). The term is the partition key, so you know which shard to query
+<ul>
+<li>a shard can hold a term range (as in the figure) or terms assigned by hash.</li>
+</ul>
+</li>
+<li>Advantage: a query with one condition (<code>color = red</code>) reads one index shard for the postings list. To fetch the records themselves you still read every shard that owns those IDs.</li>
+<li>With several conditions (color and make, or several words) the terms probably sit on different shards
+<ul>
+<li>the logical AND needs the IDs in both postings lists, fine if short but slow to ship over the network if long.</li>
+</ul>
+</li>
+<li>Writes are more complicated:
+<ul>
+<li>one record may affect several index shards (each term on a different shard), making it harder to keep the index in sync</li>
+<li>Option: a distributed transaction to update the primary record and index shards atomically (chapter 8).</li>
+</ul>
+</li>
+<li>Used by CockroachDB, TiDB and YugabyteDB; DynamoDB supports both
+<ul>
+<li>In DynamoDB, writes reach global indexes asynchronously, so reads may be stale (like replication lag)</li>
+<li>Useful when read throughput exceeds write throughput and postings lists are not too long.</li>
+</ul>
+</li>
+</ul>
+<p><img src="/book-digest/designing-data-intensive-applications/img/ddia-07-global-index.svg" alt="Figure 7-10: global secondary indexes" loading="lazy" /></p>
+<h2 id="summary-points">Summary points</h2>
+<ul>
+<li>Sharding is necessary when data is too big to store or process on one machine
+<ul>
+<li>Goals: spread data and query load evenly and avoid hot spots, which needs a scheme suited to the data and rebalancing when nodes change.</li>
+</ul>
+</li>
+<li><strong>Key-range sharding:</strong>
+<ul>
+<li>keys sorted, each shard owns a min-to-max range</li>
+<li>efficient range queries but hot spots when keys close in order are accessed together</li>
+<li>rebalance by splitting a range in two.</li>
+</ul>
+</li>
+<li><strong>Hash sharding:</strong>
+<ul>
+<li>a hash of the key</li>
+<li>a shard owns a hash range (or use another consistent hashing algorithm)</li>
+<li>destroys key order so range queries are inefficient, but may spread load more evenly. Usually create a fixed number of shards in advance, several per node, and move whole shards</li>
+<li>splitting is also possible.</li>
+</ul>
+</li>
+<li>Common: use the first part of the key as the partition key and sort by the rest, keeping range queries efficient among records with the same partition key.</li>
+<li>Routing: a coordination service often tracks the assignment of shards to nodes.</li>
+<li>Secondary indexes: <strong>local</strong> (stored with the primary data; single-shard writes, all-shard reads) or <strong>global</strong> (sharded by indexed value; reads of a postings list from one shard, writes may update several).</li>
+<li>Shards operate mostly independently, which lets them scale across machines, but writes spanning shards are a problem: what if one succeeds and another fails? The next chapters address it.</li>
+</ul>
+<p><img src="/book-digest/designing-data-intensive-applications/img/ddia-07-summary.svg" alt="Choosing a sharding scheme" loading="lazy" /></p>
+<details class="callout c-note"><summary>Terms to carry forward</summary><div class="callout-body">
+<ul>
+<li><strong>Shard (partition), partition key, hot shard, hot key, skew, NUMA, cell-based architecture.</strong></li>
+<li><strong>Key-range sharding, pre-splitting, split, merge, hash sharding, hash mod N, fixed number of shards, resharding, hash-range sharding, consistent hashing, rendezvous hashing, jump consistent hashing.</strong></li>
+<li><strong>Heat management, adaptive capacity, cascading failure, request routing, ZooKeeper, etcd, gossip protocol.</strong></li>
+<li><strong>Local (document-partitioned) index, global (term-partitioned) index, scatter-gather.</strong></li>
+</ul>
+</div></details>
+<h2 id="q-a">Q&amp;A</h2>
+<h2 id="source">Source</h2>
+<ul>
+<li>Martin Kleppmann and Chris Riccomini, <em>Designing Data-Intensive Applications</em>, 2nd edition, O'Reilly Media, 2026, chapter 7, <a href="https://www.oreilly.com/library/view/designing-data-intensive-applications/9781098119058/ch07.html" target="_blank" rel="noopener noreferrer">https://www.oreilly.com/library/view/designing-data-intensive-applications/9781098119058/ch07.html</a></li>
+<li>Opening quote: Grace Murray Hopper, &quot;Management and the Computer of the Future&quot; (1962).</li>
+<li>Both origin theories of the word &quot;shard&quot; are the chapter's own, with its cited references
+<ul>
+<li>the chapter's references (about 33) are in the book and at <a href="https://github.com/ept/ddia2-references" target="_blank" rel="noopener noreferrer">https://github.com/ept/ddia2-references</a> .</li>
+</ul>
+</li>
+</ul>
+<h2 id="related">Related</h2>
+<ul>
+<li><a href="/book-digest/designing-data-intensive-applications/ddia-06-replication/">DDIA 6: Replication</a></li>
+<li><a href="/book-digest/designing-data-intensive-applications/ddia-08-transactions/">DDIA 8: Transactions</a></li>
+</ul>
+<nav class="pager"><a href="/book-digest/designing-data-intensive-applications/ddia-06-replication/">&larr; DDIA 6: Replication</a><a href="/book-digest/designing-data-intensive-applications/">Contents</a><a href="/book-digest/designing-data-intensive-applications/ddia-08-transactions/">DDIA 8: Transactions &rarr;</a></nav></main>
+<style>
+main img{cursor:zoom-in}
+#zb{position:fixed;inset:0;background:rgba(0,0,0,.92);z-index:9999;display:none;touch-action:none;overflow:hidden}
+#zb img{position:absolute;left:0;top:0;transform-origin:0 0;max-width:none;background:#fff;border-radius:6px;user-select:none;-webkit-user-drag:none;cursor:grab}
+#zx{position:fixed;top:10px;right:12px;z-index:10000;display:none;font:600 15px system-ui;color:#fff;background:rgba(255,255,255,.18);border:0;border-radius:20px;padding:8px 14px}
+</style>
+<div id="zb"></div><button id="zx" aria-label="Close">Close</button>
+<script>
+(function(){
+var zb=document.getElementById('zb'),zx=document.getElementById('zx'),im=null,s=1,x=0,y=0,mn=1,P={},d0=0,s0=1,last=0,moved=false;
+function ap(){im.style.transform='translate('+x+'px,'+y+'px) scale('+s+')';}
+function fit(){var W=zb.clientWidth,H=zb.clientHeight,w=im.naturalWidth||W,h=im.naturalHeight||H;mn=Math.min(W/w,H/h,1);im.style.width=w+'px';im.style.height=h+'px';s=mn;x=(W-w*s)/2;y=(H-h*s)/2;ap();}
+function clamp(){var W=zb.clientWidth,H=zb.clientHeight,w=im.naturalWidth*s,h=im.naturalHeight*s;x=w<=W?(W-w)/2:Math.min(0,Math.max(W-w,x));y=h<=H?(H-h)/2:Math.min(0,Math.max(H-h,y));}
+function zoomAt(cx,cy,ns){ns=Math.max(mn,Math.min(ns,mn*8));x=cx-(cx-x)*ns/s;y=cy-(cy-y)*ns/s;s=ns;clamp();ap();}
+function open(src,alt){im=new Image();im.alt=alt||'';im.draggable=false;zb.innerHTML='';zb.appendChild(im);zb.style.display='block';zx.style.display='block';document.body.style.overflow='hidden';im.onload=fit;im.src=src;if(im.complete&&im.naturalWidth)fit();}
+function close(){zb.style.display='none';zx.style.display='none';zb.innerHTML='';document.body.style.overflow='';P={};}
+document.addEventListener('click',function(e){var t=e.target;if(t.tagName==='IMG'&&t.closest('main')&&zb.style.display!=='block'){e.preventDefault();open(t.currentSrc||t.src,t.alt);}});
+zx.addEventListener('click',close);
+document.addEventListener('keydown',function(e){if(e.key==='Escape')close();});
+zb.addEventListener('wheel',function(e){e.preventDefault();zoomAt(e.clientX,e.clientY,s*(e.deltaY<0?1.15:1/1.15));},{passive:false});
+zb.addEventListener('pointerdown',function(e){zb.setPointerCapture(e.pointerId);P[e.pointerId]={x:e.clientX,y:e.clientY};moved=false;var k=Object.keys(P);if(k.length===2){var a=P[k[0]],b=P[k[1]];d0=Math.hypot(a.x-b.x,a.y-b.y);s0=s;}});
+zb.addEventListener('pointermove',function(e){if(!P[e.pointerId])return;var k=Object.keys(P),o=P[e.pointerId];if(k.length===1){x+=e.clientX-o.x;y+=e.clientY-o.y;if(Math.abs(e.clientX-o.x)+Math.abs(e.clientY-o.y)>2)moved=true;P[e.pointerId]={x:e.clientX,y:e.clientY};clamp();ap();}else if(k.length===2){P[e.pointerId]={x:e.clientX,y:e.clientY};var a=P[k[0]],b=P[k[1]];moved=true;zoomAt((a.x+b.x)/2,(a.y+b.y)/2,s0*Math.hypot(a.x-b.x,a.y-b.y)/d0);}});
+function up(e){if(!P[e.pointerId])return;var wasOne=Object.keys(P).length===1;delete P[e.pointerId];if(wasOne&&!moved){var n=Date.now();if(n-last<300){zoomAt(e.clientX,e.clientY,s>mn*1.5?mn:mn*3);last=0;}else last=n;}}
+zb.addEventListener('pointerup',up);zb.addEventListener('pointercancel',function(e){delete P[e.pointerId];});
+})();
+</script>
+<script>
+(function(){
+var h=document.documentElement;
+if(!/(^|\s)k(\s|$)/.test(h.className))return;
+try{
+var main=document.querySelector('main');if(!main)return;
+var G=32,W=0,PH=0,pg=0,np=1,fs=1.25,KEY='kpg:'+location.pathname,tm=null;
+function ls(k,v){try{if(v===undefined)return localStorage.getItem(k);localStorage.setItem(k,v);}catch(e){}return null;}
+var s0=parseFloat(ls('kfs'));if(s0>0.8&&s0<2.6)fs=s0;
+var kp=document.createElement('div');kp.id='kp';
+while(main.firstChild)kp.appendChild(main.firstChild);
+main.appendChild(kp);
+var f=document.createElement('div');f.id='kf';
+f.innerHTML='<button id="kfm" type="button">A&minus;</button><button id="kfp" type="button">A+</button><button id="kpv" type="button">&lsaquo; Back</button><span id="kn">1 / 1</span><button id="knx" type="button">Next &rsaquo;</button><a href="?kindle=0">Exit</a>';
+document.body.appendChild(f);
+h.className+=' kp';
+var kn=document.getElementById('kn'),bp=document.getElementById('kpv'),bn=document.getElementById('knx');
+function lay(keep){
+  var fr=np>1?pg/(np-1):0;
+  document.body.style.height=window.innerHeight+'px';
+  document.body.style.fontSize=fs+'em';
+  var cs=getComputedStyle(main);
+  W=Math.floor(main.clientWidth-parseFloat(cs.paddingLeft)-parseFloat(cs.paddingRight));
+  PH=Math.floor(main.clientHeight-parseFloat(cs.paddingTop)-parseFloat(cs.paddingBottom));
+  if(W<100||PH<100)return;
+  kp.style.width=W+'px';kp.style.height=PH+'px';
+  kp.style.webkitColumnWidth=W+'px';kp.style.columnWidth=W+'px';
+  kp.style.webkitColumnGap=G+'px';kp.style.columnGap=G+'px';
+  var im=kp.getElementsByTagName('img');
+  for(var i=0;i<im.length;i++)im[i].style.maxHeight=(PH-12)+'px';
+  var r0=kp.getBoundingClientRect().left,le=kp.lastElementChild,rt=le?le.getBoundingClientRect().right-r0:0;
+  var w=Math.max(kp.scrollWidth,rt);
+  np=Math.max(1,Math.ceil((w+G-4)/(W+G)));
+  pg=keep===false?pg:Math.round(fr*(np-1));
+  pg=Math.max(0,Math.min(np-1,pg));
+}
+function show(){
+  var tx='translateX('+(-pg*(W+G))+'px)';
+  kp.style.webkitTransform=tx;kp.style.transform=tx;
+  kn.textContent=(pg+1)+' / '+np;
+  bp.disabled=pg<=0;bn.disabled=pg>=np-1;
+  main.scrollLeft=0;main.scrollTop=0;window.scrollTo(0,0);
+  ls(KEY,np>1?String(pg/(np-1)):'0');
+}
+function go(n){pg=Math.max(0,Math.min(np-1,n));show();}
+function sched(){clearTimeout(tm);tm=setTimeout(function(){lay(true);show();},60);}
+function toId(id){
+  var el=id&&document.getElementById(id);if(!el)return false;
+  var d=el.getBoundingClientRect().left-kp.getBoundingClientRect().left;
+  go(Math.floor((d+2)/(W+G)));return true;
+}
+function closest(n,sel){
+  var m=Element.prototype.matches||Element.prototype.webkitMatchesSelector||Element.prototype.msMatchesSelector;
+  while(n&&n.nodeType===1){if(m.call(n,sel))return n;n=n.parentNode;}
+  return null;
+}
+lay(false);
+var hid=location.hash?decodeURIComponent(location.hash.slice(1)):'';
+if(!(hid&&toId(hid))){
+  var sv=parseFloat(ls(KEY));
+  if(sv>=0&&sv<=1)pg=Math.round(sv*(np-1));
+  show();
+}
+document.addEventListener('click',function(e){
+  var n=e.target,a=closest(n,'a[href^="#"]');
+  if(a&&closest(a,'#kp')){e.preventDefault();toId(decodeURIComponent(a.getAttribute('href').slice(1)));return;}
+  if(closest(n,'a,button,summary,input,#kf,#zb,#zx,.top')||n.tagName==='IMG')return;
+  go(pg+(e.clientX/window.innerWidth<0.3?-1:1));
+});
+bp.addEventListener('click',function(){go(pg-1);});
+bn.addEventListener('click',function(){go(pg+1);});
+document.getElementById('kfm').addEventListener('click',function(){fs=Math.max(0.9,Math.round((fs-0.1)*10)/10);ls('kfs',String(fs));lay(true);show();});
+document.getElementById('kfp').addEventListener('click',function(){fs=Math.min(2.4,Math.round((fs+0.1)*10)/10);ls('kfs',String(fs));lay(true);show();});
+document.addEventListener('keydown',function(e){
+  var k=e.key;
+  if(k==='ArrowRight'||k==='PageDown'||k===' ')go(pg+1);
+  else if(k==='ArrowLeft'||k==='PageUp')go(pg-1);
+});
+main.addEventListener('scroll',function(){main.scrollLeft=0;main.scrollTop=0;});
+window.addEventListener('resize',sched);window.addEventListener('orientationchange',sched);window.addEventListener('load',sched);
+document.addEventListener('toggle',sched,true);
+kp.addEventListener('load',function(e){if(e.target&&e.target.tagName==='IMG')sched();},true);
+}catch(err){h.className=h.className.replace(/(^|\s)kp(\s|$)/,' ');}
+})();
+</script></body></html>

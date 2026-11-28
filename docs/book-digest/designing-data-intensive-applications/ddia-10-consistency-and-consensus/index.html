@@ -1,0 +1,1121 @@
+<!doctype html>
+<html lang="en-GB"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex,nofollow,noarchive,nosnippet">
+<meta name="referrer" content="no-referrer">
+<title>DDIA 10: Consistency and Consensus</title>
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/book-digest/style.css">
+<script>
+(function(){var d=document.documentElement,q=location.search,m=null;
+try{if(/[?&]kindle=1/.test(q)){localStorage.setItem('kmode','1');document.cookie='kmode=1;path=/book-digest;max-age=31536000';}
+else if(/[?&]kindle=0/.test(q)){localStorage.setItem('kmode','0');document.cookie='kmode=0;path=/book-digest;max-age=31536000';}}catch(e){}
+try{m=localStorage.getItem('kmode');}catch(e){}
+if(m===null){var c=document.cookie.match(/(?:^|; )kmode=(\d)/);if(c)m=c[1];}
+if(/[?&]kindle=1/.test(q))m='1';else if(/[?&]kindle=0/.test(q))m='0';
+if(m==='1'||(m!=='0'&&/Kindle|Silk|KF[A-Z]{2,}|Kobo/i.test(navigator.userAgent)))d.className+=' k';})();
+</script></head><body>
+<div class="top"><a class="btn" href="/book-digest/">&#9776; Index</a><a class="btn" href="/book-digest/designing-data-intensive-applications/">Contents</a><span class="ttl">Designing Data Intensive Applications</span><span class="sp"></span><a class="btn" href="/book-digest/designing-data-intensive-applications/ddia-09-the-trouble-with-distributed-systems/" aria-label="Previous">&lsaquo; Prev</a><a class="btn" href="/book-digest/designing-data-intensive-applications/ddia-11-batch-processing/" aria-label="Next">Next &rsaquo;</a><a class="btn" id="kt" href="?kindle=1" title="Page-turning view for e-readers">Kindle</a></div>
+<main>
+<h1 id="ddia-10-consistency-and-consensus">DDIA 10: Consistency and Consensus</h1>
+<p>Source: Martin Kleppmann and Chris Riccomini, <em>Designing Data-Intensive Applications</em>, 2nd edition (O'Reilly, 2026), chapter 10. Previous: <a href="/book-digest/designing-data-intensive-applications/ddia-09-the-trouble-with-distributed-systems/">DDIA 9: The Trouble with Distributed Systems</a>. Next: <a href="/book-digest/designing-data-intensive-applications/ddia-11-batch-processing/">DDIA 11: Batch Processing</a>.</p>
+<div class="callout c-abstract"><div class="callout-title">Takeaways</div><div class="callout-body">
+<ul>
+<li>Two philosophies for replicated data: eventual consistency (the application handles inconsistency and conflicts) and strong consistency (the system behaves as one node, at a cost in performance and availability).</li>
+<li><strong>Linearizability</strong> is the precise form of strong consistency: a recency guarantee that makes the system look like one copy with atomic operations. It is needed for leader election, locks and uniqueness constraints, and for avoiding cross-channel races.</li>
+<li>Linearizability costs latency (at least proportional to network delay uncertainty) and availability under network partitions; the CAP theorem is narrow and of mostly historical use.</li>
+<li>Logical clocks (Lamport, hybrid logical) generate IDs consistent with causality without linearizability.</li>
+<li>Consensus (single-leader replication with safe election, as in Raft, Paxos, Zab) is the fault-tolerant core behind linearizable storage, atomic commit and coordination services such as ZooKeeper and etcd.</li>
+</ul>
+</div></div>
+<h2 id="10-1-two-philosophies">10.1 Two philosophies</h2>
+<ul>
+<li>Replication is a main tool for fault tolerance (chapter 6), but it risks inconsistencies: stale reads from a lagging replica, and conflicts when several replicas accept writes
+<ul>
+<li>Two philosophies:</li>
+<li><strong>Eventual consistency:</strong> replication is visible to the application, and you handle inconsistencies and conflicts. Common with multi-leader and leaderless replication.</li>
+<li><strong>Strong consistency:</strong>
+<ul>
+<li>applications need not worry about replication internals</li>
+<li>the system behaves as if it were a single node. Simpler for developers, but costs performance, and faults an eventually consistent system tolerates can cause outages here.</li>
+</ul>
+</li>
+</ul>
+</li>
+<li>Which is better depends on the application
+<ul>
+<li>If users edit offline, eventual consistency is inevitable (sync engines, chapter 6), though hard for applications</li>
+<li>With replicas in datacentres with fast, reliable links, strong consistency is often appropriate.</li>
+</ul>
+</li>
+<li>This chapter covers the strongly consistent approach in three areas:
+<ul>
+<li>a precise definition of &quot;strong consistency&quot;: <strong>linearizability</strong></li>
+<li>generating IDs and timestamps, which is closely connected</li>
+<li>how a distributed system can be linearizable and fault-tolerant: <strong>consensus algorithms</strong></li>
+</ul>
+</li>
+<li>These topics are notorious for being hard to implement:
+<ul>
+<li>systems work with no faults but fall apart under an unlucky combination of faults or message orderings. The chapter keeps to informal intuition</li>
+<li>serious work on consensus needs much deeper theory.</li>
+</ul>
+</li>
+</ul>
+<h2 id="10-2-linearizability">10.2 Linearizability</h2>
+<ul>
+<li>To make a replicated database as simple to use as possible, make it behave like a consistent single-node database: no replication lag, conflicts or other inconsistencies to think about, with the fault tolerance.</li>
+<li>This is <strong>linearizability</strong> (also called atomic consistency, strong consistency, immediate consistency, external consistency)
+<ul>
+<li>The basic idea: make the system appear as if there is <strong>one copy of the data and all operations on it are atomic</strong>.</li>
+</ul>
+</li>
+<li>After one client's write completes, all clients reading must see the value just written
+<ul>
+<li>The value read must be the most recent, never from a stale cache or replica: linearizability is a <strong>recency guarantee</strong>.</li>
+</ul>
+</li>
+<li>Figure 10-1, a nonlinearizable sports site:
+<ul>
+<li>Aaliyah and Bryce sit together</li>
+<li>Just after the final score, Aaliyah refreshes, sees the winner, and tells Bryce</li>
+<li>Bryce reloads, but his request goes to a lagging replica showing the game still on</li>
+<li>Had they reloaded simultaneously, differing results would not surprise; but Bryce reloaded after hearing Aaliyah, so he expects a result at least as recent as hers</li>
+<li>His stale result violates linearizability.</li>
+</ul>
+</li>
+</ul>
+<p><img src="/book-digest/designing-data-intensive-applications/img/ddia-10-sports-site.svg" alt="Figure 10-1: a nonlinearizable sports site" loading="lazy" /></p>
+<h3 id="what-makes-a-system-linearizable">What makes a system linearizable?</h3>
+<ul>
+<li>Figure 10-2:
+<ul>
+<li>three clients read and write one object <code>x</code>, called a <strong>register</strong> in theory (a key in a key-value store, a row, a document)</li>
+<li>Each bar is a request: start when sent, end when the response is received</li>
+<li>Because of variable delays the client does not know when the database processed it, only that it was between send and receive.</li>
+</ul>
+</li>
+<li>Operations: <code>Read(x) =&gt; v</code> (the database returned v) and <code>Write(x, v) =&gt; r</code> (r is OK or Error). <code>x</code> starts at 0; client C writes 1 while A and B poll:
+<ul>
+<li>A's first read completes before the write begins, so it must return 0</li>
+<li>A's last read starts after the write completed, so a linearizable database must return 1</li>
+<li>reads overlapping the write are concurrent with it and may return 0 or 1</li>
+</ul>
+</li>
+<li>That alone is insufficient:
+<ul>
+<li>readers could see the value flip back and forth during a write, unlike &quot;a single copy&quot;</li>
+<li>The extra constraint (Figure 10-3): there is some point in time during the write at which <code>x</code> atomically flips from 0 to 1, so <strong>once any read returns the new value, all later reads (same or other clients) must too</strong>, even if the write has not completed</li>
+<li>A read begun strictly after A's read of 1 must return 1.</li>
+</ul>
+</li>
+<li>Figure 10-4 adds an operation, <code>CAS(x, vold, vnew) =&gt; r</code>:
+<ul>
+<li>if <code>x</code> equals <code>vold</code>, atomically set it to <code>vnew</code></li>
+<li>otherwise leave unchanged and return an error. Each operation is marked at the instant it appears to run</li>
+<li>joined in order the markers must form a valid sequence for a register (each read returns the latest write) and <strong>always move forward in time, never backward</strong>. Details:</li>
+<li>B sent a read, then D a write of 0, then A a write of 1, yet B's read returns 1: fine, the three are concurrent, and the order processed (D's write, A's write, B's read) is acceptable</li>
+<li>B's read returned 1 before A received its write's OK: fine, the OK was just delayed</li>
+<li>no transaction isolation is assumed: C reads 1 then 2 because B changed it; CAS checks for concurrent change: B's and C's CAS succeed, D's fails</li>
+<li>B's final read (shaded) is <strong>not</strong> linearizable: concurrent with C's CAS changing 2 to 4, it would normally be allowed to return 2, but A had already read 4 before B's read began, so B may not read older data than A</li>
+</ul>
+</li>
+<li>You can test linearizability (expensively) by recording the timings of all requests and responses and checking whether they can be arranged into a valid sequential order.</li>
+<li>Weaker consistency models exist, as with isolation levels:
+<ul>
+<li>read-after-write, monotonic reads and consistent prefix reads (chapter 6) are examples</li>
+<li>Linearizability includes all of these and more: the strongest model in common use.</li>
+</ul>
+</li>
+</ul>
+<p><img src="/book-digest/designing-data-intensive-applications/img/ddia-10-linearizable-register.svg" alt="Figures 10-2 to 10-4: what linearizable reads and writes look like" loading="lazy" /></p>
+<div class="callout c-warning"><div class="callout-title">Linearizability versus serializability</div><div class="callout-body">
+<ul>
+<li><strong>Serializability</strong> is a transaction isolation level: transactions that read and write several objects behave as if executed in some serial order (not necessarily the real order).</li>
+<li><strong>Linearizability</strong> is a guarantee on reads and writes of a single register (object); it does not group operations into transactions, so it does not prevent multi-object problems such as write skew. But it is a <strong>recency guarantee</strong>: if one operation finishes before another starts, the later one sees a state at least as new. Serializability has no such requirement; stale reads are allowed.</li>
+<li>Sequential consistency is something else again (not covered).</li>
+<li>A database may offer both: <strong>strict serializability</strong> or <strong>strong one-copy serializability (strong-1SR)</strong>. Single-node databases are typically linearizable. With optimistic distributed methods like SSI it is more complicated: CockroachDB gives serializability and some recency guarantees on reads, not strict serializability (which needs expensive coordination); Spanner and FoundationDB offer strict serializability.</li>
+<li>Consistency model and isolation level can largely be chosen independently.</li>
+</ul>
+</div></div>
+<h3 id="relying-on-linearizability">Relying on linearizability</h3>
+<ul>
+<li>Viewing a final score is frivolous; but linearizability is important in several areas.</li>
+</ul>
+<p><strong>Locking and leader election</strong></p>
+<ul>
+<li>Single-leader replication needs exactly one leader (no split brain)
+<ul>
+<li>One way to elect: a lease; each starting node tries to acquire it and the winner is leader</li>
+<li>The mechanism must be linearizable: no two nodes may acquire the lease at once.</li>
+</ul>
+</li>
+<li>Coordination services such as <strong>Apache ZooKeeper</strong> and <strong>etcd</strong> implement leases and leader election with consensus algorithms for fault-tolerant linearizable operations
+<ul>
+<li>Many subtle details (the fencing issue, chapter 9)</li>
+<li>Apache Curator gives higher-level recipes on ZooKeeper</li>
+<li>a linearizable store is the foundation.</li>
+</ul>
+</li>
+<li>Strictly, ZooKeeper has linearizable writes but reads may be stale (not guaranteed to come from the current leader); etcd v3 gives linearizable reads by default.</li>
+<li>Finer-grained locking:
+<ul>
+<li>Oracle Real Application Clusters (RAC) uses a lock per disk page, nodes sharing disk storage</li>
+<li>these linearizable locks are on the critical path, so deployments use a dedicated cluster interconnect network.</li>
+</ul>
+</li>
+</ul>
+<p><strong>Constraints and uniqueness guarantees</strong></p>
+<ul>
+<li>A username or email must identify one user; two files cannot share a path
+<ul>
+<li>Enforcing it at write time (one of two concurrent creators gets an error) needs linearizability</li>
+<li>Registering is like acquiring a lock on the name, or an atomic CAS setting the name to the claiming user's ID if free.</li>
+</ul>
+</li>
+<li>Similar: a bank balance never negative, stock never oversold, two people not booking the same seat. Each needs a single up-to-date value all nodes agree on.</li>
+<li>Loose treatment is sometimes acceptable (overbooked flights:
+<ul>
+<li>move customers and compensate), so linearizability may not be needed (see &quot;Timeliness and integrity&quot;, chapter 13)
+<ul>
+<li>But a hard uniqueness constraint as in relational databases requires linearizability</li>
+</ul>
+</li>
+<li>foreign-key and attribute constraints can be implemented without it.</li>
+</ul>
+</li>
+</ul>
+<p><strong>Cross-channel timing dependencies</strong></p>
+<ul>
+<li>In Figure 10-1, without Aaliyah's voice Bryce would not have known his result was stale: the violation was noticed through an extra communication channel.</li>
+<li>Computer example (Figure 10-5):
+<ul>
+<li>users upload a video</li>
+<li>a background transcoder makes a low-quality version
+<ul>
+<li>The web server writes the video to file storage, then puts a transcode instruction on a message queue (not the video itself, since brokers suit small messages)</li>
+<li>If storage is linearizable it works</li>
+</ul>
+</li>
+<li>if not, the queue (steps 3 and 4) may beat the storage's internal replication, so the transcoder (step 5) may fetch an old version or nothing, producing a transcoded file permanently inconsistent with the original.</li>
+</ul>
+</li>
+<li>Two channels (storage and queue) race without linearizability's recency guarantee. Same for a mobile push notification followed by a fetch from a lagging replica.</li>
+<li>Linearizability is the simplest fix; if you control the extra channel you can use alternatives like those for read-your-writes, at extra complexity.</li>
+</ul>
+<p><img src="/book-digest/designing-data-intensive-applications/img/ddia-10-cross-channel.svg" alt="Figure 10-5: two channels, a race without linearizability" loading="lazy" /></p>
+<h3 id="implementing-linearizable-systems">Implementing linearizable systems</h3>
+<ul>
+<li>Simplest: one copy of the data, but that cannot tolerate faults. Rechecking the replication methods of chapter 6:</li>
+</ul>
+<table>
+<thead>
+<tr>
+<th>Replication</th>
+<th>Linearizable?</th>
+<th>Why</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Single-leader</td>
+<td>potentially</td>
+<td>reads and writes all on the leader are likely linearizable, if you know for sure who the leader is: a deluded former leader serving requests violates it; with asynchronous replication failover can lose committed writes, violating durability and linearizability. Sharding with a leader per shard does not matter, since it is a single-object guarantee (cross-shard transactions differ)</td>
+</tr>
+<tr>
+<td>Consensus algorithms</td>
+<td>likely</td>
+<td>essentially single-leader replication with automatic election and failover, designed to prevent split brain: ZooKeeper uses Zab, etcd uses Raft. But reads served without checking that the node is still leader can be stale after a new election</td>
+</tr>
+<tr>
+<td>Multi-leader</td>
+<td>not</td>
+<td>concurrent writes on several leaders replicated asynchronously, so conflicts need resolution</td>
+</tr>
+<tr>
+<td>Leaderless</td>
+<td>probably not</td>
+<td>quorums (w + r &gt; n) do not give strong consistency; LWW on time-of-day clocks (Cassandra, ScyllaDB) is almost certainly nonlinearizable because of clock skew</td>
+</tr>
+</tbody>
+</table>
+<ul>
+<li>Figure 10-6:
+<ul>
+<li>even with quorums, race conditions arise with variable network delays. <code>x</code> starts at 0</li>
+<li>a writer sends 1 to all three replicas (n = 3, w = 3). Concurrently, client A reads from a quorum of two (r = 2) and sees 1 on one node and 0 on the other</li>
+<li>client B reads a different quorum of two and gets 0 from both. The quorum condition holds (w + r &gt; n), yet B began after A finished and returns the old value: not linearizable.</li>
+</ul>
+</li>
+<li>It can be done at a cost:
+<ul>
+<li>a reader performs <strong>read repair synchronously</strong> before returning, and a writer first reads the latest state from a quorum to get the latest timestamp and ensure its write is greater
+<ul>
+<li>Riak does not do synchronous read repair (performance)</li>
+</ul>
+</li>
+<li>Cassandra waits for read repair on quorum reads but still loses linearizability through time-of-day timestamps.</li>
+</ul>
+</li>
+<li>Only linearizable reads and writes can be built this way:
+<ul>
+<li>a linearizable CAS needs a consensus algorithm</li>
+<li>Safest assumption: a Dynamo-style leaderless system is not linearizable, even with quorums.</li>
+</ul>
+</li>
+</ul>
+<p><img src="/book-digest/designing-data-intensive-applications/img/ddia-10-quorum-race.svg" alt="Figure 10-6: a nonlinearizable quorum execution" loading="lazy" /></p>
+<h3 id="the-cost-of-linearizability">The cost of linearizability</h3>
+<ul>
+<li>Multi-leader suits multi-region replication (chapter 6)
+<ul>
+<li>Figure 10-7: a network interruption between two regions (each region's own network works and clients reach their local region): a <strong>network partition</strong>.</li>
+<li><strong>multi-leader:</strong> each region keeps operating normally; writes queue and are exchanged when connectivity returns</li>
+<li><strong>single-leader:</strong>
+<ul>
+<li>the leader is in one region</li>
+<li>all writes and linearizable reads go to it. Clients in a follower region cannot reach it, so they cannot write or read linearizably</li>
+<li>they can read from the follower but may get stale data
+<ul>
+<li>If the application needs linearizable reads and writes, the regions that cannot contact the leader are unavailable until the link is repaired.</li>
+</ul>
+</li>
+</ul>
+</li>
+</ul>
+</li>
+</ul>
+<p><strong>The CAP theorem</strong></p>
+<ul>
+<li>Not specific to single- or multi-leader, nor to multi-region: any linearizable database has this problem, in any unreliable network, even within one region. The trade-off:
+<ul>
+<li>if the application requires linearizability and some replicas are disconnected, those replicas cannot process requests: they wait or return an error (either way unavailable): <strong>CP</strong> (consistent under network partitions)</li>
+<li>if it does not require linearizability, each replica can process requests independently while disconnected (multi-leader): available but nonlinearizable: <strong>AP</strong> (available under partitions)</li>
+</ul>
+</li>
+<li>So applications not needing linearizability tolerate network problems better
+<ul>
+<li>Popularly known as the <strong>CAP theorem</strong>, named by Eric Brewer in 2000, though the trade-off was known to designers since the 1970s.</li>
+</ul>
+</li>
+<li>CAP began as a rule of thumb without precise definitions to start a discussion. Then many distributed databases offered linearizable semantics on clusters with shared storage
+<ul>
+<li>CAP encouraged exploring shared-nothing designs for large-scale web services, and helped trigger the NoSQL movement of the mid-2000s.</li>
+</ul>
+</li>
+<li>Formally it has very narrow scope:
+<ul>
+<li>one consistency model (linearizability) and one fault (network partitions, which according to Google data cause less than 8% of incidents)</li>
+<li>It says nothing of network delays, dead nodes or other trade-offs, so it has little practical value for designing systems.</li>
+</ul>
+</li>
+<li><strong>PACELC</strong>
+<ul>
+<li>generalises it: during a partition (P) choose availability (A) or consistency (C)</li>
+<li>else (E), with no partition, choose latency (L) or consistency (C). It inherits CAP's counterintuitive definitions.</li>
+</ul>
+</li>
+<li>Many more impossibility results exist; CAP is superseded by more precise ones and is of mostly historical interest.</li>
+</ul>
+<div class="callout c-warning"><div class="callout-title">The unhelpful CAP theorem</div><div class="callout-body">
+<ul>
+<li>&quot;Pick two of consistency, availability, partition tolerance&quot; is misleading: partitions are a fault you do not choose; the only way to have none is no network, i.e. one replica, which is not highly available either.</li>
+<li>When the network works, a system can be both consistent and available; when a fault occurs choose: &quot;consistent or available when partitioned&quot;. A more reliable network faces the choice less often but not never.</li>
+<li>Other flaws: consistency means linearizability only, and CAP's availability definition does not match the everyday meaning, so many highly available systems do not meet it; some designers deliberately provide neither CAP's linearizability nor its availability, so they are neither CP nor AP.</li>
+<li>Best not to dwell on it.</li>
+</ul>
+</div></div>
+<p><strong>Linearizability and network delays</strong></p>
+<ul>
+<li>Few systems are linearizable in practice
+<ul>
+<li>Even RAM on a modern multi-core CPU is not: a write by a thread on one core is not guaranteed to be read by a thread on another shortly after, without a memory barrier (fence)</li>
+<li>Each core has its own cache and store buffer; reads come from cache and changes go to main memory asynchronously</li>
+<li>This is for performance.</li>
+</ul>
+</li>
+<li>CAP cannot justify this:
+<ul>
+<li>within one computer communication is assumed reliable and a core disconnected from the rest is not expected to carry on</li>
+<li>The reason for dropping linearizability is performance, not fault tolerance</li>
+<li>Likewise many distributed databases skip linearizability mainly for performance</li>
+<li>Linearizable systems have higher latency all the time, not only during faults.</li>
+</ul>
+</li>
+<li>Can a more efficient implementation exist? Apparently not:
+<ul>
+<li>Attiya and Welch proved that linearizability needs read and write response time at least proportional to the uncertainty of network delays</li>
+<li>With highly variable delays (most networks) linearizable operations are inevitably slow; weaker models can be much faster</li>
+<li>Chapter 13 covers ways to avoid linearizability without sacrificing correctness.</li>
+</ul>
+</li>
+</ul>
+<p><img src="/book-digest/designing-data-intensive-applications/img/ddia-10-cap.svg" alt="The CAP trade-off and the cost of linearizability" loading="lazy" /></p>
+<h2 id="10-3-id-generators-and-logical-clocks">10.3 ID generators and logical clocks</h2>
+<ul>
+<li>Records need unique IDs (primary keys)
+<ul>
+<li>On one node an autoincrementing integer is common: 64 bits (or 32 if you are sure of under 4 billion records, which is risky)</li>
+<li>Its ID order also shows creation order: Figure 10-8's chat app assigns increasing IDs: Aaliyah's question gets ID 1 and Bryce's answer ID 3.</li>
+</ul>
+</li>
+<li>A single-node ID generator is itself a linearizable system:
+<ul>
+<li>each request is an atomic increment-and-return of the old value (<strong>fetch-and-add</strong>). If Aaliyah's post completes before Bryce's begins, Bryce's ID is greater</li>
+<li>Aaliyah's and Caleb's messages are concurrent, so only uniqueness is required.</li>
+</ul>
+</li>
+<li>Easy in memory with the CPU's atomic increment; making it persistent across restarts takes more work. The real problems:
+<ul>
+<li>a single point of failure</li>
+<li>slow for records created in another region (a round trip across the planet for an ID)</li>
+<li>a possible bottleneck at high write throughput</li>
+</ul>
+</li>
+<li>Alternatives:</li>
+</ul>
+<table>
+<thead>
+<tr>
+<th>Scheme</th>
+<th>How</th>
+<th>Ordering</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Sharded ID assignment</td>
+<td>several nodes (one even, one odd), or reserved shard bits in the ID</td>
+<td>compact, but order lost: IDs 16 and 17 from different nodes do not show which came first</td>
+</tr>
+<tr>
+<td>Preallocated blocks</td>
+<td>node A claims 1 to 1,000, node B 1,001 to 2,000; each hands out IDs locally and asks for a new block when low</td>
+<td>no correct ordering: a later message can get an ID in an earlier block</td>
+</tr>
+<tr>
+<td>Random UUIDs (GUIDs)</td>
+<td>generated locally with no communication; 128 bits; version 4 is essentially a very long random number</td>
+<td>order random, so no information about recency</td>
+</tr>
+<tr>
+<td>Wall-clock timestamp made unique</td>
+<td>time-of-day timestamp in the most significant bits, plus a shard number and per-shard sequence or a long random value; used by version 7 UUIDs, X's Snowflake, ULIDs, Hazelcast Flake ID, MongoDB ObjectIDs</td>
+<td>approximate ordering at best</td>
+</tr>
+</tbody>
+</table>
+<ul>
+<li>All are unique with vanishing collision probability but have much weaker ordering than a single-node counter
+<ul>
+<li>Wall-clock IDs can be wrong if an earlier write uses a slightly fast clock and a later one a slow clock; with clock jumps even one node's timestamps may order wrongly</li>
+<li>So they are unlikely to be linearizable</li>
+<li>High-precision sync (atomic clocks, GPS) reduces the issue, but ideally we want unique, correctly ordered IDs without special hardware: logical clocks.</li>
+</ul>
+</li>
+</ul>
+<h3 id="logical-clocks">Logical clocks</h3>
+<ul>
+<li>Time-of-day and monotonic clocks are <strong>physical clocks</strong>:
+<ul>
+<li>hardware measuring time. A <strong>logical clock</strong> is an algorithm that counts events</li>
+<li>its timestamp does not give the time, but two timestamps show which is earlier.</li>
+</ul>
+</li>
+<li>Requirements:
+<ul>
+<li>timestamps are compact (a few bytes) and unique</li>
+<li>any two are comparable: <strong>totally ordered</strong></li>
+<li>the order is <strong>consistent with causality</strong>: if A happened before B, A's timestamp is less than B's</li>
+</ul>
+</li>
+<li>A single-node ID generator meets them; the distributed generators above do not meet the causal ordering.</li>
+</ul>
+<p><strong>Lamport timestamps</strong></p>
+<ul>
+<li>A simple method consistent with causality:
+<ul>
+<li>the <strong>Lamport clock</strong>, proposed in 1978 by Leslie Lamport, one of the most-cited papers in the field</li>
+<li>It gives a total order but <strong>not linearizability</strong>: it does not tell whether a value is up to date, only assigns IDs so that if A happened before B, A's ID is less than B's.</li>
+</ul>
+</li>
+<li>Figure 10-9:
+<ul>
+<li>each node has a unique ID (Aaliyah, Bryce, Caleb, in practice a random UUID) and a counter of operations processed. A timestamp is a pair <strong>(counter, node ID)</strong></li>
+<li>the node ID makes ties unique.</li>
+<li>generating a timestamp: increment the local counter and use the new value</li>
+<li>on seeing another node's timestamp with a greater counter, raise your local counter to match it</li>
+<li>example: Aaliyah and Caleb post without seeing each other's messages, each incrementing to counter 1; Bryce receives both and moves his counter to 1; his reply to Aaliyah gets counter 2</li>
+<li>compare by counter first, then by node ID lexicographically: (1, Aaliyah) &lt; (1, Caleb) &lt; (2, Bryce)</li>
+</ul>
+</li>
+</ul>
+<p><strong>Hybrid logical clocks</strong></p>
+<ul>
+<li>Lamport timestamps capture order but:
+<ul>
+<li>they have no relation to physical time, so you cannot find all messages posted on a date without storing physical time too</li>
+<li>if two nodes never communicate, one's increments never reach the other, so events around the same time can have wildly different counters</li>
+</ul>
+</li>
+<li>A <strong>hybrid logical clock</strong> combines a time-of-day clock with Lamport ordering
+<ul>
+<li>Like a physical clock it counts seconds or microseconds
+<ul>
+<li>like a Lamport clock, on seeing a greater timestamp from another node it moves its own value forward to match, so if one clock runs fast others follow when they communicate</li>
+</ul>
+</li>
+<li>Each generated timestamp also increments, so the clock moves monotonically even if the physical clock jumps back (NTP adjustment), possibly slightly ahead of the physical clock (the algorithm keeps the gap small).</li>
+</ul>
+</li>
+<li>You can treat it almost like an ordinary timestamp with the added property of being consistent with happens-before, needing no special hardware, only roughly synchronised clocks
+<ul>
+<li>Used by CockroachDB.</li>
+</ul>
+</li>
+</ul>
+<p><strong>Lamport and hybrid logical clocks versus vector clocks</strong></p>
+<ul>
+<li>Snapshot isolation is implemented by giving each transaction an ID and showing writes of lower IDs and hiding higher (chapter 8)
+<ul>
+<li>Lamport and hybrid logical clocks are a good way to generate those IDs, because the snapshot is then consistent with causality.</li>
+</ul>
+</li>
+<li>When several timestamps are generated concurrently, these algorithms order them arbitrarily, so from two timestamps you generally cannot tell whether they were concurrent or one happened before the other
+<ul>
+<li>(In Figure 10-9 equal counters show Aaliyah's and Caleb's messages were concurrent; with different counters you cannot tell.)</li>
+</ul>
+</li>
+<li>To detect concurrency use a <strong>vector clock</strong>:
+<ul>
+<li>a counter per node stored with each write</li>
+<li>If A has a higher counter than B for one node and B a higher counter than A for another, they are concurrent (see &quot;Detecting concurrent writes&quot;, chapter 6)</li>
+<li>Downside: potentially one integer per node in the system, much more space.</li>
+</ul>
+</li>
+</ul>
+<p><img src="/book-digest/designing-data-intensive-applications/img/ddia-10-logical-clocks.svg" alt="Lamport timestamps and hybrid logical clocks" loading="lazy" /></p>
+<h3 id="linearizable-id-generators">Linearizable ID generators</h3>
+<ul>
+<li>Lamport and hybrid logical clocks are weaker than the single-node linearizable generator
+<ul>
+<li>Linearizability requires that if request A completes before B begins, B gets the higher ID even if they never communicated</li>
+<li>A Lamport clock only guarantees a node generates timestamps greater than any it has seen; nothing about timestamps it has not seen.</li>
+</ul>
+</li>
+<li>Figure 10-10, where it matters:
+<ul>
+<li>user A's account is public; on a laptop they set it to private, then on a phone upload an embarrassing photo, expecting the new restrictions</li>
+<li>Account permissions and photos live in two databases (or shards), each stamping writes with a Lamport or hybrid logical clock</li>
+<li>The photos database did not read from the accounts database, so its counter may lag and the photo upload gets a lower timestamp than the settings change</li>
+<li>A viewer's MVCC snapshot read has a timestamp above the photo's but below the settings change: the system decides the account was still public and shows the photo.</li>
+</ul>
+</li>
+<li>Fixes:
+<ul>
+<li>the photos database could read account status before writing (easy to forget)</li>
+<li>a single device could track its last write timestamp (not with a laptop and a phone)
+<ul>
+<li>Simplest: a <strong>linearizable ID generator</strong>, ensuring the upload gets a greater ID than the permissions change.</li>
+</ul>
+</li>
+</ul>
+</li>
+</ul>
+<p><strong>Implementing a linearizable ID generator</strong></p>
+<ul>
+<li>Simplest:
+<ul>
+<li>really use one node that does three things: atomically increment a counter and return it, persist it (no duplicate IDs after a restart), and replicate it for fault tolerance (single-leader replication)</li>
+<li>TiDB/TiKV does this and calls it a <strong>timestamp oracle</strong>, inspired by Google's Percolator.</li>
+</ul>
+</li>
+<li>Optimisation:
+<ul>
+<li>persist and replicate a record describing a batch of IDs, then hand them out in sequence</li>
+<li>persist the next batch before running out. After a crash or failover some IDs are skipped, but none duplicated or out of order.</li>
+</ul>
+</li>
+<li>It cannot easily be sharded (independent shards lose the linearizable order) or spread across regions (all ID requests go to one region)
+<ul>
+<li>Its job is simple, so one node handles high throughput.</li>
+</ul>
+</li>
+<li>Without a single node, do what Spanner does:
+<ul>
+<li>a physical clock giving a range of timestamps (uncertainty), then wait out the interval before returning</li>
+<li>If the interval is correct, a request completing before another begins gets a smaller timestamp, with no communication, even across regions</li>
+<li>Downside: hardware and software support for tightly synchronised clocks and uncertainty intervals.</li>
+</ul>
+</li>
+</ul>
+<p><img src="/book-digest/designing-data-intensive-applications/img/ddia-10-id-generator.svg" alt="Figure 10-10: a nonlinearizable ID generator leaks a photo" loading="lazy" /></p>
+<p><strong>Enforcing constraints using logical clocks</strong></p>
+<ul>
+<li>A linearizable CAS implements locks and uniqueness
+<ul>
+<li>Is a logical clock or linearizable ID generator enough? Not quite</li>
+<li>Nodes racing for a lock or username could get timestamps and the lowest wins; with a linearizable clock no later request gets a lower one.</li>
+</ul>
+</li>
+<li>But how does a node know its timestamp is lowest? It must hear from every node that might have generated one
+<ul>
+<li>if one has failed or is unreachable the system grinds to a halt, since that node's timestamp might be lower. Not fault tolerant.</li>
+</ul>
+</li>
+<li>For fault-tolerant locks and leases we need something stronger: <strong>consensus</strong>.</li>
+</ul>
+<h2 id="10-4-consensus">10.4 Consensus</h2>
+<ul>
+<li>Several things are easy on one node and hard with fault tolerance:
+<ul>
+<li>linearizable database: all reads and writes on one leader; how do you fail over without split brain, and how do you know a node that thinks it leads has not been voted out while paused?</li>
+<li>a linearizable ID generator on one node is a counter with atomic fetch-and-add; what if it crashes?</li>
+<li>an atomic CAS (to decide who gets a lock or lease, or a unique file or user name) is a CPU instruction on one node; how to make it fault tolerant?</li>
+</ul>
+</li>
+<li>All are instances of <strong>consensus</strong>: getting several nodes to agree on a single value. Fundamental and infamously difficult; many systems have gotten it wrong.</li>
+<li>Best-known algorithms:
+<ul>
+<li><strong>Viewstamped Replication</strong>, <strong>Paxos</strong>, <strong>Raft</strong>, <strong>Zab</strong></li>
+<li>Similar but not the same</li>
+<li>All assume a non-Byzantine model: messages may be delayed or dropped and nodes may crash, restart or disconnect, but follow the protocol</li>
+<li>Byzantine-tolerant consensus exists (a common assumption: fewer than one third Byzantine) and is used in blockchains; out of scope.</li>
+</ul>
+</li>
+</ul>
+<h3 id="the-impossibility-of-consensus">The impossibility of consensus</h3>
+<ul>
+<li>The <strong>FLP result</strong> (Fischer, Lynch, Paterson) proves no algorithm can always reach consensus if a node may crash
+<ul>
+<li>Yet we discuss consensus algorithms</li>
+<li>FLP does not say consensus is impossible, only that termination cannot be guaranteed</li>
+<li>and it assumes a deterministic algorithm in the asynchronous model, i.e. no clocks or timeouts. With timeouts to suspect crashes (even wrongly) consensus is solvable</li>
+<li>so is allowing random numbers. In practice distributed systems usually achieve consensus.</li>
+</ul>
+</li>
+</ul>
+<h3 id="the-many-faces-of-consensus">The many faces of consensus</h3>
+<ul>
+<li>Forms of the same problem:
+<ul>
+<li><strong>single-value consensus</strong>: like an atomic CAS; for locks, leases and uniqueness constraints</li>
+<li>an <strong>append-only log</strong>, formalised as <strong>total order broadcast</strong>; gives state machine replication, leader-based replication, event sourcing</li>
+<li>atomic <strong>fetch-and-add</strong> (increment)</li>
+<li><strong>atomic commitment</strong> of a multi-database or multi-shard transaction</li>
+</ul>
+</li>
+<li>They are all <strong>equivalent</strong>: a solution to one converts to any other.</li>
+</ul>
+<p><strong>Single-value consensus</strong></p>
+<ul>
+<li>Useful when a database starts or its leader fails and several nodes try to become leader
+<ul>
+<li>when nodes race for a lock or lease</li>
+<li>when people book the last seat or register one username. Nodes propose values (their own IDs) and the algorithm decides one. Properties:</li>
+<li><strong>uniform agreement:</strong> no two nodes decide differently</li>
+<li><strong>integrity:</strong> once decided, a node cannot change its mind</li>
+<li><strong>validity:</strong> a decided value was proposed by some node</li>
+<li><strong>termination:</strong> every node that does not crash eventually decides</li>
+</ul>
+</li>
+<li>For several decisions run one instance each (one per theatre seat).</li>
+<li>Agreement and integrity are the core:
+<ul>
+<li>everyone decides the same, irrevocably</li>
+<li>Validity rules out trivial solutions such as always deciding null</li>
+<li>Without fault tolerance the first three are easy: hard-code a &quot;dictator&quot; node; if it fails no decisions are possible</li>
+<li>All the difficulty comes from fault tolerance, which <strong>termination</strong> formalises: it must make progress even if some nodes fail, even if a crashed node never returns (imagine a landslide burying the datacentre).</li>
+</ul>
+</li>
+<li>If all nodes crash nothing can be decided
+<ul>
+<li>Any consensus algorithm needs at least a <strong>majority</strong> functioning to guarantee termination, and that majority can form a quorum</li>
+<li>Termination assumes fewer than half the nodes are unreachable</li>
+<li>most algorithms keep the safety properties (agreement, integrity, validity) even if a majority fails or the network breaks: an outage can stop progress but cannot corrupt the decision
+<ul>
+<li>Termination is liveness</li>
+</ul>
+</li>
+<li>the other three are safety (chapter 9).</li>
+</ul>
+</li>
+</ul>
+<p><strong>Compare-and-set as consensus</strong></p>
+<ul>
+<li>CAS compares the current value with an expected one and updates atomically if equal, otherwise returns an error
+<ul>
+<li>Fault-tolerant linearizable CAS gives consensus: set the object to null, each proposer does a CAS expecting null with its value</li>
+<li>the decided value is what the object holds.</li>
+</ul>
+</li>
+<li>Conversely consensus gives CAS:
+<ul>
+<li>propose the new values of all CAS invocations with the same expected value, set the object to the decided one</li>
+<li>other invocations return an error</li>
+<li>different expected values use separate runs.</li>
+</ul>
+</li>
+<li>So CAS and consensus are equivalent. See object-store conditional writes (chapter 6).</li>
+</ul>
+<p><strong>Shared logs as consensus</strong></p>
+<ul>
+<li>A log is a sequence of entries that every reader sees in the same order
+<ul>
+<li>A <strong>shared log</strong> lets several nodes request appends (single-leader replication: clients ask the leader, which appends, and followers apply in the same order)</li>
+<li>Properties:</li>
+<li><strong>eventual append:</strong> a node that requests a value and does not crash eventually reads it in an entry</li>
+<li><strong>reliable delivery:</strong> if one node reads an entry, every non-crashing node eventually does</li>
+<li><strong>append-only:</strong> a read entry is immutable; new entries only go after it; rereading shows the same entries in the same order, even after a restart</li>
+<li><strong>agreement:</strong> if two nodes both read entry e, they read exactly the same entries before it</li>
+<li><strong>validity:</strong> an entry's value was requested by a node</li>
+</ul>
+</li>
+<li>Implemented by <strong>total order broadcast</strong> (atomic broadcast, total order multicast): &quot;broadcast&quot; to add, &quot;delivered&quot; becomes an entry.</li>
+<li>Log to consensus:
+<ul>
+<li>every proposer requests addition</li>
+<li>the value in the first entry is decided. Consensus to log: a slot per future entry, one consensus instance per slot</li>
+<li>a node proposes its value for an undecided slot</li>
+<li>when a slot and all earlier ones are decided its value is appended</li>
+<li>a node whose value lost retries on a later slot.</li>
+</ul>
+</li>
+<li>Single-leader replication without failover fails liveness (stops delivering if the leader crashes); the challenge is safe automatic failover.</li>
+</ul>
+<p><strong>Fetch-and-add as consensus</strong></p>
+<ul>
+<li>With CAS, fetch-and-add is easy: read the counter, CAS expecting it with value plus 1, retry on failure; so fetch-and-add can be built from consensus.</li>
+<li>The reverse almost works:
+<ul>
+<li>start at 0</li>
+<li>each proposer does fetch-and-add</li>
+<li>whoever reads 0 wins. The losers know they lost but not who won</li>
+<li>if the winner crashes before telling them, they hang, and cannot pick another since the node that read 0 may return and decide its own value. So it does not terminate.</li>
+</ul>
+</li>
+<li>Exception:
+<ul>
+<li>with at most two proposers, each sends its value to the other, then does fetch-and-add</li>
+<li>the node reading 0 decides its own value, the other adopts the first's. So fetch-and-add has <strong>consensus number 2</strong></li>
+<li>CAS and shared logs solve it for any number of nodes (consensus number infinity).</li>
+</ul>
+</li>
+</ul>
+<p><strong>Atomic commitment as consensus</strong></p>
+<ul>
+<li>Atomic commitment (chapter 8:
+<ul>
+<li>2PC with a single-point-of-failure coordinator) resembles consensus, but with consensus any proposed value may be decided while atomic commit must abort if any participant voted abort
+<ul>
+<li>Properties: uniform agreement</li>
+</ul>
+</li>
+<li>integrity</li>
+<li><strong>validity</strong> (a commit means all voted commit; any abort vote means all abort)</li>
+<li><strong>nontriviality</strong> (if all vote commit and no timeouts, all commit)</li>
+<li>termination.</li>
+</ul>
+</li>
+<li>Consensus to atomic commit:
+<ul>
+<li>each node sends its vote to all others</li>
+<li>a node that has commit votes from itself and everyone proposes &quot;commit&quot; to a consensus algorithm, a node that sees an abort vote or times out proposes &quot;abort&quot;</li>
+<li>all act on the decision. &quot;Commit&quot; is proposed only if all voted commit. Some may propose abort and others commit if all voted commit but a timeout occurred</li>
+<li>that is fine as long as all do the same.</li>
+</ul>
+</li>
+<li>Atomic commit to consensus:
+<ul>
+<li>a proposer starts a transaction on a quorum, doing a single-node CAS to set a register to its value if unset</li>
+<li>vote commit if the CAS succeeded, abort otherwise. If the transaction commits its value is decided</li>
+<li>if aborted, retry in a new transaction. So atomic commit and consensus are equivalent too.</li>
+</ul>
+</li>
+</ul>
+<p><img src="/book-digest/designing-data-intensive-applications/img/ddia-10-consensus-forms.svg" alt="Everything is consensus: the equivalent problems" loading="lazy" /></p>
+<h3 id="consensus-in-practice">Consensus in practice</h3>
+<ul>
+<li>Most consensus systems provide <strong>shared logs</strong> (total order broadcast). Raft, Viewstamped Replication and Zab give a log out of the box
+<ul>
+<li>Paxos gives single-value consensus, but most Paxos users run <strong>Multi-Paxos</strong>, which gives a shared log.</li>
+</ul>
+</li>
+</ul>
+<p><strong>Using shared logs</strong></p>
+<ul>
+<li>Good for <strong>database replication</strong>:
+<ul>
+<li>each entry is a write and every replica applies the same writes in the same order deterministically, so all replicas converge: <strong>state machine replication</strong>, the principle behind event sourcing</li>
+<li>also useful for stream processing (chapter 12).</li>
+</ul>
+</li>
+<li>It also gives serializable transactions: each entry a deterministic transaction (stored procedure) executed in the same order everywhere (chapter 8).</li>
+<li>Sharded databases with strong consistency often keep a log per shard, which scales but limits cross-shard guarantees (consistent snapshots, foreign keys)
+<ul>
+<li>cross-shard serializable transactions need extra coordination.</li>
+</ul>
+</li>
+<li>A shared log adapts to other forms:
+<ul>
+<li>single-value consensus and CAS: decide the first entry</li>
+<li>many instances (a seat per theatre seat): include the seat number in entries, decide the first entry with that seat</li>
+<li>fetch-and-add: put the increment in the entry; the counter is the sum of entries so far; a counter of entries gives fencing tokens (ZooKeeper's <code>zxid</code>)</li>
+</ul>
+</li>
+</ul>
+<p><strong>From single-leader replication to consensus</strong></p>
+<ul>
+<li>Single-value consensus is easy with a dictator node, a shared log easy with a single appender
+<ul>
+<li>Fault tolerance when it fails is the question</li>
+<li>Traditional single-leader databases left failover to a human administrator: slow, and not meeting termination</li>
+<li>Consensus needs automatic leader choice (not all algorithms have a leader, but the common ones do).</li>
+</ul>
+</li>
+<li>The conundrum:
+<ul>
+<li>it seems we need consensus to elect a leader and a leader to do consensus</li>
+<li>The way out: algorithms do not guarantee one leader at a time, but an <strong>epoch number</strong> (Paxos ballot number, Viewstamped Replication view number, Raft term number), with a <strong>unique leader within each epoch</strong>.</li>
+</ul>
+</li>
+<li>A node that thinks the leader is dead (a timeout) starts an election with a new epoch number higher than any before
+<ul>
+<li>If two leaders from different epochs conflict (the old one was not dead), the <strong>higher epoch prevails</strong>.</li>
+</ul>
+</li>
+<li>Before appending an entry, a leader must check that no leader with a higher epoch exists, by collecting votes from a quorum (usually a majority)
+<ul>
+<li>A node votes yes only if it knows of no higher-epoch leader.</li>
+</ul>
+</li>
+<li>So two rounds of voting:
+<ul>
+<li>one to choose a leader, one on each proposed entry</li>
+<li>The quorums must overlap: if a proposal vote succeeds, at least one voter also took part in the latest successful election</li>
+<li>If the vote passes without revealing a higher epoch the leader can safely append.</li>
+</ul>
+</li>
+<li>It looks like 2PC but differs: any node can start an election and only a quorum need respond, while in 2PC only the coordinator asks for votes and every participant must say yes.</li>
+</ul>
+<p><strong>Subtleties of consensus</strong></p>
+<ul>
+<li>Common structure in Raft, Multi-Paxos, Viewstamped Replication and Zab: a quorum vote elects a leader, then a quorum vote for each appended entry
+<ul>
+<li>every entry is synchronously replicated to a quorum before the client is told, so it survives leader failure.</li>
+</ul>
+</li>
+<li>The details differ. A new leader must honour entries the old leader already appended: Raft lets a node become leader only if its log is at least as up to date as a majority of followers'
+<ul>
+<li>Paxos lets any node lead but requires it to bring its log up to date before appending new entries.</li>
+</ul>
+</li>
+</ul>
+<h3 id="consistency-versus-availability-in-leader-election">Consistency versus availability in leader election</h3>
+<ul>
+<li>To strictly guarantee the shared-log properties, the new leader must be up to date with any confirmed entries before processing writes or linearizable reads
+<ul>
+<li>A stale leader might overwrite entries the old leader wrote, violating append-only.</li>
+</ul>
+</li>
+<li>Sometimes properties are weakened to recover faster or at all:
+<ul>
+<li>Kafka offers <strong>unclean leader election</strong>, letting any replica lead even if not up to date</li>
+<li>with asynchronous replication no follower is guaranteed up to date when the leader fails.</li>
+</ul>
+</li>
+<li>Dropping the up-to-date requirement improves performance and availability, but you are &quot;on thin ice&quot;: consensus theory no longer applies, and chapter 9's problems can cause data loss or corruption.</li>
+<li>Another subtlety: entries proposed by the old leader whose append vote had not finished.</li>
+<li>For databases on consensus, turning writes into entries and replicating them to a quorum is not enough: <strong>linearizable reads</strong> must also go through a quorum vote to confirm the node is still the leader (etcd works this way).</li>
+<li>Standard algorithms assume a fixed voting set at creation; practice needs reconfiguration (adding regions, migrating by adding new nodes then removing old); extensions provide it.</li>
+</ul>
+<h3 id="pros-and-cons-of-consensus">Pros and cons of consensus</h3>
+<ul>
+<li>Complex and subtle, but a huge breakthrough:
+<ul>
+<li>&quot;single-leader replication done right&quot;, with automatic failover, no lost committed data and no split brain despite chapter 9's problems
+<ul>
+<li>Any system with automatic failover but no proven consensus algorithm is likely unsafe</li>
+</ul>
+</li>
+<li>a proven algorithm does not guarantee the whole system is correct, but is a good start.</li>
+</ul>
+</li>
+<li>Costs:
+<ul>
+<li>always needs a strict majority: three nodes tolerate one failure, five tolerate two</li>
+<li>every operation talks to a quorum, so adding nodes does not raise throughput; each added node makes it slower</li>
+<li>under a network partition only the majority side progresses; the rest are blocked</li>
+<li>relies on timeouts for failure detection: hard to tune with variable delay, especially across regions
+<ul>
+<li>too large means slow recovery, too small causes many needless elections and the system spends more time choosing leaders than working</li>
+</ul>
+</li>
+<li>sensitive to network problems: Raft can bounce leadership between two nodes, or force the leader to resign repeatedly, when one link is consistently unreliable
+<ul>
+<li>a <strong>pre-vote</strong> phase was added</li>
+<li>Paxos has similar issues</li>
+<li><strong>Egalitarian Paxos (EPaxos)</strong> and derivatives are leaderless and more robust against poorly performing nodes or links</li>
+</ul>
+</li>
+</ul>
+</li>
+</ul>
+<p><img src="/book-digest/designing-data-intensive-applications/img/ddia-10-consensus.svg" alt="Consensus: epochs, two quorum rounds and costs" loading="lazy" /></p>
+<h2 id="10-5-coordination-services">10.5 Coordination services</h2>
+<ul>
+<li>Consensus underlies linearizable operations in many distributed databases
+<ul>
+<li>A prominent family of users: <strong>coordination services</strong> such as ZooKeeper, etcd and Consul</li>
+<li>They look like key-value stores but are not for high write volumes or general storage</li>
+<li>they <strong>coordinate other distributed systems</strong>: Kubernetes relies on etcd</li>
+<li>Spark and Flink in high-availability mode rely on ZooKeeper. They hold small data that fits in memory (still written to disk), replicated by fault-tolerant consensus.</li>
+</ul>
+</li>
+<li>Modelled on Google's <strong>Chubby</strong> lock service. Features beyond consensus:
+<ul>
+<li><strong>locks and leases:</strong> an atomic fault-tolerant CAS lets only one of several nodes win</li>
+<li><strong>support for fencing:</strong> each log entry has a monotonically increasing ID: ZooKeeper <code>zxid</code> and <code>cversion</code>, etcd revision number</li>
+<li><strong>failure detection:</strong>
+<ul>
+<li>clients keep a long-lived session with heartbeats</li>
+<li>a brief interruption or server failure keeps leases</li>
+<li>if no heartbeat for longer than the lease timeout, the service assumes the client is dead and releases the lease (ZooKeeper's <strong>ephemeral nodes</strong>)</li>
+</ul>
+</li>
+<li><strong>change notifications:</strong> subscribe to key changes, learning when a client joins (a value it wrote) or fails (its session times out and its ephemeral nodes vanish) without polling</li>
+</ul>
+</li>
+<li>Failure detection and notifications do not need consensus but are useful beside the atomic operations and fencing that do.</li>
+</ul>
+<h3 id="managing-configuration">Managing configuration</h3>
+<ul>
+<li>Configuration (timeouts, thread pool sizes) can be key-value pairs
+<ul>
+<li>processes load them at start and subscribe to changes, applying or restarting. No consensus needed, but convenient if the service already runs</li>
+<li>alternatively poll a file or URL.</li>
+</ul>
+</li>
+</ul>
+<h3 id="allocating-work-to-nodes">Allocating work to nodes</h3>
+<ul>
+<li>Choosing a leader or primary among instances, with takeover on failure (single-leader databases, job schedulers, stateful systems).</li>
+<li>Assigning shards of a sharded resource (database, message streams, file storage, distributed actors) to nodes: when nodes join, shards move
+<ul>
+<li>when they leave or fail, others take over. Achieved with atomic operations, ephemeral nodes and notifications</li>
+<li>done correctly the application recovers without humans. Not easy, even with libraries such as Apache Curator, but better than writing consensus from scratch.</li>
+</ul>
+</li>
+<li>A dedicated service runs on a fixed set of nodes (usually three or five) however large the system it serves: consensus over thousands of nodes would be terribly inefficient, so &quot;outsource&quot; it.</li>
+<li>The data is slow-changing (a leader for shard 7 on a given IP changes over minutes or hours)
+<ul>
+<li>Not for data changing thousands of times a second: use a conventional database, or tools like Apache BookKeeper to replicate fast-changing service state.</li>
+</ul>
+</li>
+</ul>
+<h3 id="service-discovery">Service discovery</h3>
+<ul>
+<li>ZooKeeper, etcd and Consul are often used for service discovery (chapter 5): services register endpoints at startup
+<ul>
+<li>failure detection and notifications let clients track instances. If you already use the service for leases or elections it is natural.</li>
+</ul>
+</li>
+<li>But consensus is often overkill:
+<ul>
+<li>it does not need linearizability, and availability and speed matter more. Cache discovery information</li>
+<li>clients that cannot connect bypass the cache, retry with the latest value and update it</li>
+<li>a time-to-live (TTL) refreshes periodically (DNS-based discovery uses layered caches).</li>
+</ul>
+</li>
+<li>ZooKeeper supports <strong>observers</strong>:
+<ul>
+<li>replicas that get the log and keep a copy but do not vote</li>
+<li>Reads may be stale (not linearizable) but stay available during network interruptions and raise read throughput.</li>
+</ul>
+</li>
+</ul>
+<h2 id="summary-points">Summary points</h2>
+<ul>
+<li>Linearizability is a popular formalisation of strong consistency: replicated data appears as one copy with atomic operations
+<ul>
+<li>Useful if data must be up to date on read, or to resolve races (several nodes creating files with the same name)</li>
+<li>It is easy to understand (a database behaves like a variable in a single-threaded program) but slow, especially with large network delays, and many replication algorithms that look strongly consistent do not guarantee it.</li>
+</ul>
+</li>
+<li>ID generators:
+<ul>
+<li>a single-node autoincrement counter is linearizable but not fault tolerant</li>
+<li>Many distributed schemes do not order IDs consistently with real event order</li>
+<li>Lamport and hybrid logical clocks give causality-consistent order but not linearizability.</li>
+</ul>
+</li>
+<li>Consensus makes fault-tolerant linearizable replication possible: the group agrees on a single sequence of operations despite delayed messages or failed nodes, so the group behaves as one node processing operations in order
+<ul>
+<li>Classic formulation: decide a single value, with all nodes agreeing and unable to change their minds</li>
+<li>A wide range of problems reduce to consensus and are equivalent:</li>
+<li><strong>linearizable CAS:</strong> the register decides atomically whether to set its value</li>
+<li><strong>locks and leases:</strong> the lock decides which client acquired it</li>
+<li><strong>uniqueness constraints:</strong> the constraint decides which concurrent transaction succeeds and which gets a violation</li>
+<li><strong>shared logs:</strong> the log decides the order of concurrent appends (total order broadcast)</li>
+<li><strong>atomic transaction commit:</strong> the nodes of a distributed transaction decide the same way</li>
+<li><strong>linearizable fetch-and-add:</strong> decides the order of increments for an ID generator, though this one solves consensus only between two nodes (the others work for any number)</li>
+</ul>
+</li>
+<li>All are easy on one node or with a single decision maker
+<ul>
+<li>that is why single-leader databases give linearizable operations, uniqueness constraints and a replication log
+<ul>
+<li>But if the leader fails or becomes unreachable the system cannot progress until a human fails over.</li>
+</ul>
+</li>
+</ul>
+</li>
+<li>Raft and Paxos are essentially single-leader replication with built-in automatic leader election and failover
+<ul>
+<li>They ensure no committed write is lost on failover and no split brain, which requires every write and every linearizable read to be confirmed by a quorum (usually a majority): expensive, especially across regions, but unavoidable for this consistency and fault tolerance.</li>
+</ul>
+</li>
+<li>Coordination services such as ZooKeeper and etcd sit on consensus and give locks, leases, failure detection and change notification
+<ul>
+<li>If you want one of these things fault tolerantly, use a coordination service: it will not guarantee you get it right but probably helps.</li>
+</ul>
+</li>
+<li>Consensus theory has been built since the 1980s and lets systems tolerate all of chapter 9's faults without corrupting data, but it is not always the right tool: where strong consistency is not needed, weaker consistency with higher availability and performance, via leaderless or multi-leader replication, is common, and logical clocks help there.</li>
+</ul>
+<details class="callout c-note"><summary>Terms to carry forward</summary><div class="callout-body">
+<ul>
+<li><strong>Eventual consistency, strong consistency, linearizability (atomic, strong, immediate, external consistency), register, recency guarantee, strict serializability.</strong></li>
+<li><strong>CAP theorem, CP, AP, PACELC, memory barrier.</strong></li>
+<li><strong>Fetch-and-add, sharded IDs, UUID, Snowflake, logical clock, Lamport timestamp, hybrid logical clock, vector clock, timestamp oracle.</strong></li>
+<li><strong>Consensus, FLP result, uniform agreement, integrity, validity, termination, total order broadcast (shared log), state machine replication, epoch (ballot, view, term) number, Raft, Paxos, Multi-Paxos, Viewstamped Replication, Zab, EPaxos, unclean leader election, pre-vote.</strong></li>
+<li><strong>Coordination service, ZooKeeper, etcd, Consul, Chubby, ephemeral node, zxid, observer.</strong></li>
+</ul>
+</div></details>
+<h2 id="q-a">Q&amp;A</h2>
+<h2 id="source">Source</h2>
+<ul>
+<li>Martin Kleppmann and Chris Riccomini, <em>Designing Data-Intensive Applications</em>, 2nd edition, O'Reilly Media, 2026, chapter 10, <a href="https://www.oreilly.com/library/view/designing-data-intensive-applications/9781098119058/ch10.html" target="_blank" rel="noopener noreferrer">https://www.oreilly.com/library/view/designing-data-intensive-applications/9781098119058/ch10.html</a></li>
+<li>Opening adage: &quot;Never go to sea with two chronometers; take one or three&quot; (Frederick P. Brooks Jr., <em>The Mythical Man-Month</em>, 1995).</li>
+<li>CAP was named by Eric Brewer in 2000, the Lamport clock was proposed by Leslie Lamport in 1978 and the FLP result is by Fischer, Lynch and Paterson, as stated in the chapter
+<ul>
+<li>Its other references (about 94) are in the book and at <a href="https://github.com/ept/ddia2-references" target="_blank" rel="noopener noreferrer">https://github.com/ept/ddia2-references</a> .</li>
+</ul>
+</li>
+</ul>
+<h2 id="related">Related</h2>
+<ul>
+<li><a href="/book-digest/designing-data-intensive-applications/ddia-09-the-trouble-with-distributed-systems/">DDIA 9: The Trouble with Distributed Systems</a></li>
+<li><a href="/book-digest/designing-data-intensive-applications/ddia-11-batch-processing/">DDIA 11: Batch Processing</a></li>
+</ul>
+<nav class="pager"><a href="/book-digest/designing-data-intensive-applications/ddia-09-the-trouble-with-distributed-systems/">&larr; DDIA 9: The Trouble with Distributed Systems</a><a href="/book-digest/designing-data-intensive-applications/">Contents</a><a href="/book-digest/designing-data-intensive-applications/ddia-11-batch-processing/">DDIA 11: Batch Processing &rarr;</a></nav></main>
+<style>
+main img{cursor:zoom-in}
+#zb{position:fixed;inset:0;background:rgba(0,0,0,.92);z-index:9999;display:none;touch-action:none;overflow:hidden}
+#zb img{position:absolute;left:0;top:0;transform-origin:0 0;max-width:none;background:#fff;border-radius:6px;user-select:none;-webkit-user-drag:none;cursor:grab}
+#zx{position:fixed;top:10px;right:12px;z-index:10000;display:none;font:600 15px system-ui;color:#fff;background:rgba(255,255,255,.18);border:0;border-radius:20px;padding:8px 14px}
+</style>
+<div id="zb"></div><button id="zx" aria-label="Close">Close</button>
+<script>
+(function(){
+var zb=document.getElementById('zb'),zx=document.getElementById('zx'),im=null,s=1,x=0,y=0,mn=1,P={},d0=0,s0=1,last=0,moved=false;
+function ap(){im.style.transform='translate('+x+'px,'+y+'px) scale('+s+')';}
+function fit(){var W=zb.clientWidth,H=zb.clientHeight,w=im.naturalWidth||W,h=im.naturalHeight||H;mn=Math.min(W/w,H/h,1);im.style.width=w+'px';im.style.height=h+'px';s=mn;x=(W-w*s)/2;y=(H-h*s)/2;ap();}
+function clamp(){var W=zb.clientWidth,H=zb.clientHeight,w=im.naturalWidth*s,h=im.naturalHeight*s;x=w<=W?(W-w)/2:Math.min(0,Math.max(W-w,x));y=h<=H?(H-h)/2:Math.min(0,Math.max(H-h,y));}
+function zoomAt(cx,cy,ns){ns=Math.max(mn,Math.min(ns,mn*8));x=cx-(cx-x)*ns/s;y=cy-(cy-y)*ns/s;s=ns;clamp();ap();}
+function open(src,alt){im=new Image();im.alt=alt||'';im.draggable=false;zb.innerHTML='';zb.appendChild(im);zb.style.display='block';zx.style.display='block';document.body.style.overflow='hidden';im.onload=fit;im.src=src;if(im.complete&&im.naturalWidth)fit();}
+function close(){zb.style.display='none';zx.style.display='none';zb.innerHTML='';document.body.style.overflow='';P={};}
+document.addEventListener('click',function(e){var t=e.target;if(t.tagName==='IMG'&&t.closest('main')&&zb.style.display!=='block'){e.preventDefault();open(t.currentSrc||t.src,t.alt);}});
+zx.addEventListener('click',close);
+document.addEventListener('keydown',function(e){if(e.key==='Escape')close();});
+zb.addEventListener('wheel',function(e){e.preventDefault();zoomAt(e.clientX,e.clientY,s*(e.deltaY<0?1.15:1/1.15));},{passive:false});
+zb.addEventListener('pointerdown',function(e){zb.setPointerCapture(e.pointerId);P[e.pointerId]={x:e.clientX,y:e.clientY};moved=false;var k=Object.keys(P);if(k.length===2){var a=P[k[0]],b=P[k[1]];d0=Math.hypot(a.x-b.x,a.y-b.y);s0=s;}});
+zb.addEventListener('pointermove',function(e){if(!P[e.pointerId])return;var k=Object.keys(P),o=P[e.pointerId];if(k.length===1){x+=e.clientX-o.x;y+=e.clientY-o.y;if(Math.abs(e.clientX-o.x)+Math.abs(e.clientY-o.y)>2)moved=true;P[e.pointerId]={x:e.clientX,y:e.clientY};clamp();ap();}else if(k.length===2){P[e.pointerId]={x:e.clientX,y:e.clientY};var a=P[k[0]],b=P[k[1]];moved=true;zoomAt((a.x+b.x)/2,(a.y+b.y)/2,s0*Math.hypot(a.x-b.x,a.y-b.y)/d0);}});
+function up(e){if(!P[e.pointerId])return;var wasOne=Object.keys(P).length===1;delete P[e.pointerId];if(wasOne&&!moved){var n=Date.now();if(n-last<300){zoomAt(e.clientX,e.clientY,s>mn*1.5?mn:mn*3);last=0;}else last=n;}}
+zb.addEventListener('pointerup',up);zb.addEventListener('pointercancel',function(e){delete P[e.pointerId];});
+})();
+</script>
+<script>
+(function(){
+var h=document.documentElement;
+if(!/(^|\s)k(\s|$)/.test(h.className))return;
+try{
+var main=document.querySelector('main');if(!main)return;
+var G=32,W=0,PH=0,pg=0,np=1,fs=1.25,KEY='kpg:'+location.pathname,tm=null;
+function ls(k,v){try{if(v===undefined)return localStorage.getItem(k);localStorage.setItem(k,v);}catch(e){}return null;}
+var s0=parseFloat(ls('kfs'));if(s0>0.8&&s0<2.6)fs=s0;
+var kp=document.createElement('div');kp.id='kp';
+while(main.firstChild)kp.appendChild(main.firstChild);
+main.appendChild(kp);
+var f=document.createElement('div');f.id='kf';
+f.innerHTML='<button id="kfm" type="button">A&minus;</button><button id="kfp" type="button">A+</button><button id="kpv" type="button">&lsaquo; Back</button><span id="kn">1 / 1</span><button id="knx" type="button">Next &rsaquo;</button><a href="?kindle=0">Exit</a>';
+document.body.appendChild(f);
+h.className+=' kp';
+var kn=document.getElementById('kn'),bp=document.getElementById('kpv'),bn=document.getElementById('knx');
+function lay(keep){
+  var fr=np>1?pg/(np-1):0;
+  document.body.style.height=window.innerHeight+'px';
+  document.body.style.fontSize=fs+'em';
+  var cs=getComputedStyle(main);
+  W=Math.floor(main.clientWidth-parseFloat(cs.paddingLeft)-parseFloat(cs.paddingRight));
+  PH=Math.floor(main.clientHeight-parseFloat(cs.paddingTop)-parseFloat(cs.paddingBottom));
+  if(W<100||PH<100)return;
+  kp.style.width=W+'px';kp.style.height=PH+'px';
+  kp.style.webkitColumnWidth=W+'px';kp.style.columnWidth=W+'px';
+  kp.style.webkitColumnGap=G+'px';kp.style.columnGap=G+'px';
+  var im=kp.getElementsByTagName('img');
+  for(var i=0;i<im.length;i++)im[i].style.maxHeight=(PH-12)+'px';
+  var r0=kp.getBoundingClientRect().left,le=kp.lastElementChild,rt=le?le.getBoundingClientRect().right-r0:0;
+  var w=Math.max(kp.scrollWidth,rt);
+  np=Math.max(1,Math.ceil((w+G-4)/(W+G)));
+  pg=keep===false?pg:Math.round(fr*(np-1));
+  pg=Math.max(0,Math.min(np-1,pg));
+}
+function show(){
+  var tx='translateX('+(-pg*(W+G))+'px)';
+  kp.style.webkitTransform=tx;kp.style.transform=tx;
+  kn.textContent=(pg+1)+' / '+np;
+  bp.disabled=pg<=0;bn.disabled=pg>=np-1;
+  main.scrollLeft=0;main.scrollTop=0;window.scrollTo(0,0);
+  ls(KEY,np>1?String(pg/(np-1)):'0');
+}
+function go(n){pg=Math.max(0,Math.min(np-1,n));show();}
+function sched(){clearTimeout(tm);tm=setTimeout(function(){lay(true);show();},60);}
+function toId(id){
+  var el=id&&document.getElementById(id);if(!el)return false;
+  var d=el.getBoundingClientRect().left-kp.getBoundingClientRect().left;
+  go(Math.floor((d+2)/(W+G)));return true;
+}
+function closest(n,sel){
+  var m=Element.prototype.matches||Element.prototype.webkitMatchesSelector||Element.prototype.msMatchesSelector;
+  while(n&&n.nodeType===1){if(m.call(n,sel))return n;n=n.parentNode;}
+  return null;
+}
+lay(false);
+var hid=location.hash?decodeURIComponent(location.hash.slice(1)):'';
+if(!(hid&&toId(hid))){
+  var sv=parseFloat(ls(KEY));
+  if(sv>=0&&sv<=1)pg=Math.round(sv*(np-1));
+  show();
+}
+document.addEventListener('click',function(e){
+  var n=e.target,a=closest(n,'a[href^="#"]');
+  if(a&&closest(a,'#kp')){e.preventDefault();toId(decodeURIComponent(a.getAttribute('href').slice(1)));return;}
+  if(closest(n,'a,button,summary,input,#kf,#zb,#zx,.top')||n.tagName==='IMG')return;
+  go(pg+(e.clientX/window.innerWidth<0.3?-1:1));
+});
+bp.addEventListener('click',function(){go(pg-1);});
+bn.addEventListener('click',function(){go(pg+1);});
+document.getElementById('kfm').addEventListener('click',function(){fs=Math.max(0.9,Math.round((fs-0.1)*10)/10);ls('kfs',String(fs));lay(true);show();});
+document.getElementById('kfp').addEventListener('click',function(){fs=Math.min(2.4,Math.round((fs+0.1)*10)/10);ls('kfs',String(fs));lay(true);show();});
+document.addEventListener('keydown',function(e){
+  var k=e.key;
+  if(k==='ArrowRight'||k==='PageDown'||k===' ')go(pg+1);
+  else if(k==='ArrowLeft'||k==='PageUp')go(pg-1);
+});
+main.addEventListener('scroll',function(){main.scrollLeft=0;main.scrollTop=0;});
+window.addEventListener('resize',sched);window.addEventListener('orientationchange',sched);window.addEventListener('load',sched);
+document.addEventListener('toggle',sched,true);
+kp.addEventListener('load',function(e){if(e.target&&e.target.tagName==='IMG')sched();},true);
+}catch(err){h.className=h.className.replace(/(^|\s)kp(\s|$)/,' ');}
+})();
+</script></body></html>

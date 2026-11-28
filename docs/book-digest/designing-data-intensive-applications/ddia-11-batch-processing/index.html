@@ -1,0 +1,881 @@
+<!doctype html>
+<html lang="en-GB"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex,nofollow,noarchive,nosnippet">
+<meta name="referrer" content="no-referrer">
+<title>DDIA 11: Batch Processing</title>
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/book-digest/style.css">
+<script>
+(function(){var d=document.documentElement,q=location.search,m=null;
+try{if(/[?&]kindle=1/.test(q)){localStorage.setItem('kmode','1');document.cookie='kmode=1;path=/book-digest;max-age=31536000';}
+else if(/[?&]kindle=0/.test(q)){localStorage.setItem('kmode','0');document.cookie='kmode=0;path=/book-digest;max-age=31536000';}}catch(e){}
+try{m=localStorage.getItem('kmode');}catch(e){}
+if(m===null){var c=document.cookie.match(/(?:^|; )kmode=(\d)/);if(c)m=c[1];}
+if(/[?&]kindle=1/.test(q))m='1';else if(/[?&]kindle=0/.test(q))m='0';
+if(m==='1'||(m!=='0'&&/Kindle|Silk|KF[A-Z]{2,}|Kobo/i.test(navigator.userAgent)))d.className+=' k';})();
+</script></head><body>
+<div class="top"><a class="btn" href="/book-digest/">&#9776; Index</a><a class="btn" href="/book-digest/designing-data-intensive-applications/">Contents</a><span class="ttl">Designing Data Intensive Applications</span><span class="sp"></span><a class="btn" href="/book-digest/designing-data-intensive-applications/ddia-10-consistency-and-consensus/" aria-label="Previous">&lsaquo; Prev</a><a class="btn" href="/book-digest/designing-data-intensive-applications/ddia-12-stream-processing/" aria-label="Next">Next &rsaquo;</a><a class="btn" id="kt" href="?kindle=1" title="Page-turning view for e-readers">Kindle</a></div>
+<main>
+<h1 id="ddia-11-batch-processing">DDIA 11: Batch Processing</h1>
+<p>Source: Martin Kleppmann and Chris Riccomini, <em>Designing Data-Intensive Applications</em>, 2nd edition (O'Reilly, 2026), chapter 11. Previous: <a href="/book-digest/designing-data-intensive-applications/ddia-10-consistency-and-consensus/">DDIA 10: Consistency and Consensus</a>. Next: <a href="/book-digest/designing-data-intensive-applications/ddia-12-stream-processing/">DDIA 12: Stream Processing</a>.</p>
+<div class="callout c-abstract"><div class="callout-title">Takeaways</div><div class="callout-body">
+<ul>
+<li>A batch job reads read-only input and produces output from scratch, so a bug is fixed by correcting the code and rerunning (&quot;human fault tolerance&quot;). Throughput, not response time, is the measure.</li>
+<li>A chain of Unix tools (<code>awk</code>, <code>sort</code>, <code>uniq</code>) shows the model: sort-based processing scales to datasets larger than memory. Distributed frameworks are like distributed operating systems: a filesystem or object store, a job orchestrator and programs that pass data between tasks.</li>
+<li>MapReduce (Google, 2004) is largely obsolete; dataflow engines (Spark, Flink) handle a whole workflow as one job with flexible operators, in-memory intermediate state and better scheduling.</li>
+<li>The core algorithm is the shuffle: a distributed sort that groups records by key for joins and aggregations. The chapter's join example is a sort-merge join.</li>
+</ul>
+</div></div>
+<h2 id="11-1-what-batch-processing-is">11.1 What batch processing is</h2>
+<ul>
+<li>Most of the book so far covered <strong>online systems</strong>:
+<ul>
+<li>you send a request and the system answers as fast as possible</li>
+<li>response time is the main measure, and fault tolerance gives availability.</li>
+</ul>
+</li>
+<li>Sometimes you need a bigger computation or more data than an interactive request allows: training an AI model, transforming data between forms, analytics over a very large dataset
+<ul>
+<li>These are <strong>batch processing jobs</strong> run by <strong>offline systems</strong>.</li>
+</ul>
+</li>
+<li>A batch job takes <strong>read-only input</strong> and produces <strong>output generated from scratch every run</strong>; it typically does not mutate data like a read/write transaction
+<ul>
+<li>Output is derived from input (chapter 1)</li>
+<li>If you dislike the output, delete it, change the logic and rerun.</li>
+</ul>
+</li>
+<li>Treating inputs as immutable and avoiding side effects (such as writing to external databases) gives good performance and other benefits:
+<ul>
+<li>a bug that corrupts output is fixed by rolling back the code and rerunning, or by keeping old output in another directory and switching back
+<ul>
+<li>object stores and open table formats support this as <strong>time travel</strong></li>
+<li>A database with read/write transactions does not: rolling back code does not repair bad data it wrote</li>
+<li>This is <strong>human fault tolerance</strong>.</li>
+</ul>
+</li>
+<li>rollback makes feature development faster than where mistakes can mean irreversible damage; minimising irreversibility suits Agile development</li>
+<li>the same files can feed several jobs, including monitoring jobs that compute metrics and check the output (for example against the last run)</li>
+<li>batch frameworks use resources efficiently; batch-processing through an OLTP database or application server is much more expensive</li>
+</ul>
+</li>
+<li>Challenges: with most frameworks output can be consumed by other jobs only after the whole job finishes; and any input change, even one byte, means reprocessing the whole input.</li>
+<li>A job may run minutes, hours or days, often on a schedule (daily)
+<ul>
+<li>The measure is usually <strong>throughput</strong> (data processed per unit time)</li>
+<li>Some systems handle faults by aborting and restarting the whole job; others tolerate node crashes.</li>
+</ul>
+</li>
+<li>The boundary with online systems is blurry (a long database query resembles a batch job)
+<ul>
+<li>Batch is a useful building block for <strong>data integration</strong> (composing several data systems; ETL, chapter 1).</li>
+</ul>
+</li>
+</ul>
+<div class="callout c-info"><div class="callout-title">Stream processing is the alternative</div><div class="callout-body">
+<ul>
+<li>In stream processing the job does not end after the input: it keeps watching and handles changes shortly after they happen (chapter 12).</li>
+</ul>
+</div></div>
+<ul>
+<li><strong>MapReduce</strong>,
+<ul>
+<li>published by Google in 2004 and implemented in Hadoop, CouchDB and MongoDB, strongly influenced modern batch processing
+<ul>
+<li>It is a fairly low-level model, less sophisticated than parallel query engines in data warehouses</li>
+</ul>
+</li>
+<li>a step forward in scale on commodity hardware, but now largely obsolete and no longer used at Google.</li>
+</ul>
+</li>
+<li>Today:
+<ul>
+<li><strong>Spark</strong>, <strong>Flink</strong> or warehouse query engines</li>
+<li>They rely on sharding and parallel execution like MapReduce but with far more sophisticated caching and execution</li>
+<li>As operational concerns were solved the focus moved to usability: dataflow APIs, query languages, DataFrame APIs</li>
+<li>Hadoop schedulers Oozie and Azkaban gave way to general <strong>Airflow, Dagster, Prefect</strong>.</li>
+</ul>
+</li>
+<li>Storage is shifting from distributed filesystems (HDFS, GlusterFS, CephFS) to object stores such as S3; cloud warehouses (BigQuery, Snowflake) blur warehouse and batch.</li>
+<li>Plan of the chapter: a Unix tools example, then the distributed version (a scheduler and a filesystem, like an operating system), then processing models, then use cases.</li>
+</ul>
+<h2 id="11-2-batch-processing-with-unix-tools">11.2 Batch processing with Unix tools</h2>
+<ul>
+<li>A web server appends a line per request to a log. In the NGINX default format a line looks like this (one line, wrapped for reading):</li>
+</ul>
+<pre class="hl"><code>216.58.210.78 - - [27/Jun/2025:17:55:11 +0000] "GET /css/typography.css HTTP/1.1"
+200 3377 "https://martin.kleppmann.com/" "Mozilla/5.0 (Macintosh; Intel Mac OS X
+10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/137.0.0.0 Safari/537.36"
+</code></pre>
+<ul>
+<li>The format definition is:</li>
+</ul>
+<pre class="hl"><code>$remote_addr - $remote_user [$time_local] "$request"
+$status $body_bytes_sent "$http_referer" "$http_user_agent"
+</code></pre>
+<ul>
+<li>So: on 27 June 2025 at 17:55:11 UTC the server got a request for <code>/css/typography.css</code> from IP 216.58.210.78
+<ul>
+<li>the user was not authenticated (<code>$remote_user</code> is a hyphen)</li>
+<li>status 200</li>
+<li>3,377 bytes</li>
+<li>Chrome 137, loading the file because the page at the referrer URL referenced it.</li>
+</ul>
+</li>
+<li>Log parsing is critical to many companies (ad pipelines, payment processing) and was a driving force behind MapReduce and &quot;big data&quot;.</li>
+</ul>
+<h3 id="simple-log-analysis">Simple log analysis</h3>
+<ul>
+<li>Five most popular pages:</li>
+</ul>
+<pre class="hl"><code>cat<span class="w"> </span>/var/log/nginx/access.log<span class="w"> </span><span class="p">|</span>
+<span class="w">  </span>awk<span class="w"> </span><span class="s1">'{print $7}'</span><span class="w"> </span><span class="p">|</span>
+<span class="w">  </span>sort<span class="w"> </span><span class="p">|</span>
+<span class="w">  </span>uniq<span class="w"> </span>-c<span class="w"> </span><span class="p">|</span>
+<span class="w">  </span>sort<span class="w"> </span>-r<span class="w"> </span>-n<span class="w"> </span><span class="p">|</span>
+<span class="w">  </span>head<span class="w"> </span>-n<span class="w"> </span><span class="m">5</span>
+</code></pre>
+<ul>
+<li><code>cat</code> reads the log (strictly unnecessary, but the pipeline reads linearly)</li>
+<li><code>awk</code> outputs the seventh whitespace-separated field, the URL</li>
+<li><code>sort</code> alphabetically, so a URL requested n times appears n times in a row</li>
+<li><code>uniq -c</code> collapses adjacent duplicates with a count</li>
+<li>the second <code>sort -r -n</code> orders by the count, largest first</li>
+<li><code>head -n 5</code> keeps the top five</li>
+</ul>
+<pre class="hl"><code>4189 /favicon.ico
+3631 /2016/02/08/how-to-do-distributed-locking.html
+2124 /2020/11/18/distributed-systems-and-elliptic-curves.html
+1369 /
+915 /css/typography.css
+</code></pre>
+<ul>
+<li>Powerful:
+<ul>
+<li>it processes gigabytes in seconds and is easy to change: omit CSS files with <code>$7 !~ /\.css$/ {print $7}</code>, or count client IPs with <code>{print $1}</code></li>
+<li>Many analyses take minutes with <code>awk</code>, <code>sed</code>, <code>grep</code>, <code>sort</code>, <code>uniq</code>, <code>xargs</code> and perform surprisingly well.</li>
+</ul>
+</li>
+</ul>
+<h3 id="chain-of-commands-versus-custom-program">Chain of commands versus custom program</h3>
+<ul>
+<li>A Python equivalent:</li>
+</ul>
+<pre class="hl"><code><span class="kn">from</span><span class="w"> </span><span class="nn">collections</span><span class="w"> </span><span class="kn">import</span> <span class="n">defaultdict</span>
+
+<span class="n">counts</span> <span class="o">=</span> <span class="n">defaultdict</span><span class="p">(</span><span class="nb">int</span><span class="p">)</span>
+
+<span class="k">with</span> <span class="nb">open</span><span class="p">(</span><span class="s1">'/var/log/nginx/access.log'</span><span class="p">,</span> <span class="s1">'r'</span><span class="p">)</span> <span class="k">as</span> <span class="n">file</span><span class="p">:</span>
+    <span class="k">for</span> <span class="n">line</span> <span class="ow">in</span> <span class="n">file</span><span class="p">:</span>
+        <span class="n">url</span> <span class="o">=</span> <span class="n">line</span><span class="o">.</span><span class="n">split</span><span class="p">()[</span><span class="mi">6</span><span class="p">]</span>
+        <span class="n">counts</span><span class="p">[</span><span class="n">url</span><span class="p">]</span> <span class="o">+=</span> <span class="mi">1</span>
+
+<span class="n">top5</span> <span class="o">=</span> <span class="nb">sorted</span><span class="p">(((</span><span class="n">count</span><span class="p">,</span> <span class="n">url</span><span class="p">)</span> <span class="k">for</span> <span class="n">url</span><span class="p">,</span> <span class="n">count</span> <span class="ow">in</span> <span class="n">counts</span><span class="o">.</span><span class="n">items</span><span class="p">()),</span>
+              <span class="n">reverse</span><span class="o">=</span><span class="kc">True</span><span class="p">)[:</span><span class="mi">5</span><span class="p">]</span>
+
+<span class="k">for</span> <span class="n">count</span><span class="p">,</span> <span class="n">url</span> <span class="ow">in</span> <span class="n">top5</span><span class="p">:</span>
+    <span class="nb">print</span><span class="p">(</span><span class="sa">f</span><span class="s2">"</span><span class="si">{</span><span class="n">count</span><span class="si">}</span><span class="s2"> </span><span class="si">{</span><span class="n">url</span><span class="si">}</span><span class="s2">"</span><span class="p">)</span>
+</code></pre>
+<ul>
+<li>Less concise but readable; which you prefer is partly taste. The real difference is the execution flow on a large file.</li>
+</ul>
+<h3 id="sorting-versus-in-memory-aggregation">Sorting versus in-memory aggregation</h3>
+<ul>
+<li>Python keeps an in-memory hash table from URL to count; Unix relies on sorting a list with repeats.</li>
+<li>The hash table's <strong>working set</strong> (memory needing random access) depends only on the number of distinct URLs, not on log size: a million entries for one URL still need one URL and one counter
+<ul>
+<li>For most small to mid-sized sites the distinct URLs and counters fit in about 1 GB, so a hash table works even on a laptop.</li>
+</ul>
+</li>
+<li>If the working set exceeds memory, sorting uses disk well:
+<ul>
+<li>sort chunks in memory, write sorted segment files, merge them (same principle as log-structured storage, chapter 4)</li>
+<li>mergesort's sequential access suits disks.</li>
+</ul>
+</li>
+<li>GNU Coreutils <code>sort</code> handles larger-than-memory data by spilling to disk and parallelises across CPU cores, so the pipeline scales without running out of memory
+<ul>
+<li>the bottleneck is likely the input read rate.</li>
+</ul>
+</li>
+<li>Limit: a single machine. Data too big for memory or local disk needs distributed batch frameworks.</li>
+</ul>
+<p><img src="/book-digest/designing-data-intensive-applications/img/ddia-11-unix-pipeline.svg" alt="The log analysis pipeline and its MapReduce equivalent" loading="lazy" /></p>
+<h2 id="11-3-batch-processing-in-distributed-systems">11.3 Batch processing in distributed systems</h2>
+<ul>
+<li>The Unix machine has:
+<ul>
+<li>storage accessed via the <strong>filesystem</strong>, a <strong>scheduler</strong> deciding when processes run and how CPU is allocated, and programs whose stdin and stdout are connected by <strong>pipes</strong></li>
+<li>Distributed frameworks have the same components: think of them as distributed operating systems.</li>
+</ul>
+</li>
+</ul>
+<h3 id="distributed-filesystems">Distributed filesystems</h3>
+<ul>
+<li>A local filesystem has layers:
+<ul>
+<li>block device drivers</li>
+<li>a <strong>page cache</strong> of recently used blocks</li>
+<li>a filesystem layer (ext4, XFS) splitting files into blocks and tracking inodes, directories and metadata</li>
+<li>the <strong>virtual filesystem (VFS)</strong> giving applications one API.</li>
+</ul>
+</li>
+<li>A <strong>distributed filesystem (DFS)</strong> splits files into blocks spread over machines
+<ul>
+<li>Blocks are much larger: HDFS defaults to 128 MB, JuiceFS and many object stores use 4 MB, against ext4's 4,096 bytes</li>
+<li>Less metadata on petabyte datasets and lower seek overhead relative to reading</li>
+<li>Since DFS blocks sit on top of OS filesystems they need not be written whole: a 900 MB file with 128 MB blocks takes seven full blocks and one of 4 MB.</li>
+</ul>
+</li>
+<li>Reads are network requests to a <strong>data node</strong> (HDFS DataNodes, GlusterFS glusterfsd) that exposes blocks as local files
+<ul>
+<li>There is a distributed page cache (the data node's OS cache; JuiceFS adds client-side and local disk caching).</li>
+</ul>
+</li>
+<li>Metadata: Hadoop's <strong>NameNode</strong> tracks file locations and permissions; DeepSeek's 3FS has a metadata service persisting to a key-value store such as FoundationDB.</li>
+<li>The analogue of the VFS is the DFS <strong>protocol</strong>:
+<ul>
+<li>a pluggable interface</li>
+<li>Amazon S3's API is widely adopted (MinIO, Cloudflare R2, Tigris, Backblaze B2), so S3-capable batch systems can use any of them</li>
+<li>Some DFSs are POSIX-compliant via FUSE or NFS
+<ul>
+<li>Amazon EFS and Archil offer scalable NFS-compatible filesystems: NFS clients see one endpoint, underneath they use distributed metadata and data nodes.</li>
+</ul>
+</li>
+</ul>
+</li>
+</ul>
+<div class="callout c-info"><div class="callout-title">Distributed filesystems and network storage</div><div class="callout-body">
+<ul>
+<li>DFSs are <strong>shared-nothing</strong>, unlike <strong>shared-disk</strong> NAS and SAN built on a central appliance with custom hardware and special networks (Fibre Channel). Shared-nothing needs only machines on a normal datacentre network.</li>
+<li>Many run on commodity hardware (cheaper, higher failure rates), so blocks are replicated on several machines; replicas also let schedulers run a task on any node holding its input.</li>
+<li>Replication can be plain copies (chapter 6) or <strong>erasure coding</strong> such as Reed-Solomon codes, recovering lost data with lower storage overhead; like RAID but over a normal network.</li>
+</ul>
+</div></div>
+<h3 id="object-stores">Object stores</h3>
+<ul>
+<li>Amazon S3, Google Cloud Storage, Azure Blob Storage and OpenStack Swift are a popular alternative to DFSs for batch jobs
+<ul>
+<li>the line is blurry (FUSE can mount S3 as a filesystem; JuiceFS and Ceph offer both APIs), but APIs, performance and consistency differ, so verify behaviour before adopting.</li>
+</ul>
+</li>
+<li>An object URL such as <code>s3://my-photo-bucket/2025/04/01/birthday.png</code>: the host is the <strong>bucket</strong> (globally unique name), the rest is the <strong>key</strong>, unique within its bucket.</li>
+<li><code>get</code> reads, <code>put</code> writes. Objects are <strong>immutable</strong>: to update, rewrite fully with <code>put</code> (like a key-value store). Azure Blob Storage and S3 Express One Zone support appends
+<ul>
+<li>most do not. No file handles (<code>fopen</code>, <code>fseek</code>).</li>
+</ul>
+</li>
+<li>No directories: the path is a convention and slashes are part of the key. Listing by prefix differs from a directory listing:
+<ul>
+<li>it behaves like recursive <code>ls -R</code>, returning all objects starting with the prefix, including subpaths</li>
+<li>empty directories are impossible: delete all objects under <code>.../2025/04/01</code> and <code>01</code> vanishes from the listing of <code>.../2025/04</code>
+<ul>
+<li>people create a zero-byte object to keep an &quot;empty directory&quot;</li>
+</ul>
+</li>
+</ul>
+</li>
+<li>Missing features: hard and symbolic links, file locking, atomic rename. A rename is copy then delete, nonatomic; renaming a directory means renaming each object.</li>
+<li>Key-value stores (chapter 4) suit small values and frequent low-latency reads and writes
+<ul>
+<li>filesystems and object stores suit large objects (MB to GB) and less frequent large reads
+<ul>
+<li>Object stores are adding frequent small I/O: S3 Express One Zone offers single-millisecond latency and key-value-like pricing.</li>
+</ul>
+</li>
+</ul>
+</li>
+<li>HDFS can run a task on the machine holding a file's replica, saving bandwidth when the code is smaller than the file
+<ul>
+<li>Object stores usually separate storage from compute: more bandwidth, but modern datacentre networks are fast and CPU and memory scale independently of storage.</li>
+</ul>
+</li>
+</ul>
+<h3 id="distributed-job-orchestration">Distributed job orchestration</h3>
+<ul>
+<li>On one machine the OS kernel starts <code>awk</code>, <code>sort</code>, <code>uniq</code>, <code>head</code>, moves data between them, allocates memory, schedules CPU and enforces boundaries
+<ul>
+<li>In a cluster this is the <strong>job orchestrator</strong>.</li>
+</ul>
+</li>
+<li>Frameworks ask the orchestrator's scheduler to run a job, with metadata: the number of tasks, memory, CPU and disk per task, a job ID, credentials, parameters such as input and output data, required hardware (GPUs, disk types) and where the executable code is
+<ul>
+<li>Orchestrators such as <strong>Kubernetes</strong> and <strong>Hadoop YARN</strong> combine this with cluster metadata using:</li>
+<li><strong>task executors:</strong>
+<ul>
+<li>a daemon per node (YARN NodeManager, Kubernetes kubelet) that runs tasks, sends heartbeats, tracks task status and resource allocation, fetches the code and starts the process</li>
+<li>many use Linux cgroups for security and performance isolation</li>
+</ul>
+</li>
+<li><strong>resource manager:</strong>
+<ul>
+<li>holds node metadata (CPUs, GPUs, memory, disks, task status, network location, node status): a global view</li>
+<li>a scalability and availability bottleneck, so YARN uses ZooKeeper and Kubernetes uses etcd for cluster state (chapter 10)</li>
+</ul>
+</li>
+<li><strong>scheduler:</strong>
+<ul>
+<li>centralised</li>
+<li>receives requests to start, stop or check a job (say 10 tasks using a Docker image on nodes with a certain GPU) and decides which task runs where, then informs the executors</li>
+</ul>
+</li>
+</ul>
+</li>
+<li>Application-specific schedulers work with the central one (autoscaling read replicas at a query threshold): YARN's <strong>ApplicationMasters</strong>, Kubernetes <strong>operators</strong>.</li>
+</ul>
+<p><strong>Resource allocation</strong></p>
+<ul>
+<li>Hard balance of fairness and efficiency. Example: five nodes, 160 cores, two jobs each wanting 100.
+<ul>
+<li>run 80 tasks of each, starting the rest as tasks finish</li>
+<li><strong>gang scheduling:</strong> run all of one job first, the second only when 100 cores are free</li>
+<li>if the second job arrives much later, the scheduler has incomplete information: give the first all 100, or hold some back for a job that may never come?</li>
+</ul>
+</li>
+<li>Trade-offs:
+<ul>
+<li>gang scheduling that reserves cores until 100 are free leaves nodes idle, lowers utilisation, and can <strong>deadlock</strong> if other jobs also reserve</li>
+<li>just waiting lets others grab cores and risks <strong>starvation</strong></li>
+<li><strong>preemption</strong> kills the first job's tasks, which must rerun later.</li>
+</ul>
+</li>
+<li>With millions of requests an optimum is intractable:
+<ul>
+<li>the problem is NP-hard</li>
+<li>Schedulers use heuristics: FIFO, <strong>dominant resource fairness (DRF)</strong>, priority queues, capacity or quota scheduling, bin-packing algorithms.</li>
+</ul>
+</li>
+</ul>
+<p><strong>Scheduling workflows</strong></p>
+<ul>
+<li>The Unix chain generalises: one job's output feeds others, and each job may have several inputs: a <strong>workflow</strong> or <strong>directed acyclic graph (DAG)</strong> of jobs.</li>
+</ul>
+<div class="callout c-info"><div class="callout-title">Two meanings of &quot;workflow&quot;</div><div class="callout-body">
+<ul>
+<li>Chapter 5's workflow engines give durable execution of steps, usually RPCs, processing little data per request. Here it means a sequence of batch processes, each taking input data and producing output, normally with no RPCs.</li>
+</ul>
+</div></div>
+<ul>
+<li>Why several jobs:
+<ul>
+<li>one job's output feeds several jobs maintained by different teams: write it where all can read it, and run consumers when data updates or on a schedule</li>
+<li>moving data between tools: Spark writes to HDFS, a Python script triggers a Trino query on the HDFS files and writes to S3</li>
+<li>multi-stage pipelines: a stage shards by one key, the next needs another key, so the first outputs data sharded as the second needs</li>
+</ul>
+</li>
+<li>A Unix pipe uses a small in-memory buffer; when full, the producer waits (<strong>backpressure</strong>)
+<ul>
+<li>Spark, Flink and others pass one task's output directly to another (over the network if on different machines)</li>
+<li>More typically one job writes to a DFS or object store and the next reads it: jobs are decoupled and run at different times</li>
+<li>A scheduler runs a job after all jobs producing its inputs succeed.</li>
+</ul>
+</li>
+<li>YARN's ResourceManager and Spark's scheduler work per job, not per workflow. Workflow schedulers (Airflow, Dagster, Prefect) manage dependencies
+<ul>
+<li>50 to 100 jobs per workflow is common, and many teams read each other's output, so tool support matters.</li>
+</ul>
+</li>
+</ul>
+<p><strong>Handling faults</strong></p>
+<ul>
+<li>Long jobs with many parallel tasks will probably see at least one task fail (hardware faults on commodity machines, network interruptions), or the scheduler deliberately <strong>preempts</strong> (kills) a task
+<ul>
+<li>Preemption supports priority levels: low-priority tasks use spare capacity cheaply but may be killed (spot instances on Amazon EC2, spot VMs on Azure, preemptible instances on Google Cloud)</li>
+<li>Batch suits them and raises utilisation, but preemptions are more frequent than hardware faults.</li>
+</ul>
+</li>
+<li>Because output is regenerated each run, failures are easier than online: delete the partial output and rerun the task elsewhere
+<ul>
+<li>rerunning the whole job for one task would be wasteful. MapReduce and successors keep parallel tasks independent so retries are per task.</li>
+</ul>
+</li>
+<li>Harder when one task's output feeds another
+<ul>
+<li><strong>MapReduce</strong> always writes intermediate data to the DFS and waits for the writer to finish before others read it: safe even with frequent preemption, but many DFS writes.</li>
+</ul>
+</li>
+<li><strong>Spark</strong>
+<ul>
+<li>keeps intermediate data in memory (spilling to local disk) and writes only the final result to the DFS</li>
+<li>it records how intermediate data was computed and <strong>recomputes</strong> it if lost. <strong>Flink</strong> periodically <strong>checkpoints</strong> a snapshot of tasks (see &quot;Dataflow engines&quot;).</li>
+</ul>
+</li>
+</ul>
+<p><img src="/book-digest/designing-data-intensive-applications/img/ddia-11-orchestration.svg" alt="Batch job orchestration: executors, resource manager and scheduler" loading="lazy" /></p>
+<h2 id="11-4-batch-processing-models">11.4 Batch processing models</h2>
+<ul>
+<li>Two common models:
+<ul>
+<li><strong>MapReduce</strong> and <strong>dataflow engines</strong></li>
+<li>Dataflow engines have largely replaced MapReduce, but MapReduce is worth understanding</li>
+<li>Both support low-level APIs, relational query languages and DataFrame APIs, serving engineers, analytics engineers, analysts and nontechnical staff.</li>
+</ul>
+</li>
+</ul>
+<h3 id="mapreduce">MapReduce</h3>
+<ul>
+<li>Like the log example:
+<ol>
+<li>read input files and break them into records (the input format parser): input in a DFS or object store in formats such as Parquet (columnar) or Avro (row-based)</li>
+<li>call the <strong>mapper</strong> to extract a key and value from each record (<code>awk '{print $7}'</code>: URL as key, empty value)</li>
+<li><strong>sort</strong> all key-value pairs by key (the first <code>sort</code>)</li>
+<li>call the <strong>reducer</strong> over the sorted pairs: equal keys are adjacent so combining needs little memory (<code>uniq -c</code>)</li>
+</ol>
+</li>
+<li>Steps 2 and 4 are your code; step 1 is the parser; step 3 is implicit: mapper output is always sorted before the reducer, a foundational algorithm (see &quot;Shuffling data&quot;).</li>
+<li><strong>Mapper:</strong> called once per input record, emits any number (including none) of key-value pairs, keeps no state between records; many mappers run in parallel on parts of the input.</li>
+<li><strong>Reducer:</strong>
+<ul>
+<li>the framework collects all values for a key and calls the reducer with an iterator over them</li>
+<li>it emits output records (the count of a URL)</li>
+<li>reducers for different keys run in parallel.</li>
+</ul>
+</li>
+<li>The second sort (ranking by count) is a second MapReduce job reading the first's output. The mapper prepares data for sorting; the reducer processes the sorted data.</li>
+</ul>
+<div class="callout c-info"><div class="callout-title">MapReduce and functional programming</div><div class="callout-body">
+<ul>
+<li>The model comes from functional programming: Lisp's <code>map</code> and <code>reduce</code> (fold) higher-order functions, now in Python, Rust and Java. Many operations, including SQL's, can be built on it.</li>
+<li>Avoiding mutable state enables parallelism: each call depends only on what the framework passes, so independent calls run in parallel on different nodes, and a failed task can be rerun with the same input elsewhere.</li>
+</ul>
+</div></div>
+<ul>
+<li>Raw MapReduce is laborious (any join algorithm must be written from scratch) and slow compared with modern batch processors, partly because file-based I/O prevents job <strong>pipelining</strong> (processing a job's output downstream before it finishes).</li>
+</ul>
+<h3 id="dataflow-engines">Dataflow engines</h3>
+<ul>
+<li><strong>Spark</strong>
+<ul>
+<li>and <strong>Flink</strong> treat an entire workflow as <strong>one job</strong> instead of independent subjobs</li>
+<li>They explicitly model data flow through stages: <strong>dataflow engines</strong></li>
+<li>They offer a low-level API calling a user function per record plus higher-level operators (join, group by)
+<ul>
+<li>they parallelise by sharding input and copy one task's output over the network as another's input</li>
+</ul>
+</li>
+<li>Operators need not alternate map and reduce.</li>
+</ul>
+</li>
+<li>Relational-style building blocks:
+<ul>
+<li>join datasets on a field, group tuples by key, filter, aggregate (count, sum); internally they use the shuffle algorithms below</li>
+<li>Based on research systems Dryad and Nephele</li>
+<li>Advantages over MapReduce:</li>
+<li>sorting happens only where required, not between every map and reduce</li>
+<li>consecutive operators that do not change sharding (map, filter) merge into one task, less copying</li>
+<li>declared joins and dependencies let the scheduler optimise <strong>locality</strong>, for example placing a consumer on the producer's machine to exchange data through shared memory</li>
+<li>intermediate state can stay in memory or local disk, not replicated DFS writes (MapReduce already does this for mapper output; engines generalise it)</li>
+<li>operators start as soon as input is ready, with no wait for the whole prior stage</li>
+<li>processes are reused for new operators, lowering startup overhead (MapReduce launches a new JVM per task)</li>
+</ul>
+</li>
+<li>They can run the same computations as MapReduce workflows, usually significantly faster.</li>
+</ul>
+<p><img src="/book-digest/designing-data-intensive-applications/img/ddia-11-mapreduce-vs-dataflow.svg" alt="MapReduce versus a dataflow engine" loading="lazy" /></p>
+<h3 id="shuffling-data">Shuffling data</h3>
+<ul>
+<li>Both the Unix example and MapReduce rely on sorting
+<ul>
+<li>Sorting petabytes needs a distributed sort with sharded input and output: a <strong>shuffle</strong></li>
+<li>The word does not mean random order (as with cards)</li>
+<li>the result is <strong>sorted</strong>.</li>
+</ul>
+</li>
+<li>Shuffle is foundational for joins and aggregations:
+<ul>
+<li>MapReduce, Spark, Flink, Daft, Dataflow and BigQuery all implement scalable shuffles</li>
+<li>Illustration with Hadoop MapReduce (Figure 11-1: three mappers m1, m2, m3 and three reducers):</li>
+<li>input is sharded (each shard a file on HDFS or an object)
+<ul>
+<li>a map task starts per input shard and passes one record at a time to the mapper</li>
+<li>the reduce side is sharded too: map task count follows input shards, reduce task count is chosen by the author</li>
+</ul>
+</li>
+<li>mapper output must send equal keys to the same reducer, so each mapper writes a separate output file on its local disk <strong>per reducer</strong> (file m1,r2 is mapper 1's data for reducer 2)
+<ul>
+<li>a hash of the key chooses the reducer file (like sharding by hash of key)</li>
+</ul>
+</li>
+<li>while writing, a mapper sorts the pairs in each file, like log-structured storage: sorted batches in memory written as segments, progressively merged</li>
+<li>after each mapper finishes, reducers connect and copy their file of sorted pairs to local disk
+<ul>
+<li>once a reducer has its share from all mappers it <strong>merges</strong> the files mergesort-style, preserving order</li>
+<li>equal keys, even from different mappers, are consecutive, and the reducer is called once per key with an iterator over its values</li>
+</ul>
+</li>
+</ul>
+</li>
+<li>Records output by the reducer are written sequentially to a file, one per reduce task (<code>r1</code>, <code>r2</code>, <code>r3</code> in Figure 11-1)
+<ul>
+<li>these become the shards of the job's output dataset, written back to the distributed filesystem or object store.</li>
+</ul>
+</li>
+<li>Modern dataflow engines and cloud warehouses are more sophisticated: BigQuery's shuffle keeps data in memory and writes to external sorting services, which speed up shuffling and replicate shuffled data for resilience.</li>
+</ul>
+<p><img src="/book-digest/designing-data-intensive-applications/img/ddia-11-shuffle.svg" alt="Figure 11-1: the shuffle in a MapReduce job" loading="lazy" /></p>
+<h3 id="joins-and-grouping">Joins and grouping</h3>
+<ul>
+<li>Sorted data simplifies distributed joins and aggregations (illustrated with MapReduce; the ideas apply broadly)
+<ul>
+<li>Figure 11-2: on the left a log of events describing what logged-in users did (<strong>activity events</strong>, <strong>clickstream data</strong>), on the right a database of users</li>
+<li>It resembles a star schema: the event log is the fact table, the user database a dimension.</li>
+</ul>
+</li>
+<li>To analyse events using user data (are some pages more popular with younger or older users, using the date of birth), you need a join, assuming both tables are too large not to be sharded.</li>
+<li>The shuffle brings all key-value pairs with the same key to one reducer wherever they started, so use the <strong>user ID as key</strong> (Figure 11-3):
+<ul>
+<li>one mapper goes over the activity events and emits page view URLs keyed by user ID</li>
+<li>another goes over the user database row by row and emits the user ID as key and date of birth as value</li>
+</ul>
+</li>
+<li>A reducer then sees one user's date of birth and all of that user's page views together
+<ul>
+<li>The job can sort so the reducer sees the user record first, then events in timestamp order: a <strong>secondary sort</strong>.</li>
+</ul>
+</li>
+<li>The reducer stores the date of birth in a local variable, iterates over the events for that user ID and outputs each URL with the viewer's date of birth
+<ul>
+<li>It holds only one user record at a time and makes <strong>no network requests</strong></li>
+<li>This is a <strong>sort-merge join</strong>: mapper output is sorted by key and reducers merge the sorted lists from both sides.</li>
+</ul>
+</li>
+<li>A next job computes the age distribution per URL: shuffle by URL, and each reducer iterates the page views (with birth date) for one URL, counting per age group: a group-by and aggregation.</li>
+</ul>
+<p><img src="/book-digest/designing-data-intensive-applications/img/ddia-11-sort-merge-join.svg" alt="Figures 11-2 and 11-3: a sort-merge join on user ID" loading="lazy" /></p>
+<h2 id="11-5-query-languages">11.5 Query languages</h2>
+<ul>
+<li>Engines are now robust enough for many petabytes on clusters of over 10,000 machines, so attention moved to the programming model
+<ul>
+<li>MapReduce, dataflow engines and cloud warehouses all adopted <strong>SQL</strong> as the lingua franca: legacy warehouses used it, analytics and ETL tools support it, and everyone knows it.</li>
+</ul>
+</li>
+<li>Less code than handwritten MapReduce, and interactive use from a terminal or GUI, so analysts, product managers, sales and finance teams can explore data; SQL suits exploratory queries.</li>
+<li>High-level languages also let the engine optimise:
+<ul>
+<li>it converts SQL to a syntax tree and physical operators</li>
+<li>Hive, Trino, Spark and Flink have <strong>cost-based query optimisers</strong> that analyse join inputs and pick the best algorithm, maybe reordering joins to minimise intermediate state.</li>
+</ul>
+</li>
+<li>Other languages for niches: <strong>Apache Pig</strong> (relational operators, pipelines specified step by step), DataFrames, <strong>Morel</strong> (a modern language influenced by Pig), JSON query languages (<code>jq</code>, JMESPath, JSONPath), and graph query languages such as Gremlin (Apache TinkerPop) in graph frameworks.</li>
+</ul>
+<h3 id="batch-processing-and-cloud-data-warehouses-converge">Batch processing and cloud data warehouses converge</h3>
+<ul>
+<li>Warehouses once ran on specialised appliances with SQL over relational data
+<ul>
+<li>MapReduce-style frameworks offered scalability and flexibility with general-purpose code and arbitrary formats
+<ul>
+<li>They have converged: batch frameworks support SQL and get good performance from columnar formats (Parquet) and optimised engines (chapter 4)</li>
+</ul>
+</li>
+<li>warehouses scaled by moving to the cloud with the same scheduling, fault tolerance and shuffling techniques, often on distributed filesystems.</li>
+</ul>
+</li>
+<li>Warehouses adopted other models too: BigQuery offers a DataFrames library, Snowflake's Snowpark integrates with Pandas; Airflow, Prefect and Dagster integrate with warehouses.</li>
+<li>Not everything fits SQL: iterative graph algorithms such as PageRank, complex ML, and AI processing of nonrelational and multimodal data (images, video, audio).</li>
+<li>Warehouses also struggle with row-by-row computation on columnar storage, and tend to cost more than other batch systems
+<ul>
+<li>large jobs may be cheaper on Spark or Flink. The choice comes down to cost, convenience, ease of implementation and availability</li>
+<li>large enterprises have several systems, smaller companies often one.</li>
+</ul>
+</li>
+</ul>
+<h3 id="dataframes">DataFrames</h3>
+<ul>
+<li>Data scientists and statisticians know the <strong>DataFrame</strong> model from R and Pandas: a collection of rows where each column has one type
+<ul>
+<li>they call functions for relational operators (filter, join, sort, aggregate) instead of one big SQL query.</li>
+</ul>
+</li>
+<li>Originally local and in memory, limited to one machine
+<ul>
+<li>To use large batch datasets with the API they know (SQL and MapReduce suit them poorly), Spark, Flink and Daft adopted DataFrame APIs</li>
+<li>Behaviour differs: local DataFrames are usually indexed and ordered, distributed ones generally not: performance surprises on migration.</li>
+</ul>
+</li>
+<li>Pandas executes each operation immediately
+<ul>
+<li>Spark turns all API calls into a query plan and optimises before running on its dataflow engine. Daft supports client-side (small, in-memory) and server-side (large) computation</li>
+<li>columnar formats such as Apache Arrow give both sides one data model.</li>
+</ul>
+</li>
+</ul>
+<h2 id="11-6-batch-use-cases">11.6 Batch use cases</h2>
+<ul>
+<li>Batch jobs process large datasets in bulk but are poor for low latency, so use them where there is a lot of data and freshness is unimportant, which covers a lot of work:
+<ul>
+<li>accounting and inventory reconciliation (transactions versus bank accounts and stock)</li>
+<li>demand forecasting in manufacturing</li>
+<li>training recommendation models in ecommerce, media and social media</li>
+<li>many financial systems; the US banking network runs almost entirely on batch jobs</li>
+</ul>
+</li>
+</ul>
+<h3 id="extract-transform-load-etl">Extract-transform-load (ETL)</h3>
+<ul>
+<li>ETL and ELT (chapter 1):
+<ul>
+<li>extract from a production database, transform, load downstream, often a warehouse</li>
+<li>Batch parallelism suits &quot;embarrassingly parallel&quot; transformations (filter, project fields).</li>
+</ul>
+</li>
+<li>Batch environments come with workflow schedulers to schedule, orchestrate and debug pipelines
+<ul>
+<li>they retry for transient failures and mark repeated failures as failed so developers see which job stopped
+<ul>
+<li>Airflow has built-in source, sink and query operators for MySQL, PostgreSQL, Snowflake, Spark, Flink and dozens more.</li>
+</ul>
+</li>
+</ul>
+</li>
+<li>Easy to troubleshoot: inspect failed files, fix the job and rerun (for example a missing field in input).</li>
+<li>Pipelines used to belong to one data engineering team
+<ul>
+<li>better models and metadata management let engineers across an organisation build their own
+<ul>
+<li><strong>Data mesh</strong>, <strong>data contract</strong> and <strong>data fabric</strong> practices give standards and tools to publish data safely.</li>
+</ul>
+</li>
+</ul>
+</li>
+<li>Pipelines and analytical queries increasingly share execution engines (SparkSQL, Trino, DuckDB), blurring application engineering, data engineering, analytics engineering and business analysis.</li>
+</ul>
+<h3 id="analytics">Analytics</h3>
+<ul>
+<li>OLAP queries scan many records with groupings and aggregations, and can run on a batch system: analysts write SQL on a query engine reading from a DFS or object store, with table metadata in table formats such as Apache Iceberg and catalogs such as Unity: a <strong>data lakehouse</strong>.</li>
+<li>Two query styles:
+<ul>
+<li><strong>pre-aggregation:</strong>
+<ul>
+<li>roll data into OLAP cubes or data marts (chapter 4), queried in the warehouse or pushed to real-time OLAP systems (Apache Druid, Apache Pinot)</li>
+<li>on a schedule, managed by workflow schedulers</li>
+</ul>
+</li>
+<li><strong>ad hoc:</strong> analysts answer business questions, investigate behaviour and debug operations; response time matters as they iterate, so fast engines cut waiting</li>
+</ul>
+</li>
+<li>SQL connects batch systems to spreadsheets and BI tools (Tableau, Power BI, Looker, Apache Superset): Tableau has SparkSQL and Presto connectors
+<ul>
+<li>Superset supports Trino, Hive, Spark SQL, Presto and more.</li>
+</ul>
+</li>
+</ul>
+<h3 id="machine-learning">Machine learning</h3>
+<ul>
+<li>Data scientists and ML and AI engineers use batch frameworks to explore data patterns, transform data and train models:
+<ul>
+<li><strong>feature engineering:</strong> filter and transform raw data (text, discrete values) into numeric form</li>
+<li><strong>model training:</strong> training data in, trained model weights out</li>
+<li><strong>batch inference:</strong> bulk predictions when datasets are large and real-time results are not needed, including testing on a test set</li>
+</ul>
+</li>
+<li>Tools: Spark MLlib and Flink ML (feature engineering, statistics, classifiers).</li>
+<li>Recommendation and ranking use graph processing:
+<ul>
+<li>traverse an edge at a time, join a vertex with its neighbour to propagate information, and repeat until no edges remain or a metric converges</li>
+<li>The <strong>bulk synchronous parallel (BSP)</strong> model (the <strong>Pregel</strong> model, popularised by Google's Pregel paper) is implemented by Apache Giraph, Spark GraphX and Flink Gelly.</li>
+</ul>
+</li>
+<li>LLM data preparation and training: raw text (website contents) sits in a DFS or object store and needs batch preprocessing:
+<ul>
+<li>extract plain text from HTML and fix malformed text</li>
+<li>detect and remove low-quality, irrelevant and duplicate documents</li>
+<li>tokenise text and convert to embeddings</li>
+</ul>
+</li>
+<li>Frameworks built for it: Kubeflow, Flyte, Ray (OpenAI uses Ray in ChatGPT training), with integrations for PyTorch, TensorFlow, XGBoost and more, and support for feature engineering, training, batch inference and fine-tuning.</li>
+<li>Notebooks (Jupyter, Hex) with Markdown, Python or SQL cells often use DataFrame APIs or SQL against batch systems.</li>
+</ul>
+<h3 id="serving-derived-data">Serving derived data</h3>
+<ul>
+<li>Batch jobs build precomputed datasets (recommendations, user-facing reports, ML features), typically served from a production database, key-value store or search engine, so the data must move from the batch DFS or object store into the serving system.</li>
+<li>Using the database client library inside the job to write record by record works (if firewalls permit) but is a bad idea:
+<ul>
+<li>a network request per record is orders of magnitude slower than normal batch throughput, even with client batching</li>
+<li>many parallel tasks writing at batch rate can overwhelm the database and hurt query performance, causing operational problems elsewhere</li>
+<li>jobs normally give an all-or-nothing guarantee (a successful job equals every task run exactly once despite retries; a failed one produces nothing), but external writes are visible side effects: partial results may be seen and a restarted task may duplicate output</li>
+</ul>
+</li>
+<li>Better: <strong>push the dataset to a stream</strong> such as a Kafka topic (chapter 12). Elasticsearch, Apache Pinot, Apache Druid, Venice and ClickHouse can ingest from Kafka. Benefits:
+<ul>
+<li>streams favour sequential writes, suiting bulk batch writes</li>
+<li>the stream <strong>buffers</strong> between batch job and production database, and consumers throttle reads to keep serving traffic</li>
+<li>several downstream systems can consume one job's output</li>
+<li>the stream can be a security boundary, deployed in a DMZ between the batch and production networks</li>
+</ul>
+</li>
+<li>Not solved: all-or-nothing. On completion the job sends a notification, and consumers keep received data invisible, like an uncommitted transaction under read committed, until it arrives.</li>
+<li>Another pattern, common when bootstrapping:
+<ul>
+<li><strong>build a new database inside the batch job</strong> and bulk-load the files from a DFS, object store or local filesystem</li>
+<li>Tools: TiDB's Lightning, Apache Pinot's Hadoop import jobs, RocksDB's API for bulk-importing Sorted String Table (SST) files</li>
+<li>Fast, and an easy atomic switch between dataset versions
+<ul>
+<li>but incremental updates are hard, so a hybrid is common: Venice supports hybrid stores with batch row-based updates and full dataset swaps.</li>
+</ul>
+</li>
+</ul>
+</li>
+</ul>
+<p><img src="/book-digest/designing-data-intensive-applications/img/ddia-11-use-cases.svg" alt="Batch use cases and serving derived data" loading="lazy" /></p>
+<h2 id="summary-points">Summary points</h2>
+<ul>
+<li>Batch frameworks process immutable, bounded input to produce output, allowing reruns and debugging without side effects
+<ul>
+<li>Three layers: an orchestration layer (where and when jobs run), a storage layer (persist data) and a computation layer.</li>
+</ul>
+</li>
+<li>Distributed filesystems and object stores manage large files through block-based replication, caching and metadata services
+<ul>
+<li>batch frameworks use pluggable APIs. Job orchestrators schedule tasks, allocate resources and handle faults</li>
+<li>workflow orchestrators manage the lifecycle of jobs in a dependency graph.</li>
+</ul>
+</li>
+<li>Models:
+<ul>
+<li><strong>MapReduce</strong> (map and reduce functions) then <strong>dataflow engines</strong> (Spark, Flink) with simpler APIs and better performance</li>
+<li>The <strong>shuffle</strong> is the foundation for grouping, joining and aggregation.</li>
+</ul>
+</li>
+<li>Maturity moved the focus to usability: SQL and DataFrame APIs; the framework works out efficient execution.</li>
+<li>Use cases: ETL pipelines, analytics (pre-aggregated and ad hoc), ML data preparation and training, and populating production systems from batch output through streams or bulk loading.</li>
+<li>Next, stream processing: unbounded input, jobs that never complete, similar in some ways but with a significant effect on system design.</li>
+</ul>
+<details class="callout c-note"><summary>Terms to carry forward</summary><div class="callout-body">
+<ul>
+<li><strong>Online and offline systems, batch job, human fault tolerance, time travel, working set.</strong></li>
+<li><strong>Distributed filesystem (HDFS), data node, NameNode, block, erasure coding, object store (bucket, key, immutable objects), shared-nothing versus shared-disk.</strong></li>
+<li><strong>Job orchestrator (YARN, Kubernetes), executor, resource manager, scheduler, gang scheduling, preemption, spot instance, DAG, workflow scheduler (Airflow, Dagster, Prefect).</strong></li>
+<li><strong>MapReduce, mapper, reducer, dataflow engine (Spark, Flink), shuffle, secondary sort, sort-merge join, checkpointing.</strong></li>
+<li><strong>Cost-based optimiser, DataFrame, data lakehouse, ETL, BSP (Pregel), feature engineering, batch inference, bulk load.</strong></li>
+</ul>
+</div></details>
+<h2 id="q-a">Q&amp;A</h2>
+<h2 id="source">Source</h2>
+<ul>
+<li>Martin Kleppmann and Chris Riccomini, <em>Designing Data-Intensive Applications</em>, 2nd edition, O'Reilly Media, 2026, chapter 11, <a href="https://www.oreilly.com/library/view/designing-data-intensive-applications/9781098119058/ch11.html" target="_blank" rel="noopener noreferrer">https://www.oreilly.com/library/view/designing-data-intensive-applications/9781098119058/ch11.html</a></li>
+<li>Opening quote:
+<ul>
+<li>Donald Knuth, &quot;The Errors of TeX&quot; (1989)</li>
+<li>MapReduce was published by Google in 2004, as stated in the chapter</li>
+<li>Its other references (about 45) are in the book and at <a href="https://github.com/ept/ddia2-references" target="_blank" rel="noopener noreferrer">https://github.com/ept/ddia2-references</a> .</li>
+</ul>
+</li>
+</ul>
+<h2 id="related">Related</h2>
+<ul>
+<li><a href="/book-digest/designing-data-intensive-applications/ddia-10-consistency-and-consensus/">DDIA 10: Consistency and Consensus</a></li>
+<li><a href="/book-digest/designing-data-intensive-applications/ddia-12-stream-processing/">DDIA 12: Stream Processing</a></li>
+</ul>
+<nav class="pager"><a href="/book-digest/designing-data-intensive-applications/ddia-10-consistency-and-consensus/">&larr; DDIA 10: Consistency and Consensus</a><a href="/book-digest/designing-data-intensive-applications/">Contents</a><a href="/book-digest/designing-data-intensive-applications/ddia-12-stream-processing/">DDIA 12: Stream Processing &rarr;</a></nav></main>
+<style>
+main img{cursor:zoom-in}
+#zb{position:fixed;inset:0;background:rgba(0,0,0,.92);z-index:9999;display:none;touch-action:none;overflow:hidden}
+#zb img{position:absolute;left:0;top:0;transform-origin:0 0;max-width:none;background:#fff;border-radius:6px;user-select:none;-webkit-user-drag:none;cursor:grab}
+#zx{position:fixed;top:10px;right:12px;z-index:10000;display:none;font:600 15px system-ui;color:#fff;background:rgba(255,255,255,.18);border:0;border-radius:20px;padding:8px 14px}
+</style>
+<div id="zb"></div><button id="zx" aria-label="Close">Close</button>
+<script>
+(function(){
+var zb=document.getElementById('zb'),zx=document.getElementById('zx'),im=null,s=1,x=0,y=0,mn=1,P={},d0=0,s0=1,last=0,moved=false;
+function ap(){im.style.transform='translate('+x+'px,'+y+'px) scale('+s+')';}
+function fit(){var W=zb.clientWidth,H=zb.clientHeight,w=im.naturalWidth||W,h=im.naturalHeight||H;mn=Math.min(W/w,H/h,1);im.style.width=w+'px';im.style.height=h+'px';s=mn;x=(W-w*s)/2;y=(H-h*s)/2;ap();}
+function clamp(){var W=zb.clientWidth,H=zb.clientHeight,w=im.naturalWidth*s,h=im.naturalHeight*s;x=w<=W?(W-w)/2:Math.min(0,Math.max(W-w,x));y=h<=H?(H-h)/2:Math.min(0,Math.max(H-h,y));}
+function zoomAt(cx,cy,ns){ns=Math.max(mn,Math.min(ns,mn*8));x=cx-(cx-x)*ns/s;y=cy-(cy-y)*ns/s;s=ns;clamp();ap();}
+function open(src,alt){im=new Image();im.alt=alt||'';im.draggable=false;zb.innerHTML='';zb.appendChild(im);zb.style.display='block';zx.style.display='block';document.body.style.overflow='hidden';im.onload=fit;im.src=src;if(im.complete&&im.naturalWidth)fit();}
+function close(){zb.style.display='none';zx.style.display='none';zb.innerHTML='';document.body.style.overflow='';P={};}
+document.addEventListener('click',function(e){var t=e.target;if(t.tagName==='IMG'&&t.closest('main')&&zb.style.display!=='block'){e.preventDefault();open(t.currentSrc||t.src,t.alt);}});
+zx.addEventListener('click',close);
+document.addEventListener('keydown',function(e){if(e.key==='Escape')close();});
+zb.addEventListener('wheel',function(e){e.preventDefault();zoomAt(e.clientX,e.clientY,s*(e.deltaY<0?1.15:1/1.15));},{passive:false});
+zb.addEventListener('pointerdown',function(e){zb.setPointerCapture(e.pointerId);P[e.pointerId]={x:e.clientX,y:e.clientY};moved=false;var k=Object.keys(P);if(k.length===2){var a=P[k[0]],b=P[k[1]];d0=Math.hypot(a.x-b.x,a.y-b.y);s0=s;}});
+zb.addEventListener('pointermove',function(e){if(!P[e.pointerId])return;var k=Object.keys(P),o=P[e.pointerId];if(k.length===1){x+=e.clientX-o.x;y+=e.clientY-o.y;if(Math.abs(e.clientX-o.x)+Math.abs(e.clientY-o.y)>2)moved=true;P[e.pointerId]={x:e.clientX,y:e.clientY};clamp();ap();}else if(k.length===2){P[e.pointerId]={x:e.clientX,y:e.clientY};var a=P[k[0]],b=P[k[1]];moved=true;zoomAt((a.x+b.x)/2,(a.y+b.y)/2,s0*Math.hypot(a.x-b.x,a.y-b.y)/d0);}});
+function up(e){if(!P[e.pointerId])return;var wasOne=Object.keys(P).length===1;delete P[e.pointerId];if(wasOne&&!moved){var n=Date.now();if(n-last<300){zoomAt(e.clientX,e.clientY,s>mn*1.5?mn:mn*3);last=0;}else last=n;}}
+zb.addEventListener('pointerup',up);zb.addEventListener('pointercancel',function(e){delete P[e.pointerId];});
+})();
+</script>
+<script>
+(function(){
+var h=document.documentElement;
+if(!/(^|\s)k(\s|$)/.test(h.className))return;
+try{
+var main=document.querySelector('main');if(!main)return;
+var G=32,W=0,PH=0,pg=0,np=1,fs=1.25,KEY='kpg:'+location.pathname,tm=null;
+function ls(k,v){try{if(v===undefined)return localStorage.getItem(k);localStorage.setItem(k,v);}catch(e){}return null;}
+var s0=parseFloat(ls('kfs'));if(s0>0.8&&s0<2.6)fs=s0;
+var kp=document.createElement('div');kp.id='kp';
+while(main.firstChild)kp.appendChild(main.firstChild);
+main.appendChild(kp);
+var f=document.createElement('div');f.id='kf';
+f.innerHTML='<button id="kfm" type="button">A&minus;</button><button id="kfp" type="button">A+</button><button id="kpv" type="button">&lsaquo; Back</button><span id="kn">1 / 1</span><button id="knx" type="button">Next &rsaquo;</button><a href="?kindle=0">Exit</a>';
+document.body.appendChild(f);
+h.className+=' kp';
+var kn=document.getElementById('kn'),bp=document.getElementById('kpv'),bn=document.getElementById('knx');
+function lay(keep){
+  var fr=np>1?pg/(np-1):0;
+  document.body.style.height=window.innerHeight+'px';
+  document.body.style.fontSize=fs+'em';
+  var cs=getComputedStyle(main);
+  W=Math.floor(main.clientWidth-parseFloat(cs.paddingLeft)-parseFloat(cs.paddingRight));
+  PH=Math.floor(main.clientHeight-parseFloat(cs.paddingTop)-parseFloat(cs.paddingBottom));
+  if(W<100||PH<100)return;
+  kp.style.width=W+'px';kp.style.height=PH+'px';
+  kp.style.webkitColumnWidth=W+'px';kp.style.columnWidth=W+'px';
+  kp.style.webkitColumnGap=G+'px';kp.style.columnGap=G+'px';
+  var im=kp.getElementsByTagName('img');
+  for(var i=0;i<im.length;i++)im[i].style.maxHeight=(PH-12)+'px';
+  var r0=kp.getBoundingClientRect().left,le=kp.lastElementChild,rt=le?le.getBoundingClientRect().right-r0:0;
+  var w=Math.max(kp.scrollWidth,rt);
+  np=Math.max(1,Math.ceil((w+G-4)/(W+G)));
+  pg=keep===false?pg:Math.round(fr*(np-1));
+  pg=Math.max(0,Math.min(np-1,pg));
+}
+function show(){
+  var tx='translateX('+(-pg*(W+G))+'px)';
+  kp.style.webkitTransform=tx;kp.style.transform=tx;
+  kn.textContent=(pg+1)+' / '+np;
+  bp.disabled=pg<=0;bn.disabled=pg>=np-1;
+  main.scrollLeft=0;main.scrollTop=0;window.scrollTo(0,0);
+  ls(KEY,np>1?String(pg/(np-1)):'0');
+}
+function go(n){pg=Math.max(0,Math.min(np-1,n));show();}
+function sched(){clearTimeout(tm);tm=setTimeout(function(){lay(true);show();},60);}
+function toId(id){
+  var el=id&&document.getElementById(id);if(!el)return false;
+  var d=el.getBoundingClientRect().left-kp.getBoundingClientRect().left;
+  go(Math.floor((d+2)/(W+G)));return true;
+}
+function closest(n,sel){
+  var m=Element.prototype.matches||Element.prototype.webkitMatchesSelector||Element.prototype.msMatchesSelector;
+  while(n&&n.nodeType===1){if(m.call(n,sel))return n;n=n.parentNode;}
+  return null;
+}
+lay(false);
+var hid=location.hash?decodeURIComponent(location.hash.slice(1)):'';
+if(!(hid&&toId(hid))){
+  var sv=parseFloat(ls(KEY));
+  if(sv>=0&&sv<=1)pg=Math.round(sv*(np-1));
+  show();
+}
+document.addEventListener('click',function(e){
+  var n=e.target,a=closest(n,'a[href^="#"]');
+  if(a&&closest(a,'#kp')){e.preventDefault();toId(decodeURIComponent(a.getAttribute('href').slice(1)));return;}
+  if(closest(n,'a,button,summary,input,#kf,#zb,#zx,.top')||n.tagName==='IMG')return;
+  go(pg+(e.clientX/window.innerWidth<0.3?-1:1));
+});
+bp.addEventListener('click',function(){go(pg-1);});
+bn.addEventListener('click',function(){go(pg+1);});
+document.getElementById('kfm').addEventListener('click',function(){fs=Math.max(0.9,Math.round((fs-0.1)*10)/10);ls('kfs',String(fs));lay(true);show();});
+document.getElementById('kfp').addEventListener('click',function(){fs=Math.min(2.4,Math.round((fs+0.1)*10)/10);ls('kfs',String(fs));lay(true);show();});
+document.addEventListener('keydown',function(e){
+  var k=e.key;
+  if(k==='ArrowRight'||k==='PageDown'||k===' ')go(pg+1);
+  else if(k==='ArrowLeft'||k==='PageUp')go(pg-1);
+});
+main.addEventListener('scroll',function(){main.scrollLeft=0;main.scrollTop=0;});
+window.addEventListener('resize',sched);window.addEventListener('orientationchange',sched);window.addEventListener('load',sched);
+document.addEventListener('toggle',sched,true);
+kp.addEventListener('load',function(e){if(e.target&&e.target.tagName==='IMG')sched();},true);
+}catch(err){h.className=h.className.replace(/(^|\s)kp(\s|$)/,' ');}
+})();
+</script></body></html>

@@ -1,0 +1,1276 @@
+<!doctype html>
+<html lang="en-GB"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex,nofollow,noarchive,nosnippet">
+<meta name="referrer" content="no-referrer">
+<title>DDIA 13: A Philosophy of Streaming Systems</title>
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/book-digest/style.css">
+<script>
+(function(){var d=document.documentElement,q=location.search,m=null;
+try{if(/[?&]kindle=1/.test(q)){localStorage.setItem('kmode','1');document.cookie='kmode=1;path=/book-digest;max-age=31536000';}
+else if(/[?&]kindle=0/.test(q)){localStorage.setItem('kmode','0');document.cookie='kmode=0;path=/book-digest;max-age=31536000';}}catch(e){}
+try{m=localStorage.getItem('kmode');}catch(e){}
+if(m===null){var c=document.cookie.match(/(?:^|; )kmode=(\d)/);if(c)m=c[1];}
+if(/[?&]kindle=1/.test(q))m='1';else if(/[?&]kindle=0/.test(q))m='0';
+if(m==='1'||(m!=='0'&&/Kindle|Silk|KF[A-Z]{2,}|Kobo/i.test(navigator.userAgent)))d.className+=' k';})();
+</script></head><body>
+<div class="top"><a class="btn" href="/book-digest/">&#9776; Index</a><a class="btn" href="/book-digest/designing-data-intensive-applications/">Contents</a><span class="ttl">Designing Data Intensive Applications</span><span class="sp"></span><a class="btn" href="/book-digest/designing-data-intensive-applications/ddia-12-stream-processing/" aria-label="Previous">&lsaquo; Prev</a><a class="btn" href="/book-digest/designing-data-intensive-applications/ddia-14-doing-the-right-thing/" aria-label="Next">Next &rsaquo;</a><a class="btn" id="kt" href="?kindle=1" title="Page-turning view for e-readers">Kindle</a></div>
+<main>
+<h1 id="ddia-13-a-philosophy-of-streaming-systems">DDIA 13: A Philosophy of Streaming Systems</h1>
+<p>Source: Martin Kleppmann and Chris Riccomini, <em>Designing Data-Intensive Applications</em>, 2nd edition (O'Reilly, 2026), chapter 13. Previous: <a href="/book-digest/designing-data-intensive-applications/ddia-12-stream-processing/">DDIA 12: Stream Processing</a>. Next: <a href="/book-digest/designing-data-intensive-applications/ddia-14-doing-the-right-thing/">DDIA 14: Doing the Right Thing</a>.</p>
+<div class="callout c-abstract"><div class="callout-title">Takeaways</div><div class="callout-body">
+<ul>
+<li>No single tool fits every access pattern, so real applications combine several (an OLTP database, a search index, a cache, a warehouse). The safe way to keep them consistent is to <strong>derive</strong> them from one system of record through an ordered event log, not to dual-write.</li>
+<li>Log-based derived data (deterministic, idempotent, asynchronous) is more robust than distributed transactions, because a slow or failed consumer is contained instead of aborting everyone. The price: reads are not automatically up to date.</li>
+<li>Batch and stream are two engines for the same job: stream reflects new input quickly, batch reprocesses history so you can evolve a system by running old and new views side by side.</li>
+<li>Databases can be <strong>unbundled</strong>: federated reads (unified query interface) plus log-based writes (CDC and event logs), like Unix small tools. It is about breadth, not depth: use one product if it does everything you need.</li>
+<li>The write path (precomputed, eager) and the read path (on request, lazy) meet at the derived dataset; caches, indexes and materialised views just move that boundary.</li>
+</ul>
+</div></div>
+<p>Opening quote: St. Thomas Aquinas, <em>Summa Theologica</em> (1265 to 1274), often paraphrased as: if the highest aim of a captain were to preserve his ship, he would keep it in port for ever.</p>
+<h2 id="13-1-data-integration">13.1 Data integration</h2>
+<ul>
+<li>Every problem has several solutions with trade-offs (log-structured storage, B-trees, column stores; single-leader, multi-leader, leaderless)
+<ul>
+<li>Software picks one approach: trying to serve too many use cases gives poor implementations compared with specialised tools</li>
+<li>Even a &quot;general-purpose&quot; database is designed for a usage pattern.</li>
+</ul>
+</li>
+<li>Vendors are reluctant to say which workloads their software suits badly
+<ul>
+<li>the earlier chapters give you the questions to ask
+<ul>
+<li>And even if you map tools to circumstances perfectly, complex applications use data in many ways, so you end up combining several pieces of software.</li>
+</ul>
+</li>
+</ul>
+</li>
+</ul>
+<h3 id="combining-specialised-tools-by-deriving-data">Combining specialised tools by deriving data</h3>
+<ul>
+<li>Typical case:
+<ul>
+<li>an OLTP database plus a full-text search index for arbitrary keyword queries</li>
+<li>PostgreSQL has full-text indexing that can suffice for simple applications, but sophisticated search needs specialist information-retrieval tools
+<ul>
+<li>search indexes are generally unsuitable as a durable system of record</li>
+</ul>
+</li>
+<li>So you need both.</li>
+</ul>
+</li>
+<li>More representations make integration harder:
+<ul>
+<li>copies in warehouses, batch and stream systems</li>
+<li>caches or denormalised objects</li>
+<li>ML classification, ranking and recommendation</li>
+<li>notifications on change.</li>
+</ul>
+</li>
+</ul>
+<p><strong>Reasoning about dataflows</strong></p>
+<ul>
+<li>Be clear about inputs and outputs: where is data written first, which representations derive from which sources, how does data reach all the right places in the right formats?</li>
+<li>Example:
+<ul>
+<li>write to a system-of-record database, capture its changes (CDC) and apply them to the search index in the same order
+<ul>
+<li>If CDC is the only way of updating the index, it is derived from the system of record and consistent with it (barring bugs)</li>
+</ul>
+</li>
+<li>writing to the database is the only way to supply input.</li>
+</ul>
+</li>
+<li>Letting the application write to both directly reproduces the Figure 12-4 problem: neither system is &quot;in charge&quot; of order, so they become permanently inconsistent.</li>
+<li>Funnel all input through one system that decides a <strong>total order</strong> of writes, then derive other representations by processing in that order: state machine replication (chapter 10)
+<ul>
+<li>CDC or event sourcing matters less than the principle of deciding a total order</li>
+<li>Updating from a log can often be made deterministic and idempotent, making recovery easy.</li>
+</ul>
+</li>
+</ul>
+<p><strong>Derived data versus distributed transactions</strong></p>
+<ul>
+<li>Both aim to keep systems consistent by different means: transactions use atomic commit; log-based systems use deterministic retry and idempotence.</li>
+<li>Biggest difference: transactions usually guarantee you can read your write immediately; derived data is usually asynchronous, so reads are not guaranteed up to date by default.</li>
+<li>Distributed transactions work where the performance and operational cost are acceptable, but XA has poor fault tolerance and performance (chapter 8)
+<ul>
+<li>A better protocol would be hard to get adopted, so log-based derived data is the most promising way of integrating systems.</li>
+</ul>
+</li>
+<li>Guarantees like read-your-writes are still useful; &quot;eventual consistency is inevitable, suck it up&quot; is not productive without guidance. The chapter later aims at a middle ground.</li>
+</ul>
+<p><strong>The limits of total ordering</strong></p>
+<ul>
+<li>Small systems can build a totally ordered log (single-leader databases do). Scale brings limits:
+<ul>
+<li>one leader decides order; if throughput exceeds one machine you shard the log and the order across shards is ambiguous</li>
+<li>geographically distributed regions normally have a leader each (cross-datacenter synchronous coordination is slow), so events from two datacentres have no defined order</li>
+<li>microservices with no shared durable state: events from different services have no defined order</li>
+<li>clients with offline-capable local state updated immediately: clients and servers see events in different orders</li>
+</ul>
+</li>
+<li>Formally, total order is <strong>total order broadcast</strong>, equivalent to consensus (chapter 10)
+<ul>
+<li>most consensus algorithms assume one node's throughput suffices and give no way to share the ordering work.</li>
+</ul>
+</li>
+</ul>
+<p><strong>Ordering events to capture causality</strong></p>
+<ul>
+<li>With no causal link, lack of total order matters little (concurrent events may be ordered arbitrarily)
+<ul>
+<li>updates to one object can be ordered by routing them to the same shard. Causal dependencies can be subtle.</li>
+</ul>
+</li>
+<li>Example:
+<ul>
+<li>a user unfriends an ex-partner, then sends a rude message to the remaining friends</li>
+<li>If friendship and messages are stored in different places the dependency is lost, and the notification service may process the message before the unfriend and notify the ex-partner</li>
+<li>Notifications are a join of messages and the friend list (see time dependence of joins)</li>
+<li>The book says there is no simple answer</li>
+<li>Starting points:</li>
+<li><strong>logical timestamps</strong> give total order without coordination (chapter 9) but recipients must still handle out-of-order delivery and carry extra metadata</li>
+<li>log an event recording the state the user saw before deciding, give it a unique ID, and have later events reference it to record causality</li>
+<li>conflict resolution algorithms (chapter 6) handle out-of-order events for state, but not external side effects such as a sent notification</li>
+</ul>
+</li>
+<li>Perhaps future patterns will capture causality efficiently without forcing everything through total order broadcast.</li>
+</ul>
+<p><img src="/book-digest/designing-data-intensive-applications/img/ddia-13-derived-data.svg" alt="Deriving everything from one ordered log versus dual writes" loading="lazy" /></p>
+<h2 id="13-2-batch-and-stream-processing">13.2 Batch and stream processing</h2>
+<ul>
+<li>Data integration means consuming inputs and transforming, joining, filtering, aggregating, training and evaluating, then writing outputs: derived datasets such as search indexes, materialised views, recommendations and metrics
+<ul>
+<li>Batch and stream are the tools</li>
+<li>they share many principles, the main difference being unbounded versus finite input.</li>
+</ul>
+</li>
+</ul>
+<h3 id="maintaining-derived-state">Maintaining derived state</h3>
+<ul>
+<li>Batch has a functional flavour:
+<ul>
+<li>deterministic pure functions whose output depends only on input, no side effects beyond explicit outputs, immutable inputs, append-only outputs</li>
+<li>Stream extends operators with managed, fault-tolerant state.</li>
+</ul>
+</li>
+<li>Determinism and well-defined inputs and outputs help fault tolerance and make dataflows across an organisation easier to reason about, whether the derived thing is an index, a statistical model or a cache.</li>
+<li>Derived data could be maintained synchronously like a relational database updating secondary indexes in the same transaction, but <strong>asynchrony is what makes event-log systems robust</strong>: a fault stays local, whereas distributed transactions abort if any participant fails and so spread failure.</li>
+<li>Secondary indexes often cross shards (chapter 7):
+<ul>
+<li>term-partitioned means writes go to several shards, document-partitioned means reads go to all</li>
+<li>cross-shard communication is most reliable and scalable when the index is maintained asynchronously.</li>
+</ul>
+</li>
+</ul>
+<h3 id="reprocessing-data-for-application-evolution">Reprocessing data for application evolution</h3>
+<ul>
+<li>Stream reflects input changes with low delay
+<ul>
+<li>batch reprocesses large accumulated history to derive new views
+<ul>
+<li>Reprocessing is a good way to evolve a system: without it, schema evolution is limited to adding an optional field or a record type</li>
+</ul>
+</li>
+<li>with it you can restructure a dataset into a different model.</li>
+</ul>
+</li>
+</ul>
+<div class="callout c-info"><div class="callout-title">Schema migrations on railways</div><div class="callout-body">
+<ul>
+<li>19th-century England had competing rail gauges; trains of one gauge could not run on another. After a standard gauge was chosen in 1846, tracks were converted by adding a third rail (dual or mixed gauge), so trains of both gauges ran during the transition, and the old rail was removed once all trains were converted.</li>
+<li>That is &quot;reprocessing&quot; with old and new side by side, done gradually. It is expensive, which is why nonstandard gauges still exist: the BART system in the San Francisco Bay Area uses a gauge different from most of the US.</li>
+</ul>
+</div></div>
+<ul>
+<li>Derived views allow gradual evolution:
+<ul>
+<li>keep old and new schemas as two independently derived views, move a small share of users to the new one to test performance and find bugs, increase the share, finally drop the old view
+<ul>
+<li>Every stage is reversible, since you always have a working system</li>
+</ul>
+</li>
+<li>less risk of irreversible damage lets you move faster.</li>
+</ul>
+</li>
+</ul>
+<h3 id="unifying-batch-and-stream-processing">Unifying batch and stream processing</h3>
+<ul>
+<li>The early proposal, the <strong>lambda architecture</strong>, had problems and has fallen out of use
+<ul>
+<li>Newer systems run both batch computations (reprocessing history) and stream computations (new events) in one system, sometimes called the <strong>kappa architecture</strong></li>
+<li>It needs:</li>
+<li><strong>replay</strong> of historical events through the same engine that handles recent events: log brokers replay, and some stream processors read from a distributed filesystem or object storage</li>
+<li><strong>exactly-once semantics</strong>: output as if no fault occurred, discarding partial output of failed tasks</li>
+<li><strong>event-time windowing</strong>, because processing time is meaningless when reprocessing history; Apache Beam provides an API for this, runnable on Flink or Google Cloud Dataflow</li>
+</ul>
+</li>
+</ul>
+<h2 id="13-3-unbundling-databases">13.3 Unbundling databases</h2>
+<ul>
+<li>Databases, batch and stream processors and operating systems all store data and let you process and query it (&quot;information management&quot;)
+<ul>
+<li>Practical differences remain (many filesystems cope badly with 10 million small files in a directory; a database with 10 million small records is normal).</li>
+</ul>
+</li>
+<li>Two philosophies:
+<ul>
+<li>Unix gave programmers a logical but low-level hardware abstraction (files and pipes as byte sequences)</li>
+<li>relational databases gave a high-level abstraction hiding data structures on disk, concurrency and crash recovery (SQL and transactions)
+<ul>
+<li>Unix is &quot;simpler&quot; as a thin wrapper over hardware</li>
+</ul>
+</li>
+<li>relational is &quot;simpler&quot; because a short declarative query uses a lot of infrastructure (optimiser, indexes, joins, concurrency control, replication) without the author knowing it
+<ul>
+<li>Both emerged in the early 1970s and the tension is unresolved</li>
+</ul>
+</li>
+<li>the NoSQL movement could be read as applying the Unix approach to distributed OLTP storage.</li>
+</ul>
+</li>
+</ul>
+<h3 id="composing-data-storage-technologies">Composing data storage technologies</h3>
+<ul>
+<li>Database features:
+<ul>
+<li>secondary indexes, materialised views (precomputed caches of query results), replication logs, full-text indexes</li>
+<li>Chapters 11 and 12 had parallels: building search indexes, materialised view maintenance, replicating via CDC.</li>
+</ul>
+</li>
+</ul>
+<p><strong>Creating an index</strong></p>
+<ul>
+<li><code>CREATE INDEX</code> scans a consistent snapshot of the table, picks out the indexed field values, sorts them and writes the index
+<ul>
+<li>then processes the backlog of writes made since the snapshot (if the table was not locked)</li>
+<li>then keeps it updated on every write
+<ul>
+<li>That closely resembles setting up a new follower (chapter 6) and bootstrapping CDC (&quot;Initial snapshot&quot;)</li>
+<li>The database reprocesses existing data and derives the index as a new view of it</li>
+</ul>
+</li>
+<li>the source may be a state snapshot rather than a log, but the two are closely related.</li>
+</ul>
+</li>
+</ul>
+<p><strong>The meta-database of everything</strong></p>
+<ul>
+<li>Dataflow across a whole organisation starts to look like one huge database: every batch, stream or ETL process moving data between places and forms acts like the subsystem that keeps indexes or materialised views up to date
+<ul>
+<li>Batch and stream processors are elaborate triggers, stored procedures and materialised view maintenance</li>
+<li>derived data systems are like different index types (B-tree, hash, spatial), here provided by different software on different machines run by different teams.</li>
+</ul>
+</li>
+<li>Assuming no single data model fits all access patterns, two ways to compose tools into one system:</li>
+</ul>
+<table>
+<thead>
+<tr>
+<th>Approach</th>
+<th>Unifies</th>
+<th>How</th>
+<th>Example</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Federated databases (polystore)</td>
+<td>reads</td>
+<td>a unified query interface over many engines; apps needing a specialised model can still access the engines directly</td>
+<td>PostgreSQL foreign data wrappers; federated query engines Trino, Hoptimator, Xorq</td>
+</tr>
+<tr>
+<td>Unbundled databases</td>
+<td>writes</td>
+<td>reliably plug systems together so every change reaches all the right places, like unbundling index maintenance</td>
+<td>CDC and event logs</td>
+</tr>
+</tbody>
+</table>
+<ul>
+<li>Federation follows the relational tradition (one integrated system, high-level language, elegant semantics, complicated implementation)
+<ul>
+<li>Unbundling follows the Unix tradition: small tools that do one thing well, communicate through a uniform low-level API (pipes), and are composed with a higher-level language (the shell).</li>
+</ul>
+</li>
+</ul>
+<h3 id="making-unbundling-work">Making unbundling work</h3>
+<ul>
+<li>Federation and unbundling are two sides of one coin. Federated reads need mapping one data model to another: manageable. Keeping writes in sync is the harder problem.</li>
+<li>Traditional answer is distributed transactions across heterogeneous systems, which are problematic
+<ul>
+<li>Across technology boundaries an <strong>asynchronous event log with idempotent writes</strong> is much more robust and practicable</li>
+<li>Distributed transactions are used inside some stream processors for exactly-once and work well there, but when systems are written by different groups (a stream processor writing to a key-value store or search index) the lack of a standard transaction protocol makes integration hard
+<ul>
+<li>an ordered log with idempotent consumers is a much simpler abstraction.</li>
+</ul>
+</li>
+</ul>
+</li>
+<li>Loose coupling is the big advantage, in two ways:
+<ul>
+<li><strong>system level:</strong>
+<ul>
+<li>a slow or failed consumer is buffered by the log while the producer and other consumers run unaffected, and it catches up after repair</li>
+<li>synchronous transactions tend to escalate local faults into large failures</li>
+</ul>
+</li>
+<li><strong>human level:</strong>
+<ul>
+<li>components and services are developed, improved and maintained independently by different teams, each focused on one thing with well-defined interfaces</li>
+<li>event logs are powerful enough for fairly strong consistency (durable, ordered) yet general enough for almost any data</li>
+</ul>
+</li>
+</ul>
+</li>
+</ul>
+<h3 id="unbundled-versus-integrated-systems">Unbundled versus integrated systems</h3>
+<ul>
+<li>Unbundling will not replace databases:
+<ul>
+<li>they stay as state stores in stream processors and to serve outputs of batch and stream jobs</li>
+<li>specialised engines (warehouse query engines for exploratory analytics) remain important.</li>
+</ul>
+</li>
+<li>Complexity is a cost:
+<ul>
+<li>each tool has a learning curve, configuration and operational quirks, so deploy as few moving parts as possible</li>
+<li>A single integrated product may give better and more predictable performance on its designed workloads than composed tools</li>
+<li>Building for scale you do not need is wasted effort and may lock you into an inflexible design: premature optimisation.</li>
+</ul>
+</li>
+<li>The goal is <strong>breadth, not depth</strong>:
+<ul>
+<li>combine several databases for good performance over a wider range of workloads. If one technology does everything you need, use it rather than rebuilding it from parts</li>
+<li>unbundling matters only when no single piece satisfies all requirements.</li>
+</ul>
+</li>
+<li>Tooling is improving: Debezium extracts change streams from many databases, Kafka's protocol is becoming a de facto standard for event streams, and IVM engines precompute and update caches of complex queries.</li>
+</ul>
+<p><img src="/book-digest/designing-data-intensive-applications/img/ddia-13-unbundling.svg" alt="Federated reads and unbundled writes" loading="lazy" /></p>
+<h2 id="13-4-designing-applications-around-dataflow">13.4 Designing applications around dataflow</h2>
+<ul>
+<li>Updating derived data when sources change is not new:
+<ul>
+<li><strong>spreadsheets</strong>
+<ul>
+<li>recalculate dependent cells automatically (VisiCalc, 1979)</li>
+<li>Data systems should do that for indexes, caches and aggregations without the user worrying how, while being fault tolerant, scalable, durable and able to integrate technologies written by different groups</li>
+</ul>
+</li>
+<li>not all software can use one language or framework.</li>
+</ul>
+</li>
+</ul>
+<h3 id="application-code-as-a-derivation-function">Application code as a derivation function</h3>
+<ul>
+<li>Examples of transformation functions:
+<ul>
+<li>a <strong>secondary index</strong>: pick the indexed field values and sort (SSTable or B-tree)</li>
+<li>a <strong>full-text index</strong>: language detection, word segmentation, stemming or lemmatisation, spelling correction, synonyms, then an inverted index</li>
+<li>an <strong>ML model</strong>: derived from training data through feature extraction and statistics; its outputs derive from the input and learned parameters</li>
+<li>a <strong>cache</strong>: aggregation in the form shown in the UI, so UI changes may require changing how the cache is populated and rebuilding it</li>
+</ul>
+</li>
+<li>Secondary index derivation is so common it is a core feature (<code>CREATE INDEX</code>)
+<ul>
+<li>basic full-text features may be built in, but sophisticated ones need domain tuning</li>
+<li>feature engineering is application-specific
+<ul>
+<li>When the function is not cookie-cutter, custom code is needed, which is where databases struggle: triggers, stored procedures and user-defined functions exist but were an afterthought.</li>
+</ul>
+</li>
+</ul>
+</li>
+</ul>
+<h3 id="separation-of-application-code-and-state">Separation of application code and state</h3>
+<ul>
+<li>Databases could in theory host arbitrary application code, but fit poorly with dependency and package management, version control, rolling upgrades, evolvability, monitoring, metrics, calls to network services and external integration
+<ul>
+<li>Kubernetes, Docker, Mesos, YARN and similar tools are designed for running application code and do it better than a database offering UDFs as one feature.</li>
+</ul>
+</li>
+<li>Most web applications are <strong>stateless services</strong>:
+<ul>
+<li>any request goes to any server, which forgets it after responding; servers can be added or removed at will, and state lives in a database</li>
+<li>The trend is separating stateless logic from state: no application logic in the database, no persistent state in the application</li>
+<li>Functional programmers joke, &quot;We believe in the separation of Church and state.&quot; (Alonzo Church created the lambda calculus, which has no mutable state.)</li>
+</ul>
+</li>
+<li>The database then acts as a mutable shared variable read and updated over the network
+<ul>
+<li>Most languages let you only read it periodically, not subscribe to changes (the observer pattern is not built in), and databases inherited this passive approach: to learn of changes you often must poll</li>
+<li>Subscribing to changes is only beginning to emerge.</li>
+</ul>
+</li>
+</ul>
+<h3 id="dataflow-interplay-between-state-changes-and-application-code">Dataflow: interplay between state changes and application code</h3>
+<ul>
+<li>Renegotiate the relationship:
+<ul>
+<li>instead of a passive database manipulated by the application, think about the collaboration between state, state changes and the code that processes them: code responds to state changes in one place by triggering state changes in another
+<ul>
+<li>Seen already in CDC, the actor model, triggers and IVM</li>
+</ul>
+</li>
+<li>unbundling applies it to derived datasets outside the primary database (caches, search indexes, ML, analytics) using stream processing and messaging.</li>
+</ul>
+</li>
+<li>Maintaining derived data needs what log brokers provide:
+<ul>
+<li><strong>order</strong> of state changes (views derived from one log must process in the same order to stay consistent with each other)</li>
+<li><strong>fault tolerance</strong>: losing one message leaves the derived dataset permanently out of sync, so delivery and state updates must both be reliable</li>
+</ul>
+</li>
+<li>These demands are stringent but much cheaper and more operationally robust than distributed transactions
+<ul>
+<li>Application code runs as stream operators, composable like Unix tools chained by pipes</li>
+<li>each takes streams of state changes in and produces streams out.</li>
+</ul>
+</li>
+</ul>
+<h3 id="stream-processors-and-services">Stream processors and services</h3>
+<ul>
+<li>The dominant style is services communicating by synchronous REST requests
+<ul>
+<li>the advantage over a monolith is mainly <strong>organisational scalability through loose coupling</strong> (teams deploy independently)
+<ul>
+<li>Stream operators composed into dataflow share these characteristics, but communicate through one-directional asynchronous message streams instead of request/response.</li>
+</ul>
+</li>
+</ul>
+</li>
+<li>Dataflow can also be faster and more robust. Example: a customer buys an item priced in one currency and pays in another, so you need the current exchange rate:
+<ul>
+<li><strong>microservices:</strong> the purchase code queries an exchange rate service or database</li>
+<li><strong>dataflow:</strong>
+<ul>
+<li>the purchase code subscribes in advance to a stream of exchange rate updates and records the current rate in a local database</li>
+<li>at purchase time it queries that local database (maybe on the same machine, even in the same process)</li>
+</ul>
+</li>
+</ul>
+</li>
+<li>The dataflow route swaps a synchronous network request for a local query: faster, and robust to the other service's failure: &quot;the fastest and most reliable network request is no network request at all&quot;
+<ul>
+<li>A microservice could also cache the rate, but keeping the cache fresh needs polling or a subscription, which is the dataflow approach</li>
+<li>It is a stream join of purchase events and rate updates.</li>
+</ul>
+</li>
+<li>The join is time dependent:
+<ul>
+<li>reprocessing later means the rate changed, so to reproduce the original output you need the historical rate at purchase time</li>
+<li>Either way (querying a service or subscribing) you must handle it</li>
+<li>Subscribing rather than querying current state moves towards the spreadsheet model; open questions remain, such as time-dependent joins.</li>
+</ul>
+</li>
+</ul>
+<p><img src="/book-digest/designing-data-intensive-applications/img/ddia-13-rpc-vs-dataflow.svg" alt="Currency conversion: RPC to a service versus a local copy fed by a stream" loading="lazy" /></p>
+<h2 id="13-5-observing-derived-state">13.5 Observing derived state</h2>
+<ul>
+<li>The process of creating and updating derived datasets is the <strong>write path</strong>: a write goes through stages of batch and stream processing until every derived dataset has incorporated it (Figure 13-1: a search index, where writes meet reads)
+<ul>
+<li>The <strong>read path</strong> is serving a user request from the derived dataset, with perhaps more processing</li>
+<li>Together they cover the whole journey from collection to consumption, probably by a human.</li>
+</ul>
+</li>
+<li>The write path is <strong>precomputed</strong>:
+<ul>
+<li>eager, done as data arrives whether or not anyone asks</li>
+<li>The read path happens only on request: lazy</li>
+<li>(Like eager and lazy evaluation in functional languages.) The derived dataset is where they meet: a trade-off between work at write time and at read time.</li>
+</ul>
+</li>
+</ul>
+<h3 id="materialised-views-and-caching">Materialised views and caching</h3>
+<ul>
+<li>Full-text index: writes update index entries for every term of the document; reads search each query word and apply Boolean logic (AND across words, OR across synonyms).</li>
+<li>Without an index, a query scans all documents like <code>grep</code>:
+<ul>
+<li>less write work (no index to update) but far more read work</li>
+<li>At the other extreme, precomputing results for every possible query makes reads trivial but writes impossible (the set of queries is infinite, or exponential in the number of terms).</li>
+</ul>
+</li>
+<li>A middle option: precompute results for a fixed set of the most common queries and serve the rest from the index: a cache of common queries, or a materialised view (it must be updated when new documents affect those queries).</li>
+<li>So the index is not the only boundary:
+<ul>
+<li>caches, indexes and materialised views <strong>shift the boundary</strong> between read and write paths, doing more work on writes to save effort on reads</li>
+<li>The home timeline case study (chapter 2), with a different boundary for celebrities than ordinary users, was the same idea: &quot;after 500 pages, we have come full circle&quot;.</li>
+</ul>
+</li>
+</ul>
+<h3 id="stateful-offline-capable-clients">Stateful, offline-capable clients</h3>
+<ul>
+<li>
+<p>Browsers were once stateless clients useful only online</p>
+<ul>
+<li>single-page apps now have client-side UI state and persistent local storage, and mobile apps store much state on the device with no round trip for most interactions
+<ul>
+<li>Local state enables offline work with background sync (sync engines and local-first software, chapter 3)</li>
+</ul>
+</li>
+<li>on slow, unreliable cellular links it is a big advantage that the UI need not wait for synchronous requests and apps mostly work offline.</li>
+</ul>
+</li>
+<li>
+<p>Moving away from stateless clients, <strong>on-device state is a cache of server state</strong>: the pixels are a materialised view of model objects in the client app, which are a local replica of state in a remote datacentre.</p>
+</li>
+</ul>
+<h3 id="pushing-state-changes-to-clients">Pushing state changes to clients</h3>
+<ul>
+<li>A typical browser reads data once and assumes it is static
+<ul>
+<li>if the server changes, it finds out only on reload, so its state is a <strong>stale cache</strong> unless it polls (RSS is basically polling)
+<ul>
+<li><strong>Server-sent events</strong> (<code>EventSource</code>) and <strong>WebSockets</strong> keep a TCP connection open so the server can push changes, reducing staleness.</li>
+</ul>
+</li>
+</ul>
+</li>
+<li>In write path and read path terms, this extends the <strong>write path all the way to the end user</strong>: a client still uses a read path for its initial state, then relies on a stream of changes
+<ul>
+<li>Stream processing and messaging ideas are not confined to the datacentre.</li>
+</ul>
+</li>
+<li>Devices are offline some of the time. That is solved already: a log-broker consumer reconnects and misses nothing using its offset (chapter 12)
+<ul>
+<li>each device is a small subscriber to a small stream.</li>
+</ul>
+</li>
+</ul>
+<h3 id="end-to-end-event-streams">End-to-end event streams</h3>
+<ul>
+<li>UI tools like React and Elm already update the rendered UI when state changes; pushing server events into that pipeline is natural
+<ul>
+<li>State changes could flow end to end: from an interaction on one device through event logs, derived data systems and stream processors to the UI on another device, with low delay (say under one second)</li>
+<li>Instant messaging and online games already work like this (&quot;real-time&quot; meaning low delay, not response-time guarantees).</li>
+</ul>
+</li>
+<li>Why not everything? Stateless clients and request/response are deeply ingrained in databases, libraries, frameworks and protocols
+<ul>
+<li>Many datastores answer a request with one response; far fewer return a stream of responses over time (subscribe to changes)</li>
+<li>It needs a rethink from request/response to <strong>publish/subscribe dataflow</strong>, with more responsive UIs and better offline support as the reward.</li>
+</ul>
+</li>
+</ul>
+<h3 id="reads-are-events-too">Reads are events too</h3>
+<ul>
+<li>A derived store is the boundary between write and read paths, giving random access instead of scanning the log
+<ul>
+<li>Often the store is separate from the stream system, but stream processors keep state for aggregations and joins</li>
+<li>some frameworks let outside clients query it, making the processor a simple database.</li>
+</ul>
+</li>
+<li>Alternative:
+<ul>
+<li>represent <strong>read requests as events</strong> too, sent through the same stream processor, which answers reads by emitting results to an output stream
+<ul>
+<li>Writes and reads routed to one operator are a <strong>stream-table join</strong> between queries and the database</li>
+</ul>
+</li>
+<li>each read goes to the shard holding the data, like copartitioning inputs by key. A one-off read passes through the join which then forgets it</li>
+<li>a <strong>subscribe</strong> request is a persistent join with past and future events.</li>
+</ul>
+</li>
+<li>Logging reads helps track causal dependencies and <strong>data provenance</strong>: reconstruct what the user saw before deciding
+<ul>
+<li>In an online shop, the predicted shipping date and inventory status shown may drive the purchase, so analysing the decision needs the recorded query result</li>
+<li>It costs storage and I/O; reducing it is an open research problem, but if you already log reads for operational reasons, making that log the source is a small step.</li>
+</ul>
+</li>
+</ul>
+<h3 id="multishard-data-processing">Multishard data processing</h3>
+<ul>
+<li>For single-shard queries, streaming queries and responses is overkill
+<ul>
+<li>for queries combining several shards it can reuse the stream processor's routing, sharding and join infrastructure
+<ul>
+<li>Storm's distributed RPC computed how many people have seen a URL on a social network: the union of the follower sets of everyone who posted it, across sharded users.</li>
+</ul>
+</li>
+</ul>
+</li>
+<li>Fraud prevention:
+<ul>
+<li>assess a purchase using reputation scores of the IP address, email, billing and shipping addresses, each in its own sharded database, so a sequence of joins with differently sharded datasets</li>
+<li>Data warehouse query engines have similar internal execution graphs</li>
+<li>If you need such a multishard join, a database offering it is probably simpler than building it on a stream processor
+<ul>
+<li>treating queries as streams is an option when you outgrow off-the-shelf solutions.</li>
+</ul>
+</li>
+</ul>
+</li>
+</ul>
+<h2 id="13-6-aiming-for-correctness">13.6 Aiming for correctness</h2>
+<ul>
+<li>A stateless read-only service that goes wrong can be fixed and restarted
+<ul>
+<li>Stateful systems remember (more or less) for ever, so errors can last for ever and need more care</li>
+<li>We want reliable, correct programs: well-defined semantics even under faults.</li>
+</ul>
+</li>
+<li>For about four decades atomicity, isolation and durability were the tools, but they are weaker than they seem (the confusion of weak isolation levels)
+<ul>
+<li>Some areas abandoned transactions for better performance and scalability with messier semantics</li>
+<li>&quot;Consistency&quot; is poorly defined; some say &quot;embrace weak consistency&quot; with no clear meaning.</li>
+</ul>
+</li>
+<li>Engineering is flaky:
+<ul>
+<li>it is very hard to tell whether an application is safe with a given isolation level or replication setup</li>
+<li>Simple solutions seem correct under low concurrency and no faults but hide subtle bugs under demanding conditions</li>
+<li>Kyle Kingsbury's <strong>Jepsen</strong> experiments exposed stark gaps between some products' claimed safety guarantees and their behaviour under network problems and crashes</li>
+<li>And even with flawless infrastructure, application code must use its features correctly, which is error-prone when configuration is hard to understand (weak isolation, quorums).</li>
+</ul>
+</li>
+<li>If your application can tolerate occasional unpredictable corruption or loss, life is simpler
+<ul>
+<li>If you need stronger assurances, serialisability and atomic commit work but cost: typically single datacentre only, limiting scale and fault tolerance</li>
+<li>Transactions are not the last word; this section explores other approaches in dataflow architectures.</li>
+</ul>
+</li>
+</ul>
+<h3 id="the-end-to-end-argument-for-databases">The end-to-end argument for databases</h3>
+<ul>
+<li>Strong safety (serialisable transactions) does not mean no data loss or corruption: a bug that writes wrong data or deletes data is not stopped by serialisability
+<ul>
+<li>That favours <strong>immutable, append-only data</strong>: faulty code cannot destroy good data</li>
+<li>But immutability is not a cure-all.</li>
+</ul>
+</li>
+</ul>
+<p><strong>Exactly-once execution of an operation</strong></p>
+<ul>
+<li>On failure while processing a message you can give up (data loss) or retry, which risks processing twice if the first attempt actually succeeded but no confirmation came
+<ul>
+<li>Processing twice is corruption: charging a customer twice, incrementing a counter twice</li>
+<li>Exactly-once means the final effect is as if no fault occurred.</li>
+</ul>
+</li>
+<li>The most effective approach is <strong>idempotence</strong>, but a non-naturally idempotent operation needs effort and care: metadata (the set of operation IDs that updated a value) and fencing on failover (chapter 9).</li>
+</ul>
+<p><strong>Duplicate suppression</strong></p>
+<ul>
+<li>Needed in many places:
+<ul>
+<li>TCP uses sequence numbers to order packets and detect loss or duplicates, retransmitting lost ones and removing duplicates before the application sees data</li>
+<li>But that works only within one TCP connection.</li>
+</ul>
+</li>
+<li>Suppose the connection is a client's connection to a database running this transaction:</li>
+</ul>
+<pre class="hl"><code><span class="k">BEGIN</span><span class="w"> </span><span class="k">TRANSACTION</span><span class="p">;</span>
+<span class="k">UPDATE</span><span class="w"> </span><span class="n">accounts</span><span class="w"> </span><span class="k">SET</span><span class="w"> </span><span class="n">balance</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">balance</span><span class="w"> </span><span class="o">+</span><span class="w"> </span><span class="mi">11</span><span class="p">.</span><span class="mi">00</span><span class="w"> </span><span class="k">WHERE</span><span class="w"> </span><span class="n">account_id</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="mi">1234</span><span class="p">;</span>
+<span class="k">UPDATE</span><span class="w"> </span><span class="n">accounts</span><span class="w"> </span><span class="k">SET</span><span class="w"> </span><span class="n">balance</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">balance</span><span class="w"> </span><span class="o">-</span><span class="w"> </span><span class="mi">11</span><span class="p">.</span><span class="mi">00</span><span class="w"> </span><span class="k">WHERE</span><span class="w"> </span><span class="n">account_id</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="mi">4321</span><span class="p">;</span>
+<span class="k">COMMIT</span><span class="p">;</span>
+</code></pre>
+<ul>
+<li>The client sends <code>COMMIT</code>, the network drops before the reply, and it does not know whether the transaction committed (chapter 9, Figure 9-1)
+<ul>
+<li>It reconnects and retries, now outside TCP's duplicate suppression, and <strong>$22 could move instead of $11</strong></li>
+<li>This is a standard atomicity textbook example but is not correct, and real banks do not work like this.</li>
+</ul>
+</li>
+<li>Two-phase commit lets a coordinator reconnect and resolve an in-doubt transaction, but that does not suffice either: between the end-user device and the application server a browser's HTTP POST may succeed but the response is lost on a weak connection
+<ul>
+<li>the user sees an error, resubmits (&quot;Are you sure you want to submit this form again?&quot;), and to the server it is a separate request, to the database a separate transaction
+<ul>
+<li>Post/Redirect/Get avoids the warning normally but does not help if the POST times out.</li>
+</ul>
+</li>
+</ul>
+</li>
+</ul>
+<p><strong>Uniquely identifying requests</strong></p>
+<ul>
+<li>Idempotence across several network hops needs the <strong>end-to-end flow</strong>, not just a database transaction
+<ul>
+<li>Generate a unique ID per request (a UUID in a hidden form field, or a hash of the relevant fields), pass it to the database, and execute at most one request per ID:</li>
+</ul>
+</li>
+</ul>
+<pre class="hl"><code><span class="k">ALTER</span><span class="w"> </span><span class="k">TABLE</span><span class="w"> </span><span class="n">requests</span><span class="w"> </span><span class="k">ADD</span><span class="w"> </span><span class="k">UNIQUE</span><span class="w"> </span><span class="p">(</span><span class="n">request_id</span><span class="p">);</span>
+
+<span class="k">BEGIN</span><span class="w"> </span><span class="k">TRANSACTION</span><span class="p">;</span>
+
+<span class="k">INSERT</span><span class="w"> </span><span class="k">INTO</span><span class="w"> </span><span class="n">requests</span>
+<span class="w">  </span><span class="p">(</span><span class="n">request_id</span><span class="p">,</span><span class="w"> </span><span class="n">from_account</span><span class="p">,</span><span class="w"> </span><span class="n">to_account</span><span class="p">,</span><span class="w"> </span><span class="n">amount</span><span class="p">)</span>
+<span class="k">VALUES</span>
+<span class="w">  </span><span class="p">(</span><span class="s1">'0286FDB8-D7E1-423F-B40B-792B3608036C'</span><span class="p">,</span><span class="w"> </span><span class="mi">4321</span><span class="p">,</span><span class="w"> </span><span class="mi">1234</span><span class="p">,</span><span class="w"> </span><span class="mi">11</span><span class="p">.</span><span class="mi">00</span><span class="p">);</span>
+
+<span class="k">UPDATE</span><span class="w"> </span><span class="n">accounts</span><span class="w"> </span><span class="k">SET</span><span class="w"> </span><span class="n">balance</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">balance</span><span class="w"> </span><span class="o">+</span><span class="w"> </span><span class="mi">11</span><span class="p">.</span><span class="mi">00</span><span class="w"> </span><span class="k">WHERE</span><span class="w"> </span><span class="n">account_id</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="mi">1234</span><span class="p">;</span>
+<span class="k">UPDATE</span><span class="w"> </span><span class="n">accounts</span><span class="w"> </span><span class="k">SET</span><span class="w"> </span><span class="n">balance</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">balance</span><span class="w"> </span><span class="o">-</span><span class="w"> </span><span class="mi">11</span><span class="p">.</span><span class="mi">00</span><span class="w"> </span><span class="k">WHERE</span><span class="w"> </span><span class="n">account_id</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="mi">4321</span><span class="p">;</span>
+
+<span class="k">COMMIT</span><span class="p">;</span>
+</code></pre>
+<ul>
+<li>The uniqueness constraint on <code>request_id</code> makes a second insert fail and abort the transaction, so it cannot take effect twice
+<ul>
+<li>Relational databases can maintain uniqueness correctly even at weak isolation levels, whereas an application-level check-then-insert may fail under nonserialisable isolation (write skew and phantoms, chapter 8).</li>
+</ul>
+</li>
+<li>The <code>requests</code> table also acts as an <strong>event log</strong> for event sourcing or CDC
+<ul>
+<li>The balance updates need not be in the same transaction: they are redundant and can be derived from the request event by a downstream consumer, as long as the event is processed exactly once, again enforced by the request ID.</li>
+</ul>
+</li>
+</ul>
+<p><strong>The end-to-end argument</strong></p>
+<ul>
+<li>Saltzer, Reed and Clark, 1984:
+<ul>
+<li>a function &quot;can completely and correctly be implemented only with the knowledge and help of the application standing at the endpoints of the communication system&quot;</li>
+<li>providing it as a feature of the communication system itself is not possible, though an incomplete version may help performance.</li>
+</ul>
+</li>
+<li>Here:
+<ul>
+<li>TCP suppresses duplicate packets, and stream processors provide exactly-once at the message level, yet neither prevents a user from submitting a duplicate after a timeout</li>
+<li>A transaction identifier must be passed from the end-user client all the way to the database.</li>
+</ul>
+</li>
+<li>Also applies to <strong>integrity</strong>:
+<ul>
+<li>Ethernet, TCP and TLS checksums detect network corruption but not bugs in the software at either end or corruption on disk</li>
+<li>catching every source needs end-to-end checksums. And to <strong>encryption</strong>: WiFi passwords protect against snooping on the WiFi but not attackers elsewhere on the internet</li>
+<li>TLS protects against network attackers but not a compromised server</li>
+<li>only end-to-end encryption and authentication cover all of these.</li>
+</ul>
+</li>
+<li>Low-level features (TCP duplicate suppression, Ethernet checksums, WiFi encryption) still help by reducing the probability of problems higher up (HTTP requests would often be mangled without TCP ordering), but are not sufficient for end-to-end correctness.</li>
+</ul>
+<p><strong>Applying end-to-end thinking in data systems</strong></p>
+<ul>
+<li>Strong safety properties in the data system do not free the application from end-to-end measures such as duplicate suppression
+<ul>
+<li>Fault tolerance is hard to get right; low-level mechanisms like TCP work well, so higher-level faults occur rarely</li>
+<li>It would be nice to wrap the high-level machinery in an abstraction, but the right one has not been found.</li>
+</ul>
+</li>
+<li>Transactions are a useful abstraction (concurrent writes, constraint violations, crashes, network and disk failures collapse into commit or abort) but not enough, and expensive across heterogeneous storage
+<ul>
+<li>Refusing distributed transactions as too costly means reimplementing fault tolerance in application code, where reasoning about concurrency and partial failure is hard and most such mechanisms do not work correctly: lost or corrupted data</li>
+<li>So explore fault-tolerance abstractions that make application-specific end-to-end correctness easy while keeping good performance and operations at scale.</li>
+</ul>
+</li>
+</ul>
+<h3 id="enforcing-constraints">Enforcing constraints</h3>
+<ul>
+<li>Beyond duplicate suppression, take <strong>uniqueness constraints</strong> (a username or email identifies one user, one file name per folder, one booking per seat), and similar constraints (an account balance never negative, no more sold than in stock, no overlapping meeting room bookings)
+<ul>
+<li>the same techniques usually apply.</li>
+</ul>
+</li>
+</ul>
+<p><strong>Uniqueness constraints require consensus</strong></p>
+<ul>
+<li>In a distributed setting (chapter 10), concurrent requests with the same value need a decision on which is accepted and which rejected
+<ul>
+<li>The common way: one node is the leader and decides everything</li>
+<li>fine unless you mind funnelling all requests through one node (even for a client across the world) or that node failing</li>
+<li>Raft handles electing a new leader and preventing split brain.</li>
+</ul>
+</li>
+<li>It scales by <strong>sharding on the value that must be unique</strong>:
+<ul>
+<li>route all requests with the same request ID to one shard, or shard usernames by hash</li>
+<li>Asynchronous multi-leader replication is ruled out (leaders could accept conflicting writes)</li>
+<li>To reject a violating write immediately, synchronous coordination is unavoidable.</li>
+</ul>
+</li>
+</ul>
+<p><strong>Uniqueness in log-based messaging</strong></p>
+<ul>
+<li>A shared log gives all consumers the same order (total order broadcast, equivalent to consensus), which can enforce uniqueness
+<ul>
+<li>A stream processor reads a log shard sequentially on one thread; if the log is sharded on the unique value, it can decide deterministically which conflicting operation came first</li>
+<li>For claiming a username:</li>
+</ul>
+<ol>
+<li>every request is a message appended to the shard chosen by the hash of the username</li>
+<li>a stream processor reads requests in order, using a local database of taken names: for an available name it records it as taken and emits a success message to an output stream; for a taken name it emits a rejection</li>
+<li>the client watches the output stream for the success or rejection matching its request</li>
+</ol>
+</li>
+<li>This is the consensus-from-shared-log construction (chapter 10)
+<ul>
+<li>It scales by adding shards, each processed independently, and works for many constraints: <strong>writes that may conflict go to the same shard and are processed sequentially</strong></li>
+<li>what counts as a conflict is application-defined and the processor can use arbitrary validation logic.</li>
+</ul>
+</li>
+</ul>
+<p><strong>Multishard request processing</strong></p>
+<ul>
+<li>The transfer in the example touches up to three shards (request ID, payee account, payer account), independent of each other
+<ul>
+<li>Traditionally this needs an atomic commit across all three, forcing a total order against other transactions on those shards, so shards cannot proceed independently and throughput suffers.</li>
+</ul>
+</li>
+<li>Equivalent correctness without cross-shard transactions (Figure 13-2: check funds, transfer to the destination, deduct fees):
+<ol>
+<li>the client gives the transfer a unique request ID; it is appended to the log shard keyed by the <strong>source account ID</strong></li>
+<li>a stream processor reads that log and keeps a database of the source account state and processed request IDs, entirely derived from the log; for an unseen ID it checks the balance</li>
+<li>if enough, it reserves the amount locally and emits events with the original request ID: an outgoing payment event to the source account's own log shard, an incoming event to the destination account's shard, and an incoming event to the fees account's shard</li>
+<li>later the outgoing event returns to the source processor, which recognises the ID as one it reserved, executes the payment and updates its local state, ignoring duplicates by ID</li>
+<li>the destination and fees shards are consumed by independent tasks which update local state on incoming events and deduplicate by request ID</li>
+</ol>
+</li>
+<li>The three accounts could be in one shard or three
+<ul>
+<li>the requirements are that each account's events are processed strictly in log order with <strong>at-least-once</strong> semantics and that processors are <strong>deterministic</strong>.</li>
+</ul>
+</li>
+<li>If the source processor crashes mid-request, outputs may or may not have been emitted
+<ul>
+<li>After recovery it reprocesses the request, decides the same way (deterministic) and emits the same outputs with the same ID</li>
+<li>duplicate messages are ignored downstream.</li>
+</ul>
+</li>
+<li><strong>Atomicity comes not from transactions but from the fact that writing the initial request event to the source account log is an atomic action.</strong> Once it is in the log, all downstream events eventually follow, possibly after recoveries and with duplicates
+<ul>
+<li>Exactly-once semantics simplify this by keeping local state consistent with processed messages.</li>
+</ul>
+</li>
+<li>To learn whether the transfer was approved, the user subscribes to the source account's shard and waits for the outgoing payment event
+<ul>
+<li>the processor can emit a &quot;declined payment&quot; event for insufficient balance
+<ul>
+<li>Splitting a multishard transaction into differently sharded stages with an end-to-end request ID gives the same property (each request applied exactly once to payer and payee) despite faults, with no atomic commit.</li>
+</ul>
+</li>
+</ul>
+</li>
+</ul>
+<p><img src="/book-digest/designing-data-intensive-applications/img/ddia-13-payment-pipeline.svg" alt="Figure 13-2: transfer money with sharded logs and stream processors, no atomic commit" loading="lazy" /></p>
+<h3 id="timeliness-and-integrity">Timeliness and integrity</h3>
+<ul>
+<li>Transactional systems often make a commit's writes immediately visible to others (<strong>strict serialisability</strong>, chapter 10)
+<ul>
+<li>Unbundled stages across stream processors do not: consumers are asynchronous by design, so a producer does not wait</li>
+<li>A client can wait for a message on an output stream (the user waiting for &quot;outgoing payment&quot; or &quot;declined&quot;), but the balance check's correctness does not depend on the user waiting
+<ul>
+<li>waiting only informs the user, decoupled from processing.</li>
+</ul>
+</li>
+</ul>
+</li>
+<li>&quot;Consistency&quot; conflates two requirements:
+<ul>
+<li><strong>Timeliness:</strong>
+<ul>
+<li>users observe an up-to-date state</li>
+<li>Reading a stale copy shows an inconsistent state, but that is temporary and fixed by waiting and retrying</li>
+<li>The CAP theorem's &quot;consistency&quot; means linearizability, a strong form of timeliness; weaker ones such as read-after-write also help.</li>
+</ul>
+</li>
+<li><strong>Integrity:</strong>
+<ul>
+<li>absence of corruption: no data loss and no contradictory or false data</li>
+<li>a derived view must be derived correctly (an index with missing records is not useful). Violations are permanent: waiting does not fix them</li>
+<li>explicit checking and repair is needed. In ACID, &quot;consistency&quot; is an application-specific notion of integrity, and atomicity and durability are tools for it.</li>
+</ul>
+</li>
+</ul>
+</li>
+<li>Slogan:
+<ul>
+<li>violations of timeliness are allowed under eventual consistency</li>
+<li><strong>violations of integrity result in perpetual inconsistency</strong>
+<ul>
+<li>In most applications integrity matters much more: timeliness violations are annoying and confusing, integrity violations can be catastrophic.</li>
+</ul>
+</li>
+</ul>
+</li>
+<li>Example:
+<ul>
+<li>a credit card statement not showing a transaction from the last 24 hours is unsurprising (banks reconcile and settle asynchronously; timeliness matters little)</li>
+<li>A statement balance that is not the previous balance plus the transactions (an error in the sums), or a charge to you that never reaches the merchant (disappearing money), violates integrity.</li>
+</ul>
+</li>
+</ul>
+<p><strong>Correctness of dataflow systems</strong></p>
+<ul>
+<li>ACID gives both timeliness (linearizability) and integrity (atomic commit), so the distinction seems unimportant
+<ul>
+<li>event-based dataflow <strong>decouples</strong> them
+<ul>
+<li>Asynchronous processing gives no timeliness unless consumers wait: a user may request a payment and read the account before the processor executes it, and not see it.</li>
+</ul>
+</li>
+</ul>
+</li>
+<li>Integrity is central to streaming:
+<ul>
+<li>exactly-once or effectively-once semantics preserve it</li>
+<li>a lost event or one applied twice violates it
+<ul>
+<li>Reliable stream processing preserves integrity without distributed transactions and atomic commit, so potentially with comparable correctness and much better performance and robustness, through:</li>
+</ul>
+</li>
+<li>representing the write as <strong>a single message</strong>, atomic to write (fits event sourcing)</li>
+<li>deriving all other state updates from it by <strong>deterministic derivation functions</strong> (like stored procedures)</li>
+<li>passing a <strong>client-generated request ID</strong> through all levels for end-to-end duplicate suppression and idempotence</li>
+<li>making messages <strong>immutable</strong> and allowing derived data to be reprocessed from time to time, which helps recover from bugs</li>
+</ul>
+</li>
+</ul>
+<p><strong>Loosely interpreted constraints</strong></p>
+<ul>
+<li>Strict uniqueness needs consensus, usually by funnelling a shard's events through one node
+<ul>
+<li>stream processing cannot get around that. But many applications deliberately allow violations of &quot;hard&quot; constraints:</li>
+<li>too many items ordered: order more stock, apologise for the delay, offer a discount
+<ul>
+<li>the apology workflow is needed anyway (for a forklift running over some stock), so a hard stock limit may be unnecessary</li>
+</ul>
+</li>
+<li>airlines overbook seats expecting no-shows, and hotels overbook rooms expecting cancellations: &quot;one person per seat&quot; is deliberately violated, with compensation (refunds, upgrades, a room at a neighbouring hotel)
+<ul>
+<li>cancelled flights from bad weather or strikes need such processes anyway</li>
+</ul>
+</li>
+<li>a customer overdraws an account: the bank charges an overdraft fee and asks for repayment; a daily withdrawal limit bounds the risk</li>
+<li>integration across organisations: inconsistencies inevitably arise and need correction (bank-to-bank settlement of payments)</li>
+</ul>
+</li>
+<li>Temporarily violating a constraint and fixing it by apology is a <strong>compensating transaction</strong>
+<ul>
+<li>The cost (money or reputation) varies and is often low: you cannot unsend an email but can send a correction</li>
+<li>a double charge to a card is refunded for the cost of processing fees and perhaps a complaint</li>
+<li>cash from an ATM cannot be directly recovered, though debt collectors may recover an overdrawn amount.</li>
+</ul>
+</li>
+<li>Whether the cost is acceptable is a <strong>business decision</strong>
+<ul>
+<li>If it is, checking every constraint before writing is unnecessarily restrictive: write optimistically and check after, while still validating before actions that are expensive to recover from</li>
+<li>These applications need <strong>integrity</strong> (do not lose a reservation or let money vanish through mismatched credits and debits) but not timeliness of enforcement
+<ul>
+<li>patching afterwards resembles conflict resolution (chapter 6).</li>
+</ul>
+</li>
+</ul>
+</li>
+</ul>
+<p><strong>Coordination-avoiding data systems</strong></p>
+<ul>
+<li>Two observations:
+<ul>
+<li>dataflow systems can maintain integrity of derived data without atomic commit, linearizability or synchronous cross-shard coordination</li>
+<li>and many applications accept loose constraints that are temporarily violated and fixed later, as long as integrity holds
+<ul>
+<li>Together, they allow data management <strong>without coordination</strong> yet with strong integrity: better performance and fault tolerance than systems needing synchronous coordination.</li>
+</ul>
+</li>
+</ul>
+</li>
+<li>Example:
+<ul>
+<li>multi-leader across datacentres replicating asynchronously</li>
+<li>each datacentre keeps operating independently since no synchronous cross-region coordination is needed
+<ul>
+<li>Timeliness is weak (it cannot be linearizable without coordination) but integrity strong.</li>
+</ul>
+</li>
+</ul>
+</li>
+<li>Serialisable transactions remain useful for maintaining derived state at a small scope where they work well
+<ul>
+<li>heterogeneous distributed transactions (XA) are not required
+<ul>
+<li>Synchronous coordination can still be added where needed (strict constraints before an irreversible action), without everything paying for it.</li>
+</ul>
+</li>
+</ul>
+</li>
+<li>Coordination and constraints reduce apologies for inconsistencies but can also reduce performance and availability, increasing apologies for outages. You cannot reduce apologies to zero
+<ul>
+<li>aim for the sweet spot with neither too many inconsistencies nor too many availability problems.</li>
+</ul>
+</li>
+</ul>
+<p><img src="/book-digest/designing-data-intensive-applications/img/ddia-13-timeliness-integrity.svg" alt="Timeliness versus integrity, and where you can relax constraints" loading="lazy" /></p>
+<h3 id="trust-but-verify">Trust, but verify</h3>
+<ul>
+<li>All of this assumed some things can go wrong and others cannot: the <strong>system model</strong> (chapter 9): processes crash, machines lose power, networks delay or drop messages
+<ul>
+<li>data survives <code>fsync</code>, memory is not corrupted, the CPU multiplies correctly. Reasonable since mostly true, but it is really about probabilities, not a binary</li>
+<li>at large enough scale even very unlikely things happen. Data can corrupt in memory (chapter 2), on disk (chapter 6) and on the network (chapter 9).</li>
+</ul>
+</li>
+</ul>
+<p><strong>Maintaining integrity in the face of software bugs</strong></p>
+<ul>
+<li>Software bugs are not caught by lower-level checksums
+<ul>
+<li>Even well-regarded databases have had them: past MySQL versions failed to maintain uniqueness constraints correctly, and PostgreSQL's serialisable isolation has shown write skew anomalies, despite years of battle testing</li>
+<li>Less mature software is worse
+<ul>
+<li>for application code assume many more bugs, since it gets far less review and testing, and many applications do not even use integrity features such as foreign-key or uniqueness constraints correctly.</li>
+</ul>
+</li>
+</ul>
+</li>
+<li>ACID consistency assumes a consistent start and a bug-free transaction moving from one consistent state to another; misuse (an unsafe weak isolation level) voids the guarantee.</li>
+</ul>
+<p><strong>Don't just blindly trust what they promise</strong></p>
+<ul>
+<li>Corruption seems inevitable sooner or later, so at least be able to find it, fix it and trace the source: <strong>auditing</strong>, checking data integrity
+<ul>
+<li>It is not only for finance, but finance values it because everyone knows mistakes happen</li>
+<li>Mature systems consider unlikely failures:
+<ul>
+<li>HDFS and Amazon S3 do not fully trust disks</li>
+<li>background processes continually read back files, compare them with other replicas, and move files between disks to mitigate silent corruption.</li>
+</ul>
+</li>
+</ul>
+</li>
+<li>To be sure data is still there you must read and check it
+<ul>
+<li>to trust a backup, try restoring it from time to time, or you may find it broken too late
+<ul>
+<li>Systems like HDFS and S3 still assume disks work most of the time, and few systems continually audit themselves</li>
+</ul>
+</li>
+<li>many treat correctness guarantees as absolute. The book expects more <strong>self-validating, self-auditing</strong> systems in future.</li>
+</ul>
+</li>
+</ul>
+<h3 id="designing-for-auditability">Designing for auditability</h3>
+<ul>
+<li>When a transaction mutates several objects, the reason is hard to tell afterwards: even transaction logs of inserts, updates and deletes do not show why, and the application logic invocation that decided them is transient and cannot be reproduced.</li>
+<li>Event-based systems audit better:
+<ul>
+<li>with event sourcing, user input is one immutable event and state updates derive from it, deterministically and repeatably, so the same log through the same code version gives the same updates</li>
+<li>Explicit dataflow makes <strong>provenance</strong> clear and integrity checking feasible:</li>
+<li>hashes check that event storage is not corrupted</li>
+<li>rerun the batch and stream processors over the log and compare results, or run a redundant derivation in parallel</li>
+</ul>
+</li>
+<li>Deterministic, well-defined dataflow also eases debugging and tracing: you can reproduce the exact circumstances of an unexpected event, a kind of time-travel debugging.</li>
+</ul>
+<h3 id="the-end-to-end-argument-again">The end-to-end argument again</h3>
+<ul>
+<li>If you cannot trust every component to be fault-free, check integrity periodically
+<ul>
+<li>otherwise corruption surfaces only after downstream damage, when it is harder and costlier to track down
+<ul>
+<li>Check end to end: the more systems included, the fewer places corruption can go unnoticed</li>
+</ul>
+</li>
+<li>verifying a whole derived pipeline implicitly covers every disk, network, service and algorithm on the path.</li>
+</ul>
+</li>
+<li>Continuous end-to-end checks raise confidence, which lets you move faster
+<ul>
+<li>like automated tests they find bugs quickly and lower the risk of a change or new storage technology. Not being afraid of change makes it easier to evolve an application.</li>
+</ul>
+</li>
+</ul>
+<h3 id="tools-for-auditable-data-systems">Tools for auditable data systems</h3>
+<ul>
+<li>Few systems make auditability a top-level concern
+<ul>
+<li>Applications log all changes to a separate audit table, but guaranteeing the integrity of the audit log and the database state is hard</li>
+<li>A transaction log can be made tamper-proof by periodically signing it with a <strong>hardware security module</strong>, but that does not prove the right transactions were logged.</li>
+</ul>
+</li>
+<li><strong>Blockchains</strong>
+<ul>
+<li>(Bitcoin, Ethereum) are shared append-only logs with cryptographic consistency checks: transactions are events and smart contracts are basically stream processors</li>
+<li>Their consensus ensures all nodes agree on one event sequence
+<ul>
+<li>unlike chapter 10's protocols they are <strong>Byzantine fault tolerant</strong>: they work even if some nodes hold corrupted data, because replicas continually check each other</li>
+</ul>
+</li>
+<li>For most applications the overhead is too high.</li>
+</ul>
+</li>
+<li>Lighter tools:
+<ul>
+<li><strong>Merkle trees</strong> (trees of hashes) efficiently prove that a record is in a dataset</li>
+<li><strong>certificate transparency</strong>
+<ul>
+<li>uses verified append-only logs and Merkle trees to check TLS/SSL certificate validity, avoiding consensus by having a single leader per log</li>
+<li>These may spread to data systems generally, once scalability and performance cost are addressed.</li>
+</ul>
+</li>
+</ul>
+</li>
+</ul>
+<p><img src="/book-digest/designing-data-intensive-applications/img/ddia-13-write-read-path.svg" alt="Write path, read path and the derived dataset where they meet" loading="lazy" /></p>
+<h2 id="summary-points">Summary points</h2>
+<ul>
+<li>No single tool serves all use cases, so compose several, using batch processing and event streams to let changes flow among them
+<ul>
+<li>Designate <strong>systems of record</strong> and derive everything else (indexes, materialised views, ML models, statistical summaries) through transformations</li>
+<li>asynchronous, loosely coupled derivation keeps a problem from spreading to unrelated areas.</li>
+</ul>
+</li>
+<li>Dataflow as transformations helps evolution:
+<ul>
+<li>to change a step (an index or cache structure), rerun the new code over the whole input and rederive the output</li>
+<li>if something goes wrong, fix the code and reprocess. This recasts the idea as <strong>unbundling a database</strong> and composing loosely coupled components.</li>
+</ul>
+</li>
+<li>Derived state can be observed by downstream consumers, all the way to the end-user device, so UIs update dynamically and work offline.</li>
+<li>Correctness:
+<ul>
+<li>strong integrity scales through asynchronous event processing, end-to-end request IDs for idempotence and asynchronous constraint checking</li>
+<li>Clients either wait for the check to pass or proceed and risk apologising</li>
+<li>This is more scalable and robust than distributed transactions and matches many business processes.</li>
+</ul>
+</li>
+<li>Structuring around dataflow and asynchronous constraint checks avoids most coordination: integrity with good performance, even geo-distributed and under faults
+<ul>
+<li>Finally, audits verify integrity and detect corruption, and blockchain techniques resemble event-based systems.</li>
+</ul>
+</li>
+</ul>
+<details class="callout c-note"><summary>Terms to carry forward</summary><div class="callout-body">
+<ul>
+<li><strong>System of record, derived data, total order, total order broadcast, causality, logical timestamp, lambda and kappa architecture.</strong></li>
+<li><strong>Federated database (polystore), unbundled database, dataflow, stateless service, write path, read path, materialised view, stale cache, server-sent events, WebSockets.</strong></li>
+<li><strong>End-to-end argument, request ID, duplicate suppression, uniqueness constraint, timeliness, integrity, compensating transaction, coordination-avoiding system.</strong></li>
+<li><strong>Auditing, provenance, Byzantine fault tolerance, Merkle tree, certificate transparency.</strong></li>
+</ul>
+</div></details>
+<h2 id="q-a">Q&amp;A</h2>
+<h2 id="source">Source</h2>
+<ul>
+<li>Martin Kleppmann and Chris Riccomini, <em>Designing Data-Intensive Applications</em>, 2nd edition, O'Reilly Media, 2026, chapter 13, <a href="https://www.oreilly.com/library/view/designing-data-intensive-applications/9781098119058/ch13.html" target="_blank" rel="noopener noreferrer">https://www.oreilly.com/library/view/designing-data-intensive-applications/9781098119058/ch13.html</a></li>
+<li>The end-to-end argument:
+<ul>
+<li>J</li>
+<li>H</li>
+<li>Saltzer, D</li>
+<li>P</li>
+<li>Reed and D</li>
+<li>D</li>
+<li>Clark, &quot;End-to-End Arguments in System Design&quot; (1984), as the chapter cites it</li>
+<li>Its other references (about 59) are in the book and at <a href="https://github.com/ept/ddia2-references" target="_blank" rel="noopener noreferrer">https://github.com/ept/ddia2-references</a> .</li>
+</ul>
+</li>
+</ul>
+<h2 id="related">Related</h2>
+<ul>
+<li><a href="/book-digest/designing-data-intensive-applications/ddia-12-stream-processing/">DDIA 12: Stream Processing</a></li>
+<li><a href="/book-digest/designing-data-intensive-applications/ddia-14-doing-the-right-thing/">DDIA 14: Doing the Right Thing</a></li>
+</ul>
+<nav class="pager"><a href="/book-digest/designing-data-intensive-applications/ddia-12-stream-processing/">&larr; DDIA 12: Stream Processing</a><a href="/book-digest/designing-data-intensive-applications/">Contents</a><a href="/book-digest/designing-data-intensive-applications/ddia-14-doing-the-right-thing/">DDIA 14: Doing the Right Thing &rarr;</a></nav></main>
+<style>
+main img{cursor:zoom-in}
+#zb{position:fixed;inset:0;background:rgba(0,0,0,.92);z-index:9999;display:none;touch-action:none;overflow:hidden}
+#zb img{position:absolute;left:0;top:0;transform-origin:0 0;max-width:none;background:#fff;border-radius:6px;user-select:none;-webkit-user-drag:none;cursor:grab}
+#zx{position:fixed;top:10px;right:12px;z-index:10000;display:none;font:600 15px system-ui;color:#fff;background:rgba(255,255,255,.18);border:0;border-radius:20px;padding:8px 14px}
+</style>
+<div id="zb"></div><button id="zx" aria-label="Close">Close</button>
+<script>
+(function(){
+var zb=document.getElementById('zb'),zx=document.getElementById('zx'),im=null,s=1,x=0,y=0,mn=1,P={},d0=0,s0=1,last=0,moved=false;
+function ap(){im.style.transform='translate('+x+'px,'+y+'px) scale('+s+')';}
+function fit(){var W=zb.clientWidth,H=zb.clientHeight,w=im.naturalWidth||W,h=im.naturalHeight||H;mn=Math.min(W/w,H/h,1);im.style.width=w+'px';im.style.height=h+'px';s=mn;x=(W-w*s)/2;y=(H-h*s)/2;ap();}
+function clamp(){var W=zb.clientWidth,H=zb.clientHeight,w=im.naturalWidth*s,h=im.naturalHeight*s;x=w<=W?(W-w)/2:Math.min(0,Math.max(W-w,x));y=h<=H?(H-h)/2:Math.min(0,Math.max(H-h,y));}
+function zoomAt(cx,cy,ns){ns=Math.max(mn,Math.min(ns,mn*8));x=cx-(cx-x)*ns/s;y=cy-(cy-y)*ns/s;s=ns;clamp();ap();}
+function open(src,alt){im=new Image();im.alt=alt||'';im.draggable=false;zb.innerHTML='';zb.appendChild(im);zb.style.display='block';zx.style.display='block';document.body.style.overflow='hidden';im.onload=fit;im.src=src;if(im.complete&&im.naturalWidth)fit();}
+function close(){zb.style.display='none';zx.style.display='none';zb.innerHTML='';document.body.style.overflow='';P={};}
+document.addEventListener('click',function(e){var t=e.target;if(t.tagName==='IMG'&&t.closest('main')&&zb.style.display!=='block'){e.preventDefault();open(t.currentSrc||t.src,t.alt);}});
+zx.addEventListener('click',close);
+document.addEventListener('keydown',function(e){if(e.key==='Escape')close();});
+zb.addEventListener('wheel',function(e){e.preventDefault();zoomAt(e.clientX,e.clientY,s*(e.deltaY<0?1.15:1/1.15));},{passive:false});
+zb.addEventListener('pointerdown',function(e){zb.setPointerCapture(e.pointerId);P[e.pointerId]={x:e.clientX,y:e.clientY};moved=false;var k=Object.keys(P);if(k.length===2){var a=P[k[0]],b=P[k[1]];d0=Math.hypot(a.x-b.x,a.y-b.y);s0=s;}});
+zb.addEventListener('pointermove',function(e){if(!P[e.pointerId])return;var k=Object.keys(P),o=P[e.pointerId];if(k.length===1){x+=e.clientX-o.x;y+=e.clientY-o.y;if(Math.abs(e.clientX-o.x)+Math.abs(e.clientY-o.y)>2)moved=true;P[e.pointerId]={x:e.clientX,y:e.clientY};clamp();ap();}else if(k.length===2){P[e.pointerId]={x:e.clientX,y:e.clientY};var a=P[k[0]],b=P[k[1]];moved=true;zoomAt((a.x+b.x)/2,(a.y+b.y)/2,s0*Math.hypot(a.x-b.x,a.y-b.y)/d0);}});
+function up(e){if(!P[e.pointerId])return;var wasOne=Object.keys(P).length===1;delete P[e.pointerId];if(wasOne&&!moved){var n=Date.now();if(n-last<300){zoomAt(e.clientX,e.clientY,s>mn*1.5?mn:mn*3);last=0;}else last=n;}}
+zb.addEventListener('pointerup',up);zb.addEventListener('pointercancel',function(e){delete P[e.pointerId];});
+})();
+</script>
+<script>
+(function(){
+var h=document.documentElement;
+if(!/(^|\s)k(\s|$)/.test(h.className))return;
+try{
+var main=document.querySelector('main');if(!main)return;
+var G=32,W=0,PH=0,pg=0,np=1,fs=1.25,KEY='kpg:'+location.pathname,tm=null;
+function ls(k,v){try{if(v===undefined)return localStorage.getItem(k);localStorage.setItem(k,v);}catch(e){}return null;}
+var s0=parseFloat(ls('kfs'));if(s0>0.8&&s0<2.6)fs=s0;
+var kp=document.createElement('div');kp.id='kp';
+while(main.firstChild)kp.appendChild(main.firstChild);
+main.appendChild(kp);
+var f=document.createElement('div');f.id='kf';
+f.innerHTML='<button id="kfm" type="button">A&minus;</button><button id="kfp" type="button">A+</button><button id="kpv" type="button">&lsaquo; Back</button><span id="kn">1 / 1</span><button id="knx" type="button">Next &rsaquo;</button><a href="?kindle=0">Exit</a>';
+document.body.appendChild(f);
+h.className+=' kp';
+var kn=document.getElementById('kn'),bp=document.getElementById('kpv'),bn=document.getElementById('knx');
+function lay(keep){
+  var fr=np>1?pg/(np-1):0;
+  document.body.style.height=window.innerHeight+'px';
+  document.body.style.fontSize=fs+'em';
+  var cs=getComputedStyle(main);
+  W=Math.floor(main.clientWidth-parseFloat(cs.paddingLeft)-parseFloat(cs.paddingRight));
+  PH=Math.floor(main.clientHeight-parseFloat(cs.paddingTop)-parseFloat(cs.paddingBottom));
+  if(W<100||PH<100)return;
+  kp.style.width=W+'px';kp.style.height=PH+'px';
+  kp.style.webkitColumnWidth=W+'px';kp.style.columnWidth=W+'px';
+  kp.style.webkitColumnGap=G+'px';kp.style.columnGap=G+'px';
+  var im=kp.getElementsByTagName('img');
+  for(var i=0;i<im.length;i++)im[i].style.maxHeight=(PH-12)+'px';
+  var r0=kp.getBoundingClientRect().left,le=kp.lastElementChild,rt=le?le.getBoundingClientRect().right-r0:0;
+  var w=Math.max(kp.scrollWidth,rt);
+  np=Math.max(1,Math.ceil((w+G-4)/(W+G)));
+  pg=keep===false?pg:Math.round(fr*(np-1));
+  pg=Math.max(0,Math.min(np-1,pg));
+}
+function show(){
+  var tx='translateX('+(-pg*(W+G))+'px)';
+  kp.style.webkitTransform=tx;kp.style.transform=tx;
+  kn.textContent=(pg+1)+' / '+np;
+  bp.disabled=pg<=0;bn.disabled=pg>=np-1;
+  main.scrollLeft=0;main.scrollTop=0;window.scrollTo(0,0);
+  ls(KEY,np>1?String(pg/(np-1)):'0');
+}
+function go(n){pg=Math.max(0,Math.min(np-1,n));show();}
+function sched(){clearTimeout(tm);tm=setTimeout(function(){lay(true);show();},60);}
+function toId(id){
+  var el=id&&document.getElementById(id);if(!el)return false;
+  var d=el.getBoundingClientRect().left-kp.getBoundingClientRect().left;
+  go(Math.floor((d+2)/(W+G)));return true;
+}
+function closest(n,sel){
+  var m=Element.prototype.matches||Element.prototype.webkitMatchesSelector||Element.prototype.msMatchesSelector;
+  while(n&&n.nodeType===1){if(m.call(n,sel))return n;n=n.parentNode;}
+  return null;
+}
+lay(false);
+var hid=location.hash?decodeURIComponent(location.hash.slice(1)):'';
+if(!(hid&&toId(hid))){
+  var sv=parseFloat(ls(KEY));
+  if(sv>=0&&sv<=1)pg=Math.round(sv*(np-1));
+  show();
+}
+document.addEventListener('click',function(e){
+  var n=e.target,a=closest(n,'a[href^="#"]');
+  if(a&&closest(a,'#kp')){e.preventDefault();toId(decodeURIComponent(a.getAttribute('href').slice(1)));return;}
+  if(closest(n,'a,button,summary,input,#kf,#zb,#zx,.top')||n.tagName==='IMG')return;
+  go(pg+(e.clientX/window.innerWidth<0.3?-1:1));
+});
+bp.addEventListener('click',function(){go(pg-1);});
+bn.addEventListener('click',function(){go(pg+1);});
+document.getElementById('kfm').addEventListener('click',function(){fs=Math.max(0.9,Math.round((fs-0.1)*10)/10);ls('kfs',String(fs));lay(true);show();});
+document.getElementById('kfp').addEventListener('click',function(){fs=Math.min(2.4,Math.round((fs+0.1)*10)/10);ls('kfs',String(fs));lay(true);show();});
+document.addEventListener('keydown',function(e){
+  var k=e.key;
+  if(k==='ArrowRight'||k==='PageDown'||k===' ')go(pg+1);
+  else if(k==='ArrowLeft'||k==='PageUp')go(pg-1);
+});
+main.addEventListener('scroll',function(){main.scrollLeft=0;main.scrollTop=0;});
+window.addEventListener('resize',sched);window.addEventListener('orientationchange',sched);window.addEventListener('load',sched);
+document.addEventListener('toggle',sched,true);
+kp.addEventListener('load',function(e){if(e.target&&e.target.tagName==='IMG')sched();},true);
+}catch(err){h.className=h.className.replace(/(^|\s)kp(\s|$)/,' ');}
+})();
+</script></body></html>

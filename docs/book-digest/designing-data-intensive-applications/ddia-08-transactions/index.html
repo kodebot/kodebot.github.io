@@ -1,0 +1,1558 @@
+<!doctype html>
+<html lang="en-GB"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex,nofollow,noarchive,nosnippet">
+<meta name="referrer" content="no-referrer">
+<title>DDIA 8: Transactions</title>
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/book-digest/style.css">
+<script>
+(function(){var d=document.documentElement,q=location.search,m=null;
+try{if(/[?&]kindle=1/.test(q)){localStorage.setItem('kmode','1');document.cookie='kmode=1;path=/book-digest;max-age=31536000';}
+else if(/[?&]kindle=0/.test(q)){localStorage.setItem('kmode','0');document.cookie='kmode=0;path=/book-digest;max-age=31536000';}}catch(e){}
+try{m=localStorage.getItem('kmode');}catch(e){}
+if(m===null){var c=document.cookie.match(/(?:^|; )kmode=(\d)/);if(c)m=c[1];}
+if(/[?&]kindle=1/.test(q))m='1';else if(/[?&]kindle=0/.test(q))m='0';
+if(m==='1'||(m!=='0'&&/Kindle|Silk|KF[A-Z]{2,}|Kobo/i.test(navigator.userAgent)))d.className+=' k';})();
+</script></head><body>
+<div class="top"><a class="btn" href="/book-digest/">&#9776; Index</a><a class="btn" href="/book-digest/designing-data-intensive-applications/">Contents</a><span class="ttl">Designing Data Intensive Applications</span><span class="sp"></span><a class="btn" href="/book-digest/designing-data-intensive-applications/ddia-07-sharding/" aria-label="Previous">&lsaquo; Prev</a><a class="btn" href="/book-digest/designing-data-intensive-applications/ddia-09-the-trouble-with-distributed-systems/" aria-label="Next">Next &rsaquo;</a><a class="btn" id="kt" href="?kindle=1" title="Page-turning view for e-readers">Kindle</a></div>
+<main>
+<h1 id="ddia-8-transactions">DDIA 8: Transactions</h1>
+<p>Source: Martin Kleppmann and Chris Riccomini, <em>Designing Data-Intensive Applications</em>, 2nd edition (O'Reilly, 2026), chapter 8. Previous: <a href="/book-digest/designing-data-intensive-applications/ddia-07-sharding/">DDIA 7: Sharding</a>. Next: <a href="/book-digest/designing-data-intensive-applications/ddia-09-the-trouble-with-distributed-systems/">DDIA 9: The Trouble with Distributed Systems</a>.</p>
+<div class="callout c-abstract"><div class="callout-title">Takeaways</div><div class="callout-body">
+<ul>
+<li>A transaction groups reads and writes into a unit that commits or aborts as a whole, so the application can ignore partial failures and certain concurrency problems and retry safely. Transactions are a deliberate design, not a law of nature; not every application needs them.</li>
+<li>ACID is mostly a marketing term: atomicity means abortability; consistency is the application's job; isolation has many weaker levels in practice; durability is only ever risk reduction.</li>
+<li>Weak isolation levels (read committed, snapshot isolation) still allow race conditions: lost updates, write skew, phantoms. Many &quot;ACID&quot; databases, including Oracle's &quot;serializable&quot;, use snapshot isolation.</li>
+<li>Only serializable isolation prevents them all. It is implemented by literal serial execution, two-phase locking (2PL) or serializable snapshot isolation (SSI).</li>
+<li>Distributed atomic commit uses two-phase commit (2PC), which blocks if the coordinator fails and is costly across heterogeneous systems.</li>
+</ul>
+</div></div>
+<h2 id="8-1-what-a-transaction-is-for">8.1 What a transaction is for</h2>
+<ul>
+<li>Many things go wrong:
+<ul>
+<li>the database or hardware fails mid-write</li>
+<li>the application crashes halfway through a series of operations</li>
+<li>the network cuts the app off from the database or one node from another</li>
+<li>several clients overwrite one another</li>
+<li>a client reads half-updated data</li>
+<li>race conditions cause surprising bugs.</li>
+</ul>
+</li>
+<li>Handling them yourself is a lot of work and needs rigorous testing
+<ul>
+<li><strong>Transactions</strong> are the decades-old mechanism: a way to group several reads and writes into a logical unit, executed conceptually as one operation</li>
+<li>Either the whole transaction succeeds (<strong>commit</strong>) or it fails (<strong>abort</strong>, <strong>rollback</strong>), and then the application can safely <strong>retry</strong></li>
+<li>Error handling gets simpler because partial failures vanish.</li>
+</ul>
+</li>
+<li>Transactions are not a law of nature
+<ul>
+<li>they exist to simplify the programming model. They give <strong>safety guarantees</strong>: the database handles certain error scenarios and concurrency issues so the application can ignore them.</li>
+</ul>
+</li>
+<li>Not every application needs them; sometimes you weaken or drop them for performance or availability
+<ul>
+<li>Some safety properties come without transactions</li>
+<li>But they prevent much grief: the Post Office Horizon scandal (chapter 2) probably had a technical cause of a lack of ACID transactions in the accounting system.</li>
+</ul>
+</li>
+<li>To decide whether you need them, understand the exact guarantees and costs
+<ul>
+<li>The chapter covers race conditions, isolation levels (read committed, snapshot isolation, serializability) and the two-phase commit protocol for atomicity across nodes.</li>
+</ul>
+</li>
+</ul>
+<h3 id="a-short-history">A short history</h3>
+<ul>
+<li>Almost all relational databases and some nonrelational ones support transactions, mostly in the style of <strong>IBM System R</strong> (1975, the first SQL database)
+<ul>
+<li>MySQL, PostgreSQL, Oracle and SQL Server are uncannily similar to it, after 50 years.</li>
+</ul>
+</li>
+<li>In the late 2000s NoSQL databases offered new data models plus default replication and sharding
+<ul>
+<li><strong>transactions were the main casualty</strong>:
+<ul>
+<li>many abandoned them or redefined the word as a much weaker set of guarantees</li>
+<li>The hype produced a belief that transactions are fundamentally unscalable.</li>
+</ul>
+</li>
+</ul>
+</li>
+<li>That belief has turned out to be wrong:
+<ul>
+<li><strong>NewSQL</strong> databases (CockroachDB, TiDB, Spanner, FoundationDB, YugabyteDB) combine sharding with consensus protocols (chapter 10) to give strong ACID guarantees at scale</li>
+<li>Still, not every system must be transactional: every design choice has trade-offs.</li>
+</ul>
+</li>
+</ul>
+<h2 id="8-2-the-meaning-of-acid">8.2 The meaning of ACID</h2>
+<ul>
+<li><strong>ACID</strong>: atomicity, consistency, isolation, durability. Coined in 1983 by Theo Härder and Andreas Reuter to give precise terminology for database fault tolerance mechanisms.</li>
+<li>In practice one database's ACID is not another's; isolation especially is ambiguous. &quot;ACID compliant&quot; tells you little: it has become mostly a marketing term.</li>
+<li>Systems that are not ACID are sometimes called <strong>BASE</strong> (basically available, soft state, eventual consistency), even vaguer: the only sensible meaning is &quot;not ACID&quot;.</li>
+</ul>
+<h3 id="atomicity">Atomicity</h3>
+<ul>
+<li>In multithreaded programming, an atomic operation means no other thread can see a half-finished result. <strong>ACID atomicity is not about concurrency</strong> (that is isolation).</li>
+<li>It describes what happens when a client makes several writes and a fault occurs after some (a crash, a dropped connection, a full disk, a violated integrity constraint)
+<ul>
+<li>If the writes are grouped in an atomic transaction that cannot commit, it <strong>aborts</strong> and the database must discard or undo every write made so far.</li>
+</ul>
+</li>
+<li>Without atomicity you cannot tell which changes took effect, and retrying risks making some twice, giving duplicate or wrong data
+<ul>
+<li>With it, an aborted transaction changed nothing, so retrying is safe.</li>
+</ul>
+</li>
+<li>&quot;Abortability&quot; would have been a better word.</li>
+</ul>
+<h3 id="consistency">Consistency</h3>
+<ul>
+<li>&quot;Consistency&quot; is overloaded, with at least five meanings:
+<ul>
+<li>replica consistency and eventual consistency (chapter 6)</li>
+<li>a consistent snapshot of a database for a backup: consistent with the happens-before relation, so a value written at some time comes with all writes that happened before it</li>
+<li>consistent hashing for rebalancing (chapter 7)</li>
+<li>in the CAP theorem (chapter 10), linearizability</li>
+<li>in ACID: an application-specific notion of the database being in a &quot;good state&quot;</li>
+</ul>
+</li>
+<li>ACID consistency:
+<ul>
+<li><strong>invariants</strong> (statements about your data that must always hold, such as credits and debits balancing across accounts)</li>
+<li>If a transaction starts from a valid state and its writes preserve validity, invariants always hold (they may be briefly violated mid-transaction but must hold at commit).</li>
+</ul>
+</li>
+<li>To have the database enforce invariants, declare them as schema constraints: foreign-key, uniqueness and check constraints; some more complex ones via triggers or materialised views.</li>
+<li>Complex invariants may not be expressible, so the application must define transactions correctly
+<ul>
+<li>Bad data against undeclared invariants cannot be stopped by the database</li>
+<li>So the C in ACID depends on how the application uses the database and is not a property of the database alone.</li>
+</ul>
+</li>
+</ul>
+<h3 id="isolation">Isolation</h3>
+<ul>
+<li>Most databases have several clients at once. Reading and writing different data is fine; the same records raise race conditions.</li>
+<li>Figure 8-1: two clients each read a counter (42), add 1, and write back. The counter should be 44 but ends at 43 because of the race.</li>
+<li><strong>Isolation</strong>
+<ul>
+<li>in ACID means concurrently executing transactions cannot step on each other's toes
+<ul>
+<li>Textbooks formalise it as <strong>serializability</strong>: each transaction can pretend it is the only one running</li>
+</ul>
+</li>
+<li>when they commit the result is the same as if they ran serially (one after another), though they actually ran concurrently.</li>
+</ul>
+</li>
+<li>Serializability has a performance cost, so many databases use weaker isolation
+<ul>
+<li>Some, such as Oracle, do not implement it: Oracle's &quot;serializable&quot; level actually implements snapshot isolation, weaker than serializability, so some races still occur.</li>
+</ul>
+</li>
+</ul>
+<h3 id="durability">Durability</h3>
+<ul>
+<li>Once a transaction has committed, its data will not be forgotten even through hardware faults or a crash.</li>
+<li>Single node:
+<ul>
+<li>data written to nonvolatile storage (disk, SSD)</li>
+<li>File writes are buffered, so databases use the <code>fsync</code> system call to ensure the data really reached disk, plus a write-ahead log (chapter 4) to recover from a crash mid-write</li>
+<li>MySQL, MongoDB and PostgreSQL store data with a checksum to detect corrupt or incomplete log entries.</li>
+</ul>
+</li>
+<li>Replicated:
+<ul>
+<li>durability may mean the data was copied to a certain number of nodes</li>
+<li>the database must wait for those writes before reporting commit. Perfect durability does not exist (all disks and backups destroyed together).</li>
+</ul>
+</li>
+</ul>
+<div class="callout c-warning"><div class="callout-title">Replication and durability</div><div class="callout-body">
+<ul>
+<li>Durability once meant writing to archive tape, then disk or SSD, now replication. None is perfect:
+<ul>
+<li>a disk write survives a machine death but the data is inaccessible until the machine or disk is fixed; replicated systems stay available</li>
+<li>a correlated fault (a power outage, or a bug crashing every node on some input) can knock out all replicas, losing in-memory data; so writing to disk still matters</li>
+<li>asynchronous replication can lose recent writes when the leader becomes unavailable</li>
+<li>SSDs have been shown to violate guarantees on sudden power cut; even <code>fsync</code> is not guaranteed to work; firmware bugs exist (drives failing after exactly 32,768 hours); <code>fsync</code> is hard to use and PostgreSQL used it incorrectly for over 20 years</li>
+<li>subtle storage engine and filesystem interactions can corrupt files after a crash, and filesystem errors on one replica can spread to others</li>
+<li>data on disk can corrupt silently, and then replicas and recent backups may be corrupt too, so you need a historical backup</li>
+<li>one SSD study found 30% to 80% of drives develop at least one bad block in the first four years; magnetic drives have fewer bad sectors but more complete failures; a worn-out SSD without power can start losing data within weeks to months</li>
+</ul>
+</li>
+<li>No one technique gives absolute guarantees: use several risk-reduction techniques together (disk, remote replication, backups), and take theoretical guarantees with a grain of salt.</li>
+</ul>
+</div></div>
+<p><img src="/book-digest/designing-data-intensive-applications/img/ddia-08-acid.svg" alt="ACID and the questions it answers" loading="lazy" /></p>
+<h2 id="8-3-single-object-and-multi-object-operations">8.3 Single-object and multi-object operations</h2>
+<ul>
+<li>In ACID, <strong>atomicity</strong> means all-or-nothing when several writes fail partway
+<ul>
+<li><strong>isolation</strong>
+<ul>
+<li>means another transaction sees all or none of one transaction's writes</li>
+<li>Both assume you modify several objects (rows, documents, records) at once: <strong>multi-object transactions</strong>, needed to keep data in sync.</li>
+</ul>
+</li>
+</ul>
+</li>
+<li>Email example (Figure 8-2):
+<ul>
+<li>to show unread counts you could query <code>SELECT COUNT(*) FROM emails WHERE recipient_id = 2 AND unread_flag = true</code>, but if that is slow you denormalise into a stored counter, which must be incremented on every new message and decremented when marked read</li>
+<li>User 2 sees an unread message in the list but a counter of zero: the increment has not happened yet</li>
+<li>This is a <strong>dirty read</strong> (one transaction reads another's uncommitted writes)</li>
+<li>Isolation prevents it: user 2 sees both the new email and the updated counter, or neither</li>
+<li>(Think of an account balance and a payment instead.)</li>
+</ul>
+</li>
+<li>Figure 8-3 needs atomicity: if the counter update fails, the transaction aborts and the email insertion is rolled back, so the mailbox and counter do not diverge.</li>
+<li>The database must know which operations belong together. In relational databases it is the client's TCP connection: everything between <code>BEGIN TRANSACTION</code> and <code>COMMIT</code> is one transaction
+<ul>
+<li>if the connection drops, abort.</li>
+</ul>
+</li>
+<li>Many nonrelational databases have no such grouping
+<ul>
+<li>A multi-put that updates several keys does not necessarily have transaction semantics: it may succeed for some keys and fail for others, leaving a partial update.</li>
+</ul>
+</li>
+</ul>
+<h3 id="single-object-writes">Single-object writes</h3>
+<ul>
+<li>Atomicity and isolation apply to one object too
+<ul>
+<li>Writing a 20 kB JSON document: if the connection drops after 10 kB, is an unparseable fragment stored? If power fails mid-overwrite, are old and new values spliced? If another client reads during the write, does it see a partial value?</li>
+</ul>
+</li>
+<li>Storage engines almost universally give atomicity and isolation at the single-object level on one node: atomicity through a crash-recovery log (chapter 4), isolation through a lock per object.</li>
+<li>Some databases add atomic operations such as an <strong>increment</strong> (no read-modify-write cycle, as in Figure 8-1) and <strong>conditional writes</strong> (compare-and-set, CAS): write only if the value has not changed since you read it.</li>
+</ul>
+<div class="callout c-info"><div class="callout-title">&quot;Atomic increment&quot; terminology</div><div class="callout-body">
+<ul>
+<li>Strictly, &quot;atomic increment&quot; uses atomic in the multithreaded sense; in ACID terms it would be an isolated or serializable increment.</li>
+</ul>
+</div></div>
+<ul>
+<li>Useful against lost updates, but not transactions in the usual sense
+<ul>
+<li>Aerospike's &quot;strong consistency&quot; mode and the &quot;lightweight transactions&quot; of Cassandra and ScyllaDB offer linearizable reads and conditional writes on one object, with no guarantees across objects.</li>
+</ul>
+</li>
+</ul>
+<h3 id="the-need-for-multi-object-transactions">The need for multi-object transactions</h3>
+<ul>
+<li>Single-object operations suffice in some cases, not in many:
+<ul>
+<li><strong>references:</strong>
+<ul>
+<li>in a relational model a row has a foreign key to another table</li>
+<li>in a graph a vertex has edges. Multi-object transactions keep references valid when inserting records that refer to each other.</li>
+</ul>
+</li>
+<li><strong>documents:</strong>
+<ul>
+<li>fields updated together are usually inside one document (a single object)
+<ul>
+<li>But databases without joins encourage denormalisation (chapter 3), and updating denormalised copies (as in Figure 8-2) means updating several documents at once</li>
+</ul>
+</li>
+<li>transactions stop them drifting apart.</li>
+</ul>
+</li>
+<li><strong>secondary indexes:</strong> they are separate objects from a transaction viewpoint; without isolation a record could appear in one index but not another (chapter 7).</li>
+</ul>
+</li>
+<li>You can build such applications without transactions, but error handling gets much more complicated without atomicity and lack of isolation causes concurrency problems (see &quot;Weak isolation levels&quot;; alternatives in chapter 13).</li>
+</ul>
+<h3 id="handling-errors-and-aborts">Handling errors and aborts</h3>
+<ul>
+<li>A key feature: a transaction can be aborted and safely retried. ACID databases prefer to abandon a transaction rather than leave it half-finished.</li>
+<li>Not all follow this: leaderless-replication datastores work on a best-effort basis (&quot;do as much as you can, and if you hit an error don't undo what's done&quot;), so recovery is the application's job.</li>
+<li>Many developers think only of the happy path
+<ul>
+<li>ORMs such as Rails ActiveRecord and Django do not retry aborted transactions: the error bubbles up as an exception, user input is thrown away</li>
+<li>A shame, since rollback exists to enable safe retries.</li>
+</ul>
+</li>
+<li>Retrying is simple and effective but imperfect:
+<ul>
+<li>if the transaction actually succeeded but the acknowledgement was lost (a timeout), a retry runs it twice unless you deduplicate at application level</li>
+<li>if the error is overload or contention, retrying makes it worse: limit retries, use exponential backoff and treat overload errors differently (chapter 2)</li>
+<li>retry only transient errors (deadlock, isolation violation, brief network interruption, failover); a permanent error such as a constraint violation is pointless to retry</li>
+<li>side effects outside the database may happen even when it aborts (do not resend an email on each retry); two-phase commit can make several systems commit or abort together</li>
+<li>if the client crashes while retrying, the data it was writing is lost</li>
+</ul>
+</li>
+</ul>
+<h2 id="8-4-weak-isolation-levels">8.4 Weak isolation levels</h2>
+<ul>
+<li>Transactions that touch different data, or both read-only, can run in parallel. Races appear only when one reads data another is modifying, or both modify the same data.</li>
+<li>Concurrency bugs are hard to find by testing (they depend on unlucky timing, rare and hard to reproduce) and hard to reason about, especially in a large application where you do not know what else accesses the database.</li>
+<li>So databases try to hide concurrency through isolation
+<ul>
+<li>serializable isolation lets you pretend there is none
+<ul>
+<li>But it costs performance, so systems commonly use weaker levels that protect against some issues but not all, harder to understand and prone to subtle bugs, yet widely used.</li>
+</ul>
+</li>
+</ul>
+</li>
+<li>Real consequences:
+<ul>
+<li>substantial money lost, a bankrupt Bitcoin exchange, financial-auditor investigations, corrupted customer data</li>
+<li>&quot;Use an ACID database for financial data&quot; misses the point: many popular relational databases use weak isolation and would not have prevented these bugs</li>
+<li>(Much of the banking system runs on text files exchanged over secure FTP, where an audit trail and human fraud prevention matter more than ACID.)</li>
+</ul>
+</li>
+<li>Even if races are rare in normal use, an attacker may deliberately send a burst of highly concurrent requests to exploit them; to be secure, prevent such bugs systematically.</li>
+<li>The section discusses informally, by example, the weak levels used in practice and which races each prevents; rigorous definitions are in the academic literature.</li>
+</ul>
+<h3 id="read-committed">Read committed</h3>
+<ul>
+<li>The most basic level, with two guarantees: <strong>no dirty reads</strong> (only committed data is seen) and <strong>no dirty writes</strong> (only committed data is overwritten).</li>
+</ul>
+<p><strong>No dirty reads</strong></p>
+<ul>
+<li>A dirty read is seeing another transaction's uncommitted writes
+<ul>
+<li>Read committed makes a transaction's writes visible only when it commits, all at once</li>
+<li>In Figure 8-4 user 1 sets x = 3 but user 2's <code>get x</code> still returns 2 until user 1 commits.</li>
+</ul>
+</li>
+<li>Why prevent them:
+<ul>
+<li>partial updates are confusing and cause wrong decisions (Figure 8-2)</li>
+<li>if a transaction aborts, its writes are rolled back; a transaction that read them saw data never actually committed, and would also need to abort: <strong>cascading aborts</strong></li>
+</ul>
+</li>
+</ul>
+<p><strong>No dirty writes</strong></p>
+<ul>
+<li>A dirty write overwrites an uncommitted value of another transaction. Read committed usually delays the second write until the first transaction commits or aborts.</li>
+<li>Figure 8-5:
+<ul>
+<li>two people, Aaliyah and Bryce, buy the same used car</li>
+<li>Buying needs two writes (listing and invoice)</li>
+<li>With dirty writes the sale goes to Bryce (he wins the listings update) but the invoice goes to Aaliyah (she wins the invoices update).</li>
+</ul>
+</li>
+<li>Read committed does not prevent the counter race of Figure 8-1: the second write comes after the first commits, so it is not a dirty write, but still wrong (see &quot;Preventing lost updates&quot;).</li>
+</ul>
+<p><strong>Implementing read committed</strong></p>
+<ul>
+<li>The default in Oracle, PostgreSQL, SQL Server and many others.</li>
+<li>Dirty writes:
+<ul>
+<li>usually <strong>row-level locks</strong></li>
+<li>A transaction must take a lock on a row (or document or object) to modify it and hold it until commit or abort; only one holds it, so another writer waits</li>
+<li>Automatic in read-committed mode and stronger.</li>
+</ul>
+</li>
+<li>Dirty reads:
+<ul>
+<li>you could make readers briefly take the same lock, but one long write transaction would block all readers, hurting read-only response times and operability (a slowdown in one part ripples elsewhere)</li>
+<li>Used anyway by IBM Db2 and SQL Server with <code>read_committed_snapshot=off</code>.</li>
+</ul>
+</li>
+<li>More common (Figure 8-4):
+<ul>
+<li>remember the old committed value and the new value of the transaction holding the write lock</li>
+<li>other readers get the old value until the new one commits (see MVCC below).</li>
+</ul>
+</li>
+<li><strong>Read uncommitted</strong>,
+<ul>
+<li>even weaker, prevents dirty writes but not dirty reads: returns the latest written value even if uncommitted</li>
+<li>Faster (one version per row), and lowers but does not prevent lost updates.</li>
+</ul>
+</li>
+</ul>
+<p><img src="/book-digest/designing-data-intensive-applications/img/ddia-08-read-committed.svg" alt="Figures 8-1 to 8-5: races read committed does and does not stop" loading="lazy" /></p>
+<h3 id="snapshot-isolation-and-repeatable-read">Snapshot isolation and repeatable read</h3>
+<ul>
+<li>Read committed looks sufficient (aborts allowed, no half-results, no intermingled writes) but concurrency bugs remain
+<ul>
+<li>Figure 8-6: Aaliyah has $1,000 in two accounts of $500</li>
+<li>A transfer of $100 is processed as she looks at her balances: she sees one account before the incoming payment (still $500) and the other after the outgoing one ($400): $900 in total, $100 &quot;vanished&quot;.</li>
+</ul>
+</li>
+<li>This is <strong>read skew</strong>, a <strong>nonrepeatable read</strong>:
+<ul>
+<li>re-reading account 1 at the end would give $600</li>
+<li>It is acceptable under read committed (each balance was committed when read)</li>
+<li>(Note &quot;skew&quot; here means a timing anomaly, not unbalanced load.)</li>
+</ul>
+</li>
+<li>Tolerable for a page reload, not for:
+<ul>
+<li><strong>backups:</strong>
+<ul>
+<li>copying a whole database takes hours while writes continue, so parts of the backup are older and others newer</li>
+<li>restoring makes inconsistencies (disappearing money) permanent</li>
+</ul>
+</li>
+<li><strong>analytical queries and integrity checks:</strong> scans over large parts of the database return nonsense if they see different points in time</li>
+</ul>
+</li>
+<li><strong>Snapshot isolation</strong>
+<ul>
+<li>is the usual fix: each transaction reads from a consistent snapshot, seeing all data committed when the transaction started</li>
+<li>later changes by others stay invisible to it. A boon for long-running read-only queries (backups, analytics), easy to reason about because the data is frozen in time.</li>
+</ul>
+</li>
+<li>Supported (details vary) by PostgreSQL, MySQL with InnoDB, Oracle, SQL Server. Oracle, TiDB and Aurora DSQL even choose it as their highest level
+<ul>
+<li>cloud warehouses such as BigQuery often use it for point-in-time analytics.</li>
+</ul>
+</li>
+</ul>
+<p><img src="/book-digest/designing-data-intensive-applications/img/ddia-08-read-skew.svg" alt="Figure 8-6: read skew" loading="lazy" /></p>
+<p><strong>Multiversion concurrency control (MVCC)</strong></p>
+<ul>
+<li>Writes still use write locks to prevent dirty writes, so a writer can block another writer on the same row
+<ul>
+<li>But reads need no locks</li>
+<li>Key principle: <strong>readers never block writers, and writers never block readers</strong>, so long reads on a consistent snapshot run alongside normal writes.</li>
+</ul>
+</li>
+<li>Implementation generalises the dirty-read mechanism:
+<ul>
+<li>keep <strong>several committed versions</strong> of a row, since in-progress transactions may need the state at different times</li>
+<li>Hence multiversion concurrency control (MVCC).</li>
+</ul>
+</li>
+<li>Figure 8-7, PostgreSQL's approach (others similar):
+<ul>
+<li>every transaction gets a unique, always-increasing <strong>transaction ID (txid)</strong>
+<ul>
+<li>writes are tagged with the writer's txid. PostgreSQL's are 32-bit, overflowing after about 4 billion transactions</li>
+<li>the vacuum process cleans up so overflow does not affect data.</li>
+</ul>
+</li>
+<li>each row has <code>inserted_by</code> (the txid that inserted it) and <code>deleted_by</code> (initially empty)
+<ul>
+<li>A delete does not remove the row; it sets <code>deleted_by</code></li>
+<li>Later a <strong>garbage collection</strong> process removes rows no transaction can see and frees space.</li>
+</ul>
+</li>
+<li>an <strong>update</strong> becomes a delete plus an insert: in the figure transaction 13 deducts $100 from account 2: the row with $500 is marked deleted by 13 and a new row with $400 is inserted by 13.</li>
+<li>all versions of a row sit in the same heap (chapter 4) regardless of commit status, forming a linked list newest to oldest or reverse.</li>
+</ul>
+</li>
+</ul>
+<p><strong>Visibility rules for observing a consistent snapshot</strong></p>
+<ul>
+<li>At the start of each transaction the database lists all transactions in progress; their writes are ignored even if they later commit.</li>
+<li>Writes by transactions with a later txid (started after) are ignored, committed or not.</li>
+<li>Writes by aborted transactions are ignored whenever they aborted, so rows need not be removed at once; GC removes them later.</li>
+<li>All other writes are visible.</li>
+<li>These rules apply to inserts and deletes
+<ul>
+<li>In Figure 8-7 transaction 12 reads account 2 and sees $500, since the deletion of the $500 row was by transaction 13 (later) and the $400 insert is invisible for the same reason.</li>
+</ul>
+</li>
+<li>Equivalently, a row is visible if (1) the inserting transaction had committed when the reader's transaction started, and (2) it is not marked deleted, or the deleting transaction had not committed by then.</li>
+<li>A long-running transaction can keep reading values long since overwritten or deleted. Never updating in place but inserting a new version gives a consistent snapshot at small overhead.</li>
+</ul>
+<p><strong>Indexes and snapshot isolation</strong></p>
+<ul>
+<li>Most commonly each index entry points at one version of a matching row (oldest or newest), and each version may reference the next older or newer one
+<ul>
+<li>A query iterates to find a visible, matching version</li>
+<li>When GC removes versions, the matching index entries can go too.</li>
+</ul>
+</li>
+<li>Many details affect MVCC performance: PostgreSQL avoids index updates when versions of a row fit on the same page; some databases store only differences between versions to save space.</li>
+</ul>
+<p><img src="/book-digest/designing-data-intensive-applications/img/ddia-08-mvcc.svg" alt="Figure 8-7: MVCC and visibility" loading="lazy" /></p>
+<p><strong>Immutable B-trees as another route to snapshots</strong></p>
+<ul>
+<li>CouchDB, Datomic and LMDB use an immutable (copy-on-write) B-tree instead of row versions with txids: a modified page is copied, and its parents up to the root are copied and updated to point to the new children
+<ul>
+<li>untouched pages are shared with the new tree.</li>
+</ul>
+</li>
+<li>Every write transaction (or batch) creates a new root, and a root is a consistent snapshot at that moment, so no txid filtering is needed because later writes cannot modify an existing tree
+<ul>
+<li>It also needs a background process for compaction and garbage collection.</li>
+</ul>
+</li>
+</ul>
+<h3 id="snapshot-isolation-repeatable-read-and-naming-confusion">Snapshot isolation, repeatable read and naming confusion</h3>
+<ul>
+<li>MVCC is a common technique, often used to implement snapshot isolation, but names differ:
+<ul>
+<li>snapshot isolation is &quot;repeatable read&quot; in PostgreSQL and &quot;serializable&quot; in Oracle</li>
+<li>&quot;repeatable read&quot; means snapshot isolation in PostgreSQL, a weaker MVCC implementation in MySQL, and serializability in IBM Db2</li>
+</ul>
+</li>
+<li>Reason:
+<ul>
+<li>the SQL standard has no snapshot isolation</li>
+<li>It is based on System R's 1975 definition, before snapshot isolation was invented, and defines repeatable read, which looks superficially similar</li>
+<li>PostgreSQL calls its level repeatable read because it meets the standard and can claim compliance.</li>
+</ul>
+</li>
+<li>The standard's isolation definitions are ambiguous, imprecise and not implementation-independent
+<ul>
+<li>Repeatable read has been formally defined in research, but most implementations do not meet that definition: &quot;nobody really knows what repeatable read isolation means&quot;.</li>
+</ul>
+</li>
+</ul>
+<h2 id="8-5-preventing-lost-updates">8.5 Preventing lost updates</h2>
+<ul>
+<li>So far the focus was what a read-only transaction sees alongside concurrent writes, and only one write-write conflict (dirty writes)
+<ul>
+<li>Other conflicts occur between concurrently writing transactions</li>
+<li>best known is the <strong>lost update</strong> (Figure 8-1).</li>
+</ul>
+</li>
+<li>It happens in a <strong>read-modify-write cycle</strong>:
+<ul>
+<li>read a value, modify it, write it back</li>
+<li>If two transactions do this concurrently, the second write does not include the first modification (it &quot;clobbers&quot; it)</li>
+<li>Examples:</li>
+<li>incrementing a counter or updating a balance</li>
+<li>a local change to a complex value, such as adding an element to a list in a JSON document (parse, change, write back)</li>
+<li>two users editing a wiki page, each saving by sending the whole page</li>
+</ul>
+</li>
+<li>Common solutions:</li>
+</ul>
+<table>
+<thead>
+<tr>
+<th>Solution</th>
+<th>How it works</th>
+<th>Notes</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Atomic write operations</td>
+<td>the database performs the update itself, for example <code>UPDATE counters SET value = value + 1 WHERE key = 'foo';</code></td>
+<td>usually the best choice when your logic fits; MongoDB has atomic partial-document operations, Redis atomic data-structure operations; implemented with an exclusive lock on the object or by running all atomic operations on one thread</td>
+</tr>
+<tr>
+<td>Explicit locking</td>
+<td>the application locks the rows it will update with <code>SELECT ... FOR UPDATE</code></td>
+<td>needed when logic cannot be a query (game rules)</td>
+</tr>
+<tr>
+<td>Automatic detection</td>
+<td>run in parallel with snapshot isolation; abort a transaction that caused a lost update; it retries</td>
+<td>PostgreSQL repeatable read, Oracle serializable and SQL Server snapshot isolation do it; MySQL/InnoDB repeatable read does not</td>
+</tr>
+<tr>
+<td>Conditional write (compare-and-set)</td>
+<td>update only if the value is unchanged since the read; otherwise retry</td>
+<td>works without transactions; a version number column gives optimistic locking</td>
+</tr>
+</tbody>
+</table>
+<ul>
+<li>ORMs make it easy to write unsafe read-modify-write cycles instead of atomic operations, a source of subtle bugs that are hard to find by testing.</li>
+<li><strong>Explicit locking</strong> example (multiplayer game: a move must obey rules, so an atomic operation is not enough):</li>
+</ul>
+<pre class="hl"><code><span class="k">BEGIN</span><span class="w"> </span><span class="k">TRANSACTION</span><span class="p">;</span>
+
+<span class="k">SELECT</span><span class="w"> </span><span class="o">*</span><span class="w"> </span><span class="k">FROM</span><span class="w"> </span><span class="n">figures</span>
+<span class="w">  </span><span class="k">WHERE</span><span class="w"> </span><span class="n">name</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s1">'robot'</span><span class="w"> </span><span class="k">AND</span><span class="w"> </span><span class="n">game_id</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="mi">222</span>
+<span class="w">  </span><span class="k">FOR</span><span class="w"> </span><span class="k">UPDATE</span><span class="p">;</span>
+
+<span class="c1">-- Check whether move is valid, then update the position</span>
+<span class="c1">-- of the piece that was returned by the previous SELECT.</span>
+<span class="k">UPDATE</span><span class="w"> </span><span class="n">figures</span><span class="w"> </span><span class="k">SET</span><span class="w"> </span><span class="k">position</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s1">'c4'</span><span class="w"> </span><span class="k">WHERE</span><span class="w"> </span><span class="n">id</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="mi">1234</span><span class="p">;</span>
+
+<span class="k">COMMIT</span><span class="p">;</span>
+</code></pre>
+<ul>
+<li><code>FOR UPDATE</code> locks all rows the query returns. It works if you think carefully, but it is easy to forget a lock somewhere.</li>
+<li>Locking several objects risks <strong>deadlock</strong>: transactions waiting on each other's locks. Many databases detect it and abort one transaction; the application retries.</li>
+<li><strong>Automatic detection:</strong>
+<ul>
+<li>the check runs efficiently with snapshot isolation and needs no special code, so it is less error-prone than remembering a lock or atomic operation (you still retry aborted transactions)</li>
+<li>Some authors argue a database must prevent lost updates to qualify as snapshot isolation, so by that definition MySQL does not provide it.</li>
+</ul>
+</li>
+<li><strong>Compare-and-set</strong> example (the database equivalent of a CPU's atomic CAS):</li>
+</ul>
+<pre class="hl"><code><span class="c1">-- This may or may not be safe, depending on the database implementation</span>
+<span class="k">UPDATE</span><span class="w"> </span><span class="n">wiki_pages</span><span class="w"> </span><span class="k">SET</span><span class="w"> </span><span class="n">content</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s1">'new content'</span>
+<span class="w">  </span><span class="k">WHERE</span><span class="w"> </span><span class="n">id</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="mi">1234</span><span class="w"> </span><span class="k">AND</span><span class="w"> </span><span class="n">content</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s1">'old content'</span><span class="p">;</span>
+</code></pre>
+<ul>
+<li>If the content changed, the update has no effect: check whether it took effect and retry. Comparing a <strong>version number</strong> incremented on each update is <strong>optimistic locking</strong>.</li>
+<li>Under MVCC the new content from another transaction may be invisible to the snapshot
+<ul>
+<li>Many implementations make an exception: values written by other transactions are visible when evaluating the <code>WHERE</code> clause of <code>UPDATE</code> and <code>DELETE</code>.</li>
+</ul>
+</li>
+<li><strong>Replicated databases:</strong>
+<ul>
+<li>locks and conditional writes assume one up-to-date copy</li>
+<li>Multi-leader and leaderless replication allow concurrent writes replicated asynchronously, so those techniques do not apply (see linearizability, chapter 10)</li>
+<li>The usual approach is siblings merged after the fact (chapter 6)</li>
+<li>Merging prevents lost updates if updates are <strong>commutative</strong> (same result in any order, such as incrementing a counter or adding to a set), the idea behind CRDTs
+<ul>
+<li>conditional writes cannot be made commutative</li>
+</ul>
+</li>
+<li>LWW, the default in many replicated databases, is prone to lost updates.</li>
+</ul>
+</li>
+</ul>
+<p><img src="/book-digest/designing-data-intensive-applications/img/ddia-08-lost-updates.svg" alt="Preventing lost updates" loading="lazy" /></p>
+<h2 id="8-6-write-skew-and-phantoms">8.6 Write skew and phantoms</h2>
+<ul>
+<li>Dirty writes and lost updates are races on the <strong>same objects</strong>. Subtler conflicts exist.</li>
+<li>Example:
+<ul>
+<li>hospital on-call shifts</li>
+<li>At least one doctor must stay on call</li>
+<li>Aaliyah and Bryce, the two on-call doctors, both feel unwell and ask for leave at about the same time (Figure 8-8).</li>
+<li>each transaction checks that two or more doctors are on call (both see 2 under snapshot isolation), then updates its own doctor's record to off call</li>
+<li>both commit; no doctor is on call: the requirement is violated</li>
+</ul>
+</li>
+</ul>
+<p><img src="/book-digest/designing-data-intensive-applications/img/ddia-08-write-skew.svg" alt="Figure 8-8: write skew" loading="lazy" /></p>
+<h3 id="characterising-write-skew">Characterising write skew</h3>
+<ul>
+<li>This is <strong>write skew</strong>:
+<ul>
+<li>neither a dirty write nor a lost update, since the two transactions update different objects</li>
+<li>Still a race: run one after another, the second would have been refused.</li>
+</ul>
+</li>
+<li>Write skew generalises the lost update:
+<ul>
+<li>two transactions read the same objects and then update some of them (maybe different ones)</li>
+<li>If they update the same object you get a dirty write or lost update.</li>
+</ul>
+</li>
+<li>Options are more limited:
+<ul>
+<li>atomic single-object operations do not help (multiple objects)</li>
+<li>automatic lost-update detection does not catch it: not in PostgreSQL repeatable read, MySQL/InnoDB repeatable read, Oracle serializable or SQL Server snapshot isolation
+<ul>
+<li>true <strong>serializable</strong> isolation is needed</li>
+</ul>
+</li>
+<li>constraints help only if the database can express them
+<ul>
+<li>&quot;at least one doctor on call&quot; spans several objects, and most databases lack built-in multi-object constraints (triggers or materialised views can emulate them)</li>
+</ul>
+</li>
+<li>second best without serializability: explicitly lock the rows the transaction depends on:</li>
+</ul>
+</li>
+</ul>
+<pre class="hl"><code><span class="k">BEGIN</span><span class="w"> </span><span class="k">TRANSACTION</span><span class="p">;</span>
+
+<span class="k">SELECT</span><span class="w"> </span><span class="o">*</span><span class="w"> </span><span class="k">FROM</span><span class="w"> </span><span class="n">doctors</span>
+<span class="w">  </span><span class="k">WHERE</span><span class="w"> </span><span class="n">on_call</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="k">true</span>
+<span class="w">  </span><span class="k">AND</span><span class="w"> </span><span class="n">shift_id</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="mi">1234</span><span class="w"> </span><span class="k">FOR</span><span class="w"> </span><span class="k">UPDATE</span><span class="p">;</span>
+
+<span class="k">UPDATE</span><span class="w"> </span><span class="n">doctors</span>
+<span class="w">  </span><span class="k">SET</span><span class="w"> </span><span class="n">on_call</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="k">false</span>
+<span class="w">  </span><span class="k">WHERE</span><span class="w"> </span><span class="n">name</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s1">'Aaliyah'</span>
+<span class="w">  </span><span class="k">AND</span><span class="w"> </span><span class="n">shift_id</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="mi">1234</span><span class="p">;</span>
+
+<span class="k">COMMIT</span><span class="p">;</span>
+</code></pre>
+<h3 id="more-examples-of-write-skew">More examples of write skew</h3>
+<ul>
+<li><strong>Meeting room booking:</strong> forbid two bookings for a room at the same time. Check for overlapping bookings, and if none insert one (not safe under snapshot isolation):</li>
+</ul>
+<pre class="hl"><code><span class="k">BEGIN</span><span class="w"> </span><span class="k">TRANSACTION</span><span class="p">;</span>
+
+<span class="c1">-- Check for any existing bookings that overlap with the period of noon-1pm</span>
+<span class="k">SELECT</span><span class="w"> </span><span class="k">COUNT</span><span class="p">(</span><span class="o">*</span><span class="p">)</span><span class="w"> </span><span class="k">FROM</span><span class="w"> </span><span class="n">bookings</span>
+<span class="w">  </span><span class="k">WHERE</span><span class="w"> </span><span class="n">room_id</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="mi">123</span><span class="w"> </span><span class="k">AND</span>
+<span class="w">    </span><span class="n">end_time</span><span class="w"> </span><span class="o">&gt;</span><span class="w"> </span><span class="s1">'2025-01-01 12:00'</span><span class="w"> </span><span class="k">AND</span><span class="w"> </span><span class="n">start_time</span><span class="w"> </span><span class="o">&lt;</span><span class="w"> </span><span class="s1">'2025-01-01 13:00'</span><span class="p">;</span>
+
+<span class="c1">-- If the previous query returned zero:</span>
+<span class="k">INSERT</span><span class="w"> </span><span class="k">INTO</span><span class="w"> </span><span class="n">bookings</span>
+<span class="w">  </span><span class="p">(</span><span class="n">room_id</span><span class="p">,</span><span class="w"> </span><span class="n">start_time</span><span class="p">,</span><span class="w"> </span><span class="n">end_time</span><span class="p">,</span><span class="w"> </span><span class="n">user_id</span><span class="p">)</span>
+<span class="w">  </span><span class="k">VALUES</span><span class="w"> </span><span class="p">(</span><span class="mi">123</span><span class="p">,</span><span class="w"> </span><span class="s1">'2025-01-01 12:00'</span><span class="p">,</span><span class="w"> </span><span class="s1">'2025-01-01 13:00'</span><span class="p">,</span><span class="w"> </span><span class="mi">666</span><span class="p">);</span>
+
+<span class="k">COMMIT</span><span class="p">;</span>
+</code></pre>
+<ul>
+<li>Snapshot isolation does not stop another user inserting a conflicting meeting at the same time; you need serializable isolation.</li>
+<li><strong>Multiplayer game:</strong>
+<ul>
+<li>the lock stops two players moving the same figure, but not two figures moving to the same square or breaking another rule. A uniqueness constraint may work for some rules</li>
+<li>otherwise write skew.</li>
+</ul>
+</li>
+<li><strong>Claiming a username:</strong>
+<ul>
+<li>two users register the same name at once</li>
+<li>a check-then-create transaction is unsafe under snapshot isolation. A uniqueness constraint solves it: the second transaction aborts.</li>
+</ul>
+</li>
+<li><strong>Preventing double-spending:</strong>
+<ul>
+<li>insert a tentative spending item, list the account's items and check the sum is positive</li>
+<li>two concurrent inserts can push the balance negative with neither noticing the other.</li>
+</ul>
+</li>
+</ul>
+<h3 id="phantoms-causing-write-skew">Phantoms causing write skew</h3>
+<ul>
+<li>All the examples share a pattern:
+<ol>
+<li>a <code>SELECT</code> checks a requirement by searching for rows matching a condition (two or more doctors on call, no booking in that period, the position free, the username unused, money available)</li>
+<li>depending on the result, application code decides to go ahead or abort</li>
+<li>if going ahead, it writes (<code>INSERT</code>, <code>UPDATE</code> or <code>DELETE</code>) and commits</li>
+<li>the write changes the premise of step 2: repeating the step-1 query now gives a different result</li>
+</ol>
+<ul>
+<li>the steps can happen in another order (write first, then check, then decide)</li>
+</ul>
+</li>
+<li>In the doctors case the row modified was one the query returned, so <code>SELECT FOR UPDATE</code> on step 1 makes it safe
+<ul>
+<li>The other four check for the <strong>absence</strong> of matching rows and the write adds a matching row</li>
+<li>if the query returns no rows, <code>SELECT FOR UPDATE</code> has nothing to lock.</li>
+</ul>
+</li>
+<li>A write in one transaction changing the result of another transaction's search query is a <strong>phantom</strong>
+<ul>
+<li>Snapshot isolation avoids phantoms for read-only queries, but in read-write transactions they cause tricky write skew</li>
+<li>ORM-generated SQL is also prone to it.</li>
+</ul>
+</li>
+</ul>
+<h3 id="materialising-conflicts">Materialising conflicts</h3>
+<ul>
+<li>If the problem is no object to lock, create a lock object
+<ul>
+<li>For room booking, make a table of rooms and time slots (say 15 minutes), pre-filled for all combinations for the next six months</li>
+<li>A booking transaction locks (<code>SELECT FOR UPDATE</code>) the rows for its room and time, then checks overlaps and inserts</li>
+<li>The table holds no booking data, only locks.</li>
+</ul>
+</li>
+<li>This is <strong>materialising conflicts</strong>:
+<ul>
+<li>turn a phantom into a lock conflict on concrete rows. It is hard and error-prone to design and leaks concurrency control into the data model, so treat it as a last resort</li>
+<li>serializable isolation is usually preferable.</li>
+</ul>
+</li>
+</ul>
+<h2 id="8-7-serializability">8.7 Serializability</h2>
+<ul>
+<li>A sad situation:
+<ul>
+<li>isolation levels are hard to understand and inconsistently implemented (the meaning of repeatable read varies)</li>
+<li>it is hard to tell from application code whether it is safe at a given level, especially in a large application</li>
+<li>there are no good tools to detect races (static analysis research has not reached practice, and testing is hard because races are nondeterministic).</li>
+</ul>
+</li>
+<li>Not new: since the 1970s when weak levels appeared. The researchers' answer has been simple: use serializable isolation.</li>
+<li><strong>Serializable isolation</strong>
+<ul>
+<li>is the strongest level: even if transactions run in parallel, the end result is the same as running one at a time
+<ul>
+<li>If transactions are correct individually they stay correct concurrently</li>
+</ul>
+</li>
+<li>the database prevents all race conditions.</li>
+</ul>
+</li>
+<li>Why not everyone? Cost. Three techniques are used:
+<ul>
+<li>literally executing transactions in serial order</li>
+<li>two-phase locking (2PL), for decades the only viable option</li>
+<li>optimistic concurrency control such as serializable snapshot isolation (SSI)</li>
+</ul>
+</li>
+</ul>
+<h3 id="actual-serial-execution">Actual serial execution</h3>
+<ul>
+<li>Remove concurrency:
+<ul>
+<li>one transaction at a time, on a single thread, in serial order</li>
+<li>Isolation is then serializable by definition</li>
+<li>Only in the 2000s did designers decide a single-threaded loop was feasible</li>
+<li>Two developments:</li>
+<li>RAM became cheap enough to keep the entire active dataset in memory; with all data in memory, transactions run much faster than if waiting for disk</li>
+<li>OLTP transactions are usually short with few reads and writes; long analytical queries are read-only and can run on a consistent snapshot outside the serial loop</li>
+</ul>
+</li>
+<li>Used by VoltDB/H-Store, Redis and Datomic
+<ul>
+<li>It can beat concurrent systems by avoiding locking overhead, but throughput is capped at one CPU core, so transactions must be structured differently.</li>
+</ul>
+</li>
+</ul>
+<p><strong>Encapsulating transactions in stored procedures</strong></p>
+<ul>
+<li>Early databases imagined a transaction spanning a whole user flow (booking a flight: search, choose, seats, passenger details, payment)
+<ul>
+<li>But humans are slow, so a transaction waiting for user input needs huge numbers of idle concurrent transactions</li>
+<li>So OLTP keeps transactions short and does not wait for the user mid-transaction; on the web a transaction commits within one HTTP request.</li>
+</ul>
+</li>
+<li>Even so, transactions run in an interactive client/server style, one statement at a time over the network
+<ul>
+<li>With serial execution the database would mostly wait for the application's next query, so throughput would be dreadful.</li>
+</ul>
+</li>
+<li>So single-threaded systems forbid interactive multi-statement transactions: the application must send a single statement or submit the whole transaction ahead of time as a <strong>stored procedure</strong> (Figure 8-9)
+<ul>
+<li>With data in memory the stored procedure runs fast, with no network or disk waits.</li>
+</ul>
+</li>
+</ul>
+<p><img src="/book-digest/designing-data-intensive-applications/img/ddia-08-stored-procedure.svg" alt="Figure 8-9: interactive transaction versus stored procedure" loading="lazy" /></p>
+<p><strong>Pros and cons of stored procedures</strong></p>
+<ul>
+<li>In relational databases for a long time (standard SQL/PSM since 1999) but with a bad reputation:
+<ul>
+<li>each vendor had its own language (Oracle PL/SQL, SQL Server T-SQL, PostgreSQL PL/pgSQL), archaic and lacking libraries</li>
+<li>code in the database is harder to debug, version-control, deploy, test and monitor</li>
+<li>a database is more performance-sensitive than an application server (one instance serves many app servers), so a badly written procedure hurts more</li>
+<li>in a multitenant system letting tenants write procedures runs untrusted code in the database process: a security risk</li>
+</ul>
+</li>
+<li>These can be overcome: modern ones use general-purpose languages: VoltDB Java or Groovy, Datomic Java or Clojure, Redis Lua, MongoDB JavaScript.</li>
+<li>Also useful where logic cannot be embedded elsewhere:
+<ul>
+<li>a GraphQL proxy exposing the database can embed complex validation in a stored procedure</li>
+<li>without them you deploy a validation service between proxy and database.</li>
+</ul>
+</li>
+<li>VoltDB uses stored procedures for replication too:
+<ul>
+<li>instead of copying writes, it runs the same procedure on every replica, so procedures must be <strong>deterministic</strong> (the current time via a special deterministic API)</li>
+<li>This is <strong>state machine replication</strong> (chapter 10).</li>
+</ul>
+</li>
+</ul>
+<p><strong>Sharding</strong></p>
+<ul>
+<li>Serial execution caps write throughput at one core
+<ul>
+<li>To scale across cores and nodes, shard (VoltDB does): if each transaction touches one shard, each shard gets its own thread and throughput scales linearly with cores.</li>
+</ul>
+</li>
+<li>A transaction touching several shards must be coordinated across all of them, running the procedure in lockstep: far slower
+<ul>
+<li>VoltDB reports about 1,000 cross-shard writes per second, orders of magnitude below single-shard throughput and not improved by more machines</li>
+<li>Research explores more scalable multi-shard transactions.</li>
+</ul>
+</li>
+<li>Whether a transaction can be single-shard depends on the data: simple key-value data shards easily; data with several secondary indexes needs much cross-shard coordination.</li>
+</ul>
+<p><strong>Summary of serial execution</strong></p>
+<ul>
+<li>Viable within constraints:
+<ul>
+<li>every transaction must be small and fast, since one slow transaction stalls everything</li>
+<li>best when the active dataset fits in memory; rarely used data on disk would make a single-threaded transaction very slow</li>
+<li>write throughput must fit one CPU core, or the data must shard without cross-shard coordination</li>
+<li>cross-shard transactions work, but their throughput is hard to scale</li>
+</ul>
+</li>
+</ul>
+<h3 id="two-phase-locking-2pl">Two-phase locking (2PL)</h3>
+<ul>
+<li>For about 30 years the one widely used algorithm for serializability; also called <strong>strong strict two-phase locking (SS2PL)</strong>.</li>
+</ul>
+<div class="callout c-warning"><div class="callout-title">2PL is not 2PC</div><div class="callout-body">
+<ul>
+<li>Two-phase locking provides serializable isolation; two-phase commit provides atomic commit in a distributed database. Treat them as unrelated despite the similar names.</li>
+</ul>
+</div></div>
+<ul>
+<li>Locks already prevent dirty writes (a second writer waits for the first to finish)
+<ul>
+<li>2PL makes them much stronger: several transactions may read an object together as long as nobody writes, but any write needs exclusive access:</li>
+<li>if A read an object and B wants to write it, B waits until A commits or aborts (B cannot change it behind A's back)</li>
+<li>if A wrote an object and B wants to read it, B waits until A commits or aborts (reading the old version as in Figure 8-4 is not allowed)</li>
+</ul>
+</li>
+<li><strong>Writers block readers and readers block writers</strong>, unlike snapshot isolation's mantra. But 2PL gives serializability, so it prevents lost updates, write skew and the rest.</li>
+</ul>
+<p><strong>Implementation of 2PL</strong></p>
+<ul>
+<li>Used by serializable isolation in MySQL/InnoDB and SQL Server and by repeatable read in Db2. Each object has a lock in <strong>shared</strong> or <strong>exclusive</strong> mode (multi-reader, single-writer):
+<ul>
+<li>to read: acquire in shared mode; many may hold it, but an exclusive holder blocks them</li>
+<li>to write: acquire in exclusive mode; no other lock of any kind may exist, so wait if any does</li>
+<li>read then write: upgrade shared to exclusive</li>
+<li>once acquired, hold the lock until commit or abort. Hence &quot;two-phase&quot;: a <strong>growing phase</strong> while executing (acquire locks) and a <strong>shrinking phase</strong> at the end (release all)
+<ul>
+<li>they must not overlap, and no new locks may be taken after releasing one.</li>
+</ul>
+</li>
+</ul>
+</li>
+<li>Many locks make <strong>deadlock</strong> easy: A waits for B's lock and B for A's. The database detects it and aborts one transaction; the application retries.</li>
+</ul>
+<p><strong>Performance of 2PL</strong></p>
+<ul>
+<li>The big downside, and why it has not been the default since the 1970s: throughput and response times are significantly worse than under weak isolation, from lock overhead but mostly from reduced concurrency: any two transactions that could race, one waits.</li>
+<li>A transaction reading a whole table (backup, analytics, integrity check) takes a shared lock on the table: it first waits for in-progress writers, then all writers wait for the long read to finish: the database is unavailable for writes for a long time.</li>
+<li>So latencies are unstable and high percentiles slow under contention
+<ul>
+<li>one slow transaction, or one touching a lot of data, can stall everything. Transaction timeouts and slow query monitoring help.</li>
+</ul>
+</li>
+<li>Deadlocks occur with lock-based read committed but far more under 2PL serializable (depending on access patterns)
+<ul>
+<li>an aborted and retried transaction redoes all its work, so frequent deadlocks waste effort.</li>
+</ul>
+</li>
+</ul>
+<p><strong>Predicate locks</strong></p>
+<ul>
+<li>A serializable database must prevent phantoms
+<ul>
+<li>In the booking example, if one transaction searched for bookings of a room in a time window, another must not concurrently insert or update a booking for that room and window (other rooms or non-overlapping times are fine).</li>
+</ul>
+</li>
+<li>Conceptually a <strong>predicate lock</strong>: like shared/exclusive locks, but it belongs to all objects matching a search condition rather than one row:</li>
+</ul>
+<pre class="hl"><code><span class="k">SELECT</span><span class="w"> </span><span class="o">*</span><span class="w"> </span><span class="k">FROM</span><span class="w"> </span><span class="n">bookings</span>
+<span class="w">  </span><span class="k">WHERE</span><span class="w"> </span><span class="n">room_id</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="mi">123</span><span class="w"> </span><span class="k">AND</span>
+<span class="w">    </span><span class="n">end_time</span><span class="w"> </span><span class="o">&gt;</span><span class="w"> </span><span class="s1">'2026-01-01 12:00'</span><span class="w"> </span><span class="k">AND</span>
+<span class="w">    </span><span class="n">start_time</span><span class="w"> </span><span class="o">&lt;</span><span class="w"> </span><span class="s1">'2026-01-01 13:00'</span><span class="p">;</span>
+</code></pre>
+<ul>
+<li>to read objects matching a condition, take a shared predicate lock on it; wait if another transaction holds an exclusive lock on any matching object</li>
+<li>to insert, update or delete, first check whether the old or new value matches any existing predicate lock; if another transaction holds a matching one, wait until it commits or aborts</li>
+<li>Key idea: it applies even to objects that do not exist yet but might be added (phantoms). With predicate locks, 2PL prevents all write skew and races and is serializable.</li>
+</ul>
+<p><strong>Index-range locks</strong></p>
+<ul>
+<li>Predicate locks perform badly: many active locks make matching slow. Most databases with 2PL use <strong>index-range locking</strong> (<strong>next-key locking</strong>), a simplified approximation.</li>
+<li>It is safe to make the predicate match a larger set:
+<ul>
+<li>lock bookings for room 123 at any time, or all rooms between noon and 1 p.m.</li>
+<li>any write matching the original also matches the approximation.</li>
+</ul>
+</li>
+<li>With an index on <code>room_id</code>, attach a shared lock to that index entry (room 123 was searched)
+<ul>
+<li>With a time-based index, attach a shared lock to a range of values (noon to 1 p.m. on that date)</li>
+<li>Another transaction inserting, updating or deleting an overlapping booking must update the same part of the index, meet the lock and wait.</li>
+</ul>
+</li>
+<li>Less precise than predicate locks (may lock more than necessary) but much cheaper. Without a suitable index, fall back to a shared lock on the whole table: safe but stops all writers.</li>
+</ul>
+<p><img src="/book-digest/designing-data-intensive-applications/img/ddia-08-2pl.svg" alt="Two-phase locking" loading="lazy" /></p>
+<h3 id="serializable-snapshot-isolation-ssi">Serializable snapshot isolation (SSI)</h3>
+<ul>
+<li>A bleak picture:
+<ul>
+<li>serializable implementations that perform badly (2PL) or do not scale (serial execution), versus fast weak levels prone to races</li>
+<li>Are they fundamentally at odds? Apparently not: <strong>serializable snapshot isolation (SSI)</strong> gives full serializability with only a small penalty over snapshot isolation</li>
+<li>First described in 2008.</li>
+</ul>
+</li>
+<li>Used in single-node databases (PostgreSQL's serializable, SQL Server's In-Memory OLTP/Hekaton, HyPer), distributed databases (CockroachDB, FoundationDB) and embedded engines such as BadgerDB.</li>
+</ul>
+<p><strong>Pessimistic versus optimistic concurrency control</strong></p>
+<ul>
+<li>2PL is <strong>pessimistic</strong>: if anything might go wrong (a lock held by another transaction), wait until safe, like mutual exclusion in multithreaded code
+<ul>
+<li>Serial execution is pessimistic to the extreme (an exclusive lock on the whole database or shard), compensated by making each transaction very fast.</li>
+</ul>
+</li>
+<li>SSI is <strong>optimistic</strong>:
+<ul>
+<li>instead of blocking when something dangerous might happen, transactions continue in the hope all is fine</li>
+<li>At commit the database checks whether isolation was violated; if so the transaction aborts and retries</li>
+<li>Only transactions that ran serializably commit.</li>
+</ul>
+</li>
+<li>Optimistic control is old and debated. It performs badly under high contention (many transactions on the same objects, so many aborts)
+<ul>
+<li>near maximum throughput the extra load from retries can make it worse.</li>
+</ul>
+</li>
+<li>But with spare capacity and not too much contention, optimistic techniques tend to beat pessimistic ones
+<ul>
+<li>Contention drops with <strong>commutative atomic operations</strong>: concurrent counter increments can all be applied regardless of order (as long as the counter is not read in the same transaction).</li>
+</ul>
+</li>
+<li>SSI sits on snapshot isolation (all reads from a consistent snapshot) and adds an algorithm to detect <strong>serialization conflicts</strong> among reads and writes and decide which transactions to abort.</li>
+</ul>
+<p><strong>Decisions based on an outdated premise</strong></p>
+<ul>
+<li>The write skew pattern:
+<ul>
+<li>a transaction reads data, examines the result and acts (writes) on it</li>
+<li>Under snapshot isolation the result may be out of date by commit time because the data changed</li>
+<li>The action rests on a <strong>premise</strong> (such as &quot;two doctors are on call&quot;) that may no longer hold.</li>
+</ul>
+</li>
+<li>The database cannot know how the application uses a query's result, so it must assume any change in the result (the premise) may invalidate the transaction's writes: a possible causal dependency between the queries and the writes
+<ul>
+<li>To be serializable it must detect transactions that may have acted on an outdated premise and abort them</li>
+<li>Two cases:</li>
+<li>reads of a stale MVCC object version (an uncommitted write occurred before the read)</li>
+<li>writes that affect prior reads (the write occurs after the read)</li>
+</ul>
+</li>
+</ul>
+<p><strong>Detection of stale MVCC reads</strong></p>
+<ul>
+<li>Under MVCC a snapshot ignores writes from transactions not yet committed when it was taken
+<ul>
+<li>Figure 8-10: transaction 43 sees Aaliyah <code>on_call = true</code> because transaction 42, which changed it, is uncommitted</li>
+<li>By the time 43 wants to commit, 42 has committed, so the ignored write now applies and 43's premise is false.</li>
+</ul>
+</li>
+<li>Fix: the database tracks when a transaction ignores another's writes under MVCC visibility rules, and at commit checks whether any ignored write has since committed; if so, abort.</li>
+<li>Why wait until commit instead of aborting at the stale read? A read-only transaction needs no abort (no write skew risk)
+<ul>
+<li>the database does not yet know whether the transaction will write</li>
+<li>and 42 may yet abort or still be uncommitted, so the read may prove not stale. Avoiding needless aborts keeps snapshot isolation's long-running reads.</li>
+</ul>
+</li>
+</ul>
+<p><strong>Detection of writes that affect prior reads</strong></p>
+<ul>
+<li>Figure 8-11:
+<ul>
+<li>transactions 42 and 43 both search for on-call doctors in shift 1234</li>
+<li>With an index on <code>shift_id</code> the database records at index entry 1234 that both read it (table-level if no index)</li>
+<li>The record is needed only until the transaction and all concurrent ones finish.</li>
+</ul>
+</li>
+<li>Like index-range locks in 2PL but <strong>SSI locks do not block</strong>
+<ul>
+<li>When a transaction writes, it checks the indexes for recent readers of the affected data and notifies them that their read may be outdated: a <strong>tripwire</strong>.</li>
+</ul>
+</li>
+<li>In the figure 43 notifies 42 and vice versa
+<ul>
+<li>42 commits first and succeeds (43 has not committed, so its write has not yet taken effect)</li>
+<li>When 43 wants to commit, 42's conflicting write is already committed, so 43 aborts.</li>
+</ul>
+</li>
+</ul>
+<p><strong>Performance of SSI</strong></p>
+<ul>
+<li>Granularity trade-off:
+<ul>
+<li>detailed tracking aborts only what is necessary but costs bookkeeping</li>
+<li>coarse tracking is faster but aborts more than needed. PostgreSQL uses the theory that sometimes a read of overwritten data is still serializable to cut needless aborts.</li>
+</ul>
+</li>
+<li>Versus 2PL:
+<ul>
+<li>no transaction blocks waiting for another's locks</li>
+<li>writers do not block readers and vice versa, so query latency is more predictable, and read-only queries run on a snapshot with no locks, appealing for read-heavy workloads.</li>
+</ul>
+</li>
+<li>Versus serial execution: not limited to one core: FoundationDB distributes conflict detection across machines for very high throughput, and transactions can span shards while staying serializable.</li>
+<li>Versus plain snapshot isolation:
+<ul>
+<li>checking costs something</li>
+<li>whether it is worth it is debated (some say no; others say performance is now so good that weaker snapshot isolation is unnecessary).</li>
+</ul>
+</li>
+<li>The abort rate matters: read-write transactions that run long are likely to conflict, so SSI wants them fairly short (long read-only is fine), but it is less sensitive to slow transactions than 2PL or serial execution.</li>
+</ul>
+<p><img src="/book-digest/designing-data-intensive-applications/img/ddia-08-ssi.svg" alt="Figures 8-10 and 8-11: SSI detects outdated premises" loading="lazy" /></p>
+<h2 id="8-8-distributed-transactions">8.8 Distributed transactions</h2>
+<ul>
+<li>A single-node transaction has one machine running the logic and concurrency control
+<ul>
+<li>with single-leader replication execution happens on the leader and followers apply the log of committed writes.</li>
+</ul>
+</li>
+<li>A <strong>distributed transaction</strong> involves several nodes: for example multiple shards of a sharded database, or a global secondary index whose entry sits on a different node from the primary data (chapter 7).</li>
+<li>Concurrency control for them is broadly similar: serial execution on shards, 2PL works distributed, and SSI has distributed checkers. The new challenge is <strong>atomicity</strong>.</li>
+<li>On one node, the storage engine makes the transaction's writes durable (typically in a WAL) and then appends a <strong>commit record</strong>
+<ul>
+<li>after a crash recovery reads the log: if the commit record reached disk the transaction is committed, otherwise rolled back
+<ul>
+<li>So on one node commit depends on write order: data first, then the commit record</li>
+<li>The deciding moment is when the disk finishes writing the commit record</li>
+</ul>
+</li>
+<li>a single device makes the commit atomic.</li>
+</ul>
+</li>
+<li>With several nodes it is not enough to send commit to each independently (Figure 8-12). It may succeed on some and fail on others because:
+<ul>
+<li>some nodes detect a constraint violation or conflict and must abort while others commit</li>
+<li>some commit requests are lost and time out while others arrive</li>
+<li>some nodes crash before the commit record is fully written and roll back on recovery, others commit</li>
+</ul>
+</li>
+<li>Once committed on one node it cannot be retracted:
+<ul>
+<li>under read committed or stronger it is visible to others. In Figure 8-12 user 1 sees its commit failed on database 1 but user 2 has already read the transaction's data on database 2</li>
+<li>if the transaction were later aborted, user 2's transaction would need reverting too.</li>
+</ul>
+</li>
+<li>Better: ensure all nodes commit or all abort, never a mixture: the <strong>atomic commitment problem</strong>.</li>
+</ul>
+<p><img src="/book-digest/designing-data-intensive-applications/img/ddia-08-atomic-commit.svg" alt="Figure 8-12: commit succeeds on some nodes and fails on others" loading="lazy" /></p>
+<h3 id="two-phase-commit-2pc">Two-phase commit (2PC)</h3>
+<ul>
+<li>A classic algorithm for atomic commit across nodes, used inside some databases and exposed to applications as <strong>XA transactions</strong> (supported by the Java Transaction API) or WS-AtomicTransaction for SOAP.</li>
+<li>Commit is split into two phases (Figure 8-13), run by a <strong>coordinator</strong> (<strong>transaction manager</strong>): often a library inside the application process (for example in a Java EE container) but possibly a separate process or service (Narayana, JOTM, BTM, MSDTC)
+<ul>
+<li>The database nodes are <strong>participants</strong>.</li>
+</ul>
+</li>
+<li>Flow: the application reads and writes on several nodes as usual. To commit, the coordinator sends a <strong>prepare</strong> request (phase 1) asking each participant whether it can commit:
+<ul>
+<li>if all reply yes, the coordinator sends <strong>commit</strong> in phase 2 and the commit takes place</li>
+<li>if any replies no, the coordinator sends <strong>abort</strong> to all</li>
+</ul>
+</li>
+<li>Marriage analogy: the officiant asks each partner &quot;do you?&quot;, gets two &quot;I do&quot;s, pronounces them married and tells the guests; if either says no, the ceremony is aborted.</li>
+</ul>
+<p><img src="/book-digest/designing-data-intensive-applications/img/ddia-08-2pc.svg" alt="Figure 8-13: a successful 2PC" loading="lazy" /></p>
+<p><strong>A system of promises</strong></p>
+<ul>
+<li>Why is 2PC atomic when one-phase commit is not, given prepare and commit requests can be lost too? Detail:
+<ol>
+<li>the application asks the coordinator for a globally unique transaction ID</li>
+<li>it starts a single-node transaction on each participant with that ID attached; if anything fails here, the coordinator or any participant can abort</li>
+<li>to commit, the coordinator sends prepare tagged with the ID; if any request fails or times out, it sends abort to all</li>
+<li>on prepare, a participant must make sure it can <strong>definitely commit under all circumstances</strong>: write all transaction data to disk (a crash, power failure or full disk is not an acceptable excuse later) and check conflicts and constraints. By replying yes it <strong>promises</strong> to commit without error if asked: it gives up the right to abort, without committing yet.</li>
+<li>when all prepare answers are in, the coordinator decides (commit only if every participant voted yes) and writes the decision to its transaction log on disk so it survives a crash: the <strong>commit point</strong></li>
+<li>then it sends commit or abort to all; if that fails or times out it <strong>retries forever</strong>. The decision is irrevocable. A participant that crashed commits on recovery: having voted yes, it cannot refuse.</li>
+</ol>
+</li>
+<li>So there are two <strong>points of no return</strong>:
+<ul>
+<li>a participant's yes vote (it will definitely be able to commit later, though the coordinator may still abort) and the coordinator's decision (irrevocable)</li>
+<li>These promises give atomicity</li>
+<li>(Single-node commit lumps both into writing one commit record.)</li>
+</ul>
+</li>
+<li>In the analogy: after &quot;I do&quot; you cannot retract it; if you faint, you learn the outcome later by asking the officiant or from the retried commit request.</li>
+</ul>
+<p><strong>Coordinator failure</strong></p>
+<ul>
+<li>Participant or network failure is handled: a failed or timed-out prepare means abort; failed commit or abort is retried indefinitely. Coordinator failure is trickier.</li>
+<li>If the coordinator fails before sending prepare, a participant can safely abort
+<ul>
+<li>Once a participant has voted yes it cannot abort unilaterally: it must hear from the coordinator</li>
+<li>If the coordinator crashes or the network fails then, it can only wait</li>
+<li>Its transaction is <strong>in doubt</strong> (uncertain).</li>
+</ul>
+</li>
+<li>Figure 8-14:
+<ul>
+<li>the coordinator decided to commit and database 2 got the commit, but the coordinator crashed before telling database 1, which does not know the outcome</li>
+<li>A timeout does not help: unilateral abort would be inconsistent with database 2, and unilateral commit is unsafe because another participant may have aborted</li>
+<li>Participants could talk to each other to learn the votes, but that is not part of 2PC.</li>
+</ul>
+</li>
+<li>The only way out is waiting for the coordinator to recover, which is why it must write its decision to a disk log before sending requests: on recovery it reads the log
+<ul>
+<li>transactions without a commit record are aborted. So 2PC's commit point is a plain single-node atomic commit on the coordinator.</li>
+</ul>
+</li>
+<li>If the coordinator's disk fails and the log is lost, there is no automatic recovery: an administrator must manually commit or abort the in-doubt transactions
+<ul>
+<li>If only the latest part of the log is lost, the recovering coordinator may think committed transactions are not yet committed and try to abort them, breaking atomicity.</li>
+</ul>
+</li>
+</ul>
+<p><img src="/book-digest/designing-data-intensive-applications/img/ddia-08-coordinator-failure.svg" alt="Figure 8-14: coordinator crash leaves a participant in doubt" loading="lazy" /></p>
+<p><strong>Three-phase commit</strong></p>
+<ul>
+<li>2PC is a <strong>blocking</strong> atomic commit protocol: it can get stuck waiting for the coordinator. Nonblocking protocols exist but are not straightforward in practice.</li>
+<li><strong>Three-phase commit (3PC)</strong>
+<ul>
+<li>was proposed, but it assumes a network with bounded delay and nodes with bounded response times</li>
+<li>with unbounded delays and process pauses (chapter 9) it cannot guarantee atomicity.</li>
+</ul>
+</li>
+<li>Better in practice: replace the single-node coordinator with a fault-tolerant consensus protocol (chapter 10).</li>
+</ul>
+<h3 id="distributed-transactions-across-different-systems">Distributed transactions across different systems</h3>
+<ul>
+<li>Mixed reputation:
+<ul>
+<li>they provide an important safety guarantee hard to get otherwise, but are criticised for operational problems, killing performance and promising more than they deliver</li>
+<li>Many cloud services avoid them</li>
+<li>Much of the cost is the extra <code>fsync</code>s for crash recovery and the extra network round trips.</li>
+</ul>
+</li>
+<li>Two different things are conflated:
+<ul>
+<li><strong>database-internal</strong>
+<ul>
+<li>distributed transactions: a distributed database (replication and sharding by default) supporting transactions among its own nodes, all running the same software (YugabyteDB, TiDB, FoundationDB, Spanner, VoltDB, Cassandra, MySQL Cluster NDB)</li>
+<li>They need not be compatible with any other system, so they can use any protocol and optimisations and can work well.</li>
+</ul>
+</li>
+<li><strong>heterogeneous</strong>
+<ul>
+<li>distributed transactions: participants are two or more technologies, such as two vendors' databases or non-database systems like message brokers</li>
+<li>Atomic commit must work though the systems differ underneath: much harder.</li>
+</ul>
+</li>
+</ul>
+</li>
+</ul>
+<p><strong>Exactly-once message processing</strong></p>
+<ul>
+<li>Heterogeneous transactions let you integrate diverse systems: acknowledge a message from a queue <strong>if and only if</strong> the database transaction processing it committed, by committing the acknowledgement and the database writes in one transaction, even when broker and database are unrelated technologies on different machines.</li>
+<li>If delivery or the database transaction fails, both abort and the broker can safely redeliver
+<ul>
+<li>So the message is processed effectively <strong>exactly once</strong> even with retries (the abort discards partial side effects).</li>
+</ul>
+</li>
+<li>It needs every affected system to use the same atomic commit protocol
+<ul>
+<li>If a side effect is sending an email and the mail server has no 2PC, a retry could send it twice</li>
+<li>If all side effects roll back on abort, retries are safe.</li>
+</ul>
+</li>
+</ul>
+<p><strong>XA transactions</strong></p>
+<ul>
+<li><strong>X/Open XA</strong> (eXtended Architecture), 1991: a standard for 2PC across heterogeneous technologies, widely implemented: PostgreSQL, MySQL, Db2, SQL Server, Oracle and brokers ActiveMQ, HornetQ, MSMQ, IBM MQ.</li>
+<li>It is not a network protocol, only a C API to a transaction coordinator, with bindings in other languages
+<ul>
+<li>In Java EE it is the Java Transaction API (JTA), supported by JDBC database drivers and JMS broker drivers.</li>
+</ul>
+</li>
+<li>The application uses a driver or client library
+<ul>
+<li>an XA-capable driver calls the XA API to learn whether an operation is part of a distributed transaction and sends the needed information, and exposes callbacks so the coordinator can ask participants to prepare, commit or abort.</li>
+</ul>
+</li>
+<li>The coordinator implements the XA API. The standard does not say how
+<ul>
+<li>in practice it is often a library loaded in the application's process (not a separate service), tracking participants, collecting prepare responses via driver callbacks, and keeping the commit or abort decision in a log on the application server's local disk.</li>
+</ul>
+</li>
+<li>If the application process or its machine dies, the coordinator goes too, leaving participants with prepared but uncommitted transactions in doubt
+<ul>
+<li>The coordinator's log is on the app server's disk, so that server must restart and read the log before using the driver's XA callbacks to commit or abort</li>
+<li>The database cannot contact the coordinator directly; all communication goes via the client library.</li>
+</ul>
+</li>
+</ul>
+<p><strong>Holding locks while in doubt</strong></p>
+<ul>
+<li>Why care? Locks
+<ul>
+<li>Transactions take row-level exclusive locks on modified rows (to prevent dirty writes), and with 2PL serializable also shared locks on rows read</li>
+<li>The database cannot release them until commit or abort, so under 2PC a transaction holds its locks the whole time it is in doubt.</li>
+</ul>
+</li>
+<li>If the coordinator takes 20 minutes to restart, locks are held 20 minutes
+<ul>
+<li>if its log is lost they are held forever, or until an administrator resolves it
+<ul>
+<li>Others cannot modify the rows (depending on isolation, even read them), so large parts of the application can become unavailable.</li>
+</ul>
+</li>
+</ul>
+</li>
+</ul>
+<p><strong>Recovering from coordinator failure</strong></p>
+<ul>
+<li>In theory a restarted coordinator recovers from its log
+<ul>
+<li>In practice <strong>orphaned</strong> in-doubt transactions occur (the log lost or corrupted by a bug) and cannot resolve automatically, sitting in the database holding locks</li>
+<li>Rebooting databases does not help: a correct 2PC keeps an in-doubt transaction's locks across restarts or it would risk breaking atomicity.</li>
+</ul>
+</li>
+<li>The only way out: an administrator examines each in-doubt transaction's participants, finds whether any has already committed or aborted, and applies the same outcome to the rest: much manual effort, probably during a serious outage under stress.</li>
+<li>Many XA implementations have an escape hatch, <strong>heuristic decisions</strong>: a participant unilaterally commits or aborts an in-doubt transaction
+<ul>
+<li>&quot;Heuristic&quot; is a euphemism for &quot;probably breaking atomicity&quot;: only for catastrophes, not regular use.</li>
+</ul>
+</li>
+</ul>
+<p><strong>Problems with XA transactions</strong></p>
+<ul>
+<li>A single-node coordinator is a single point of failure, and putting it inside the application server makes its local-disk logs as important as the databases themselves.</li>
+<li>Replicating the coordinator would not fix the fundamental XA flaw: the coordinator and participants cannot talk directly, only through application code and database drivers, so the application code stays a single point of failure
+<ul>
+<li>Fixing it would mean making application code replicated or restartable, similar to durable execution (chapter 5)</li>
+<li>no tools do this.</li>
+</ul>
+</li>
+<li>XA is a lowest common denominator: it cannot detect deadlocks across systems (that needs a standard protocol to exchange lock-wait information) and it does not work with SSI (that needs a protocol to identify conflicts across systems).</li>
+<li>Still, keeping heterogeneous data systems consistent is a real and important problem, so another solution is needed (next section and chapter 12).</li>
+</ul>
+<h3 id="database-internal-distributed-transactions">Database-internal distributed transactions</h3>
+<ul>
+<li>Distributed transactions internal to one database are a defining feature of NewSQL systems: CockroachDB, TiDB, Spanner, FoundationDB, YugabyteDB; Kafka also supports internal ones.</li>
+<li>Many use 2PC for multi-shard writes without XA's problems, because they need not interface with other technologies and can use better protocols. XA's biggest problems are fixed by:
+<ul>
+<li>replicating the coordinator, with automatic failover</li>
+<li>letting the coordinator and shards talk directly, without application code in between</li>
+<li>replicating the shards, reducing aborts caused by a shard fault</li>
+<li>coupling atomic commit with a distributed concurrency control protocol supporting deadlock detection and consistent reads across shards</li>
+</ul>
+</li>
+<li>Consensus algorithms commonly replicate the coordinator and shards (chapter 10), failing over automatically without humans while keeping strong consistency
+<ul>
+<li>Isolation depends on the system</li>
+<li>snapshot isolation and SSI are both possible across shards.</li>
+</ul>
+</li>
+</ul>
+<h3 id="exactly-once-message-processing-revisited">Exactly-once message processing revisited</h3>
+<ul>
+<li>You do not actually need distributed transactions for exactly-once. Alternative needing only database transactions:
+<ol>
+<li>every message has a unique ID, and a table records processed IDs</li>
+<li>when you start a message, begin a database transaction and check the ID; if present, it was already processed: acknowledge to the broker and drop it</li>
+<li>if absent, insert the ID, process the message (more writes in the same transaction) and commit</li>
+<li>after the commit succeeds, acknowledge to the broker</li>
+<li>after acknowledgement, delete the ID in a separate transaction</li>
+</ol>
+</li>
+<li>Crashes:
+<ul>
+<li>before commit, the transaction aborts and the broker retries</li>
+<li>After commit but before acknowledgement, the retry sees the ID and drops it</li>
+<li>After acknowledgement but before deleting the ID, a stale ID remains, harmless except for a little storage</li>
+<li>If a retry races an uncommitted transaction (the processor lost contact with the database), a uniqueness constraint on the ID table stops two concurrent inserts of the same ID.</li>
+</ul>
+</li>
+<li>So exactly-once needs only transactions inside the database
+<ul>
+<li>recording the ID makes processing <strong>idempotent</strong>, safe to retry without repeating side effects. Kafka Streams does similarly for exactly-once semantics (chapter 12).</li>
+</ul>
+</li>
+<li>Database-internal distributed transactions are still useful for scaling this pattern: message IDs on one shard, the main data on others, with atomic commit across them.</li>
+</ul>
+<p><img src="/book-digest/designing-data-intensive-applications/img/ddia-08-exactly-once.svg" alt="Exactly-once with a processed-ID table" loading="lazy" /></p>
+<h2 id="summary-points">Summary points</h2>
+<ul>
+<li>Transactions are an abstraction layer letting an application pretend certain concurrency problems and faults do not exist: a large class of errors becomes a simple abort and retry
+<ul>
+<li>An app with very simple access (reading and writing one record) may manage without; for complex access patterns transactions greatly reduce the error cases to think about</li>
+<li>Without them (crashes, network interruptions, power outages, full disks, unexpected concurrency), data can become inconsistent: denormalised data goes out of sync, and complex interactions are hard to reason about.</li>
+</ul>
+</li>
+<li>Isolation levels and the anomalies they allow (Table 8-1):</li>
+</ul>
+<table>
+<thead>
+<tr>
+<th>Isolation level</th>
+<th>Dirty reads</th>
+<th>Read skew</th>
+<th>Phantom reads</th>
+<th>Lost updates</th>
+<th>Write skew</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Read uncommitted</td>
+<td>possible</td>
+<td>possible</td>
+<td>possible</td>
+<td>possible</td>
+<td>possible</td>
+</tr>
+<tr>
+<td>Read committed</td>
+<td>prevented</td>
+<td>possible</td>
+<td>possible</td>
+<td>possible</td>
+<td>possible</td>
+</tr>
+<tr>
+<td>Snapshot isolation</td>
+<td>prevented</td>
+<td>prevented</td>
+<td>prevented</td>
+<td>depends</td>
+<td>possible</td>
+</tr>
+<tr>
+<td>Serializable</td>
+<td>prevented</td>
+<td>prevented</td>
+<td>prevented</td>
+<td>prevented</td>
+<td>prevented</td>
+</tr>
+</tbody>
+</table>
+<ul>
+<li>Anomalies:
+<ul>
+<li><strong>dirty reads:</strong> one client reads another's uncommitted writes; prevented by read committed and stronger</li>
+<li><strong>dirty writes:</strong> one client overwrites uncommitted data of another; prevented by almost all implementations (so not in the table)</li>
+<li><strong>read skew:</strong> different parts of the database seen at different times (some cases are nonrepeatable reads); prevented by snapshot isolation, usually with MVCC</li>
+<li><strong>phantom reads:</strong> a write changes the result of another transaction's search; snapshot isolation prevents straightforward ones, but phantoms in write skew need index-range locks</li>
+<li><strong>lost updates:</strong> two clients' read-modify-write cycles; one overwrites the other; some snapshot isolation implementations prevent it automatically, others need <code>SELECT FOR UPDATE</code></li>
+<li><strong>write skew:</strong> read something, decide, write, but the premise is false by then; only serializable isolation prevents it</li>
+</ul>
+</li>
+<li>Weak levels leave you to handle other anomalies manually (explicit locking). Three ways to implement serializability:
+<ul>
+<li><strong>serial execution:</strong> if each transaction is very fast (stored procedures) and throughput fits one core or shards cleanly, simple and effective</li>
+<li><strong>two-phase locking:</strong> the standard for decades, avoided by many apps for poor performance</li>
+<li><strong>SSI:</strong> comparatively new, optimistic: proceed without blocking, check at commit, abort if not serializable</li>
+</ul>
+</li>
+<li>Distributed atomicity:
+<ul>
+<li>2PC</li>
+<li>Within one database it can work quite well; across heterogeneous technologies (XA) it is problematic: sensitive to coordinator and application failure and poor with concurrency control</li>
+<li>Idempotence can give exactly-once without atomic commit across technologies (more in later chapters)</li>
+<li>Transactions are valuable whatever the data model.</li>
+</ul>
+</li>
+</ul>
+<p><img src="/book-digest/designing-data-intensive-applications/img/ddia-08-anomalies.svg" alt="Isolation levels and the anomalies they allow" loading="lazy" /></p>
+<details class="callout c-note"><summary>Terms to carry forward</summary><div class="callout-body">
+<ul>
+<li><strong>Transaction, commit, abort, rollback, ACID, BASE, atomicity, invariant, isolation, durability, fsync.</strong></li>
+<li><strong>Dirty read, dirty write, read committed, snapshot isolation, repeatable read, MVCC, txid, visibility rules, read skew.</strong></li>
+<li><strong>Lost update, atomic write, explicit lock, <code>SELECT FOR UPDATE</code>, compare-and-set, optimistic locking, write skew, phantom, materialising conflicts.</strong></li>
+<li><strong>Serializability, serial execution, stored procedure, 2PL, shared and exclusive lock, predicate lock, index-range lock, SSI, pessimistic and optimistic concurrency control.</strong></li>
+<li><strong>Distributed transaction, atomic commitment, 2PC, coordinator, participant, in doubt, commit point, XA, heuristic decision, exactly-once, idempotence.</strong></li>
+</ul>
+</div></details>
+<h2 id="q-a">Q&amp;A</h2>
+<h2 id="source">Source</h2>
+<ul>
+<li>Martin Kleppmann and Chris Riccomini, <em>Designing Data-Intensive Applications</em>, 2nd edition, O'Reilly Media, 2026, chapter 8, <a href="https://www.oreilly.com/library/view/designing-data-intensive-applications/9781098119058/ch08.html" target="_blank" rel="noopener noreferrer">https://www.oreilly.com/library/view/designing-data-intensive-applications/9781098119058/ch08.html</a></li>
+<li>Opening quote: James Corbett et al., &quot;Spanner: Google's Globally-Distributed Database&quot; (2012).</li>
+<li>ACID was coined in 1983 by Theo Härder and Andreas Reuter, and System R (IBM, 1975) is the first SQL database, as stated in the chapter
+<ul>
+<li>Its other references (about 87) are in the book and at <a href="https://github.com/ept/ddia2-references" target="_blank" rel="noopener noreferrer">https://github.com/ept/ddia2-references</a> .</li>
+</ul>
+</li>
+</ul>
+<h2 id="related">Related</h2>
+<ul>
+<li><a href="/book-digest/designing-data-intensive-applications/ddia-07-sharding/">DDIA 7: Sharding</a></li>
+<li><a href="/book-digest/designing-data-intensive-applications/ddia-09-the-trouble-with-distributed-systems/">DDIA 9: The Trouble with Distributed Systems</a></li>
+</ul>
+<nav class="pager"><a href="/book-digest/designing-data-intensive-applications/ddia-07-sharding/">&larr; DDIA 7: Sharding</a><a href="/book-digest/designing-data-intensive-applications/">Contents</a><a href="/book-digest/designing-data-intensive-applications/ddia-09-the-trouble-with-distributed-systems/">DDIA 9: The Trouble with Distributed Systems &rarr;</a></nav></main>
+<style>
+main img{cursor:zoom-in}
+#zb{position:fixed;inset:0;background:rgba(0,0,0,.92);z-index:9999;display:none;touch-action:none;overflow:hidden}
+#zb img{position:absolute;left:0;top:0;transform-origin:0 0;max-width:none;background:#fff;border-radius:6px;user-select:none;-webkit-user-drag:none;cursor:grab}
+#zx{position:fixed;top:10px;right:12px;z-index:10000;display:none;font:600 15px system-ui;color:#fff;background:rgba(255,255,255,.18);border:0;border-radius:20px;padding:8px 14px}
+</style>
+<div id="zb"></div><button id="zx" aria-label="Close">Close</button>
+<script>
+(function(){
+var zb=document.getElementById('zb'),zx=document.getElementById('zx'),im=null,s=1,x=0,y=0,mn=1,P={},d0=0,s0=1,last=0,moved=false;
+function ap(){im.style.transform='translate('+x+'px,'+y+'px) scale('+s+')';}
+function fit(){var W=zb.clientWidth,H=zb.clientHeight,w=im.naturalWidth||W,h=im.naturalHeight||H;mn=Math.min(W/w,H/h,1);im.style.width=w+'px';im.style.height=h+'px';s=mn;x=(W-w*s)/2;y=(H-h*s)/2;ap();}
+function clamp(){var W=zb.clientWidth,H=zb.clientHeight,w=im.naturalWidth*s,h=im.naturalHeight*s;x=w<=W?(W-w)/2:Math.min(0,Math.max(W-w,x));y=h<=H?(H-h)/2:Math.min(0,Math.max(H-h,y));}
+function zoomAt(cx,cy,ns){ns=Math.max(mn,Math.min(ns,mn*8));x=cx-(cx-x)*ns/s;y=cy-(cy-y)*ns/s;s=ns;clamp();ap();}
+function open(src,alt){im=new Image();im.alt=alt||'';im.draggable=false;zb.innerHTML='';zb.appendChild(im);zb.style.display='block';zx.style.display='block';document.body.style.overflow='hidden';im.onload=fit;im.src=src;if(im.complete&&im.naturalWidth)fit();}
+function close(){zb.style.display='none';zx.style.display='none';zb.innerHTML='';document.body.style.overflow='';P={};}
+document.addEventListener('click',function(e){var t=e.target;if(t.tagName==='IMG'&&t.closest('main')&&zb.style.display!=='block'){e.preventDefault();open(t.currentSrc||t.src,t.alt);}});
+zx.addEventListener('click',close);
+document.addEventListener('keydown',function(e){if(e.key==='Escape')close();});
+zb.addEventListener('wheel',function(e){e.preventDefault();zoomAt(e.clientX,e.clientY,s*(e.deltaY<0?1.15:1/1.15));},{passive:false});
+zb.addEventListener('pointerdown',function(e){zb.setPointerCapture(e.pointerId);P[e.pointerId]={x:e.clientX,y:e.clientY};moved=false;var k=Object.keys(P);if(k.length===2){var a=P[k[0]],b=P[k[1]];d0=Math.hypot(a.x-b.x,a.y-b.y);s0=s;}});
+zb.addEventListener('pointermove',function(e){if(!P[e.pointerId])return;var k=Object.keys(P),o=P[e.pointerId];if(k.length===1){x+=e.clientX-o.x;y+=e.clientY-o.y;if(Math.abs(e.clientX-o.x)+Math.abs(e.clientY-o.y)>2)moved=true;P[e.pointerId]={x:e.clientX,y:e.clientY};clamp();ap();}else if(k.length===2){P[e.pointerId]={x:e.clientX,y:e.clientY};var a=P[k[0]],b=P[k[1]];moved=true;zoomAt((a.x+b.x)/2,(a.y+b.y)/2,s0*Math.hypot(a.x-b.x,a.y-b.y)/d0);}});
+function up(e){if(!P[e.pointerId])return;var wasOne=Object.keys(P).length===1;delete P[e.pointerId];if(wasOne&&!moved){var n=Date.now();if(n-last<300){zoomAt(e.clientX,e.clientY,s>mn*1.5?mn:mn*3);last=0;}else last=n;}}
+zb.addEventListener('pointerup',up);zb.addEventListener('pointercancel',function(e){delete P[e.pointerId];});
+})();
+</script>
+<script>
+(function(){
+var h=document.documentElement;
+if(!/(^|\s)k(\s|$)/.test(h.className))return;
+try{
+var main=document.querySelector('main');if(!main)return;
+var G=32,W=0,PH=0,pg=0,np=1,fs=1.25,KEY='kpg:'+location.pathname,tm=null;
+function ls(k,v){try{if(v===undefined)return localStorage.getItem(k);localStorage.setItem(k,v);}catch(e){}return null;}
+var s0=parseFloat(ls('kfs'));if(s0>0.8&&s0<2.6)fs=s0;
+var kp=document.createElement('div');kp.id='kp';
+while(main.firstChild)kp.appendChild(main.firstChild);
+main.appendChild(kp);
+var f=document.createElement('div');f.id='kf';
+f.innerHTML='<button id="kfm" type="button">A&minus;</button><button id="kfp" type="button">A+</button><button id="kpv" type="button">&lsaquo; Back</button><span id="kn">1 / 1</span><button id="knx" type="button">Next &rsaquo;</button><a href="?kindle=0">Exit</a>';
+document.body.appendChild(f);
+h.className+=' kp';
+var kn=document.getElementById('kn'),bp=document.getElementById('kpv'),bn=document.getElementById('knx');
+function lay(keep){
+  var fr=np>1?pg/(np-1):0;
+  document.body.style.height=window.innerHeight+'px';
+  document.body.style.fontSize=fs+'em';
+  var cs=getComputedStyle(main);
+  W=Math.floor(main.clientWidth-parseFloat(cs.paddingLeft)-parseFloat(cs.paddingRight));
+  PH=Math.floor(main.clientHeight-parseFloat(cs.paddingTop)-parseFloat(cs.paddingBottom));
+  if(W<100||PH<100)return;
+  kp.style.width=W+'px';kp.style.height=PH+'px';
+  kp.style.webkitColumnWidth=W+'px';kp.style.columnWidth=W+'px';
+  kp.style.webkitColumnGap=G+'px';kp.style.columnGap=G+'px';
+  var im=kp.getElementsByTagName('img');
+  for(var i=0;i<im.length;i++)im[i].style.maxHeight=(PH-12)+'px';
+  var r0=kp.getBoundingClientRect().left,le=kp.lastElementChild,rt=le?le.getBoundingClientRect().right-r0:0;
+  var w=Math.max(kp.scrollWidth,rt);
+  np=Math.max(1,Math.ceil((w+G-4)/(W+G)));
+  pg=keep===false?pg:Math.round(fr*(np-1));
+  pg=Math.max(0,Math.min(np-1,pg));
+}
+function show(){
+  var tx='translateX('+(-pg*(W+G))+'px)';
+  kp.style.webkitTransform=tx;kp.style.transform=tx;
+  kn.textContent=(pg+1)+' / '+np;
+  bp.disabled=pg<=0;bn.disabled=pg>=np-1;
+  main.scrollLeft=0;main.scrollTop=0;window.scrollTo(0,0);
+  ls(KEY,np>1?String(pg/(np-1)):'0');
+}
+function go(n){pg=Math.max(0,Math.min(np-1,n));show();}
+function sched(){clearTimeout(tm);tm=setTimeout(function(){lay(true);show();},60);}
+function toId(id){
+  var el=id&&document.getElementById(id);if(!el)return false;
+  var d=el.getBoundingClientRect().left-kp.getBoundingClientRect().left;
+  go(Math.floor((d+2)/(W+G)));return true;
+}
+function closest(n,sel){
+  var m=Element.prototype.matches||Element.prototype.webkitMatchesSelector||Element.prototype.msMatchesSelector;
+  while(n&&n.nodeType===1){if(m.call(n,sel))return n;n=n.parentNode;}
+  return null;
+}
+lay(false);
+var hid=location.hash?decodeURIComponent(location.hash.slice(1)):'';
+if(!(hid&&toId(hid))){
+  var sv=parseFloat(ls(KEY));
+  if(sv>=0&&sv<=1)pg=Math.round(sv*(np-1));
+  show();
+}
+document.addEventListener('click',function(e){
+  var n=e.target,a=closest(n,'a[href^="#"]');
+  if(a&&closest(a,'#kp')){e.preventDefault();toId(decodeURIComponent(a.getAttribute('href').slice(1)));return;}
+  if(closest(n,'a,button,summary,input,#kf,#zb,#zx,.top')||n.tagName==='IMG')return;
+  go(pg+(e.clientX/window.innerWidth<0.3?-1:1));
+});
+bp.addEventListener('click',function(){go(pg-1);});
+bn.addEventListener('click',function(){go(pg+1);});
+document.getElementById('kfm').addEventListener('click',function(){fs=Math.max(0.9,Math.round((fs-0.1)*10)/10);ls('kfs',String(fs));lay(true);show();});
+document.getElementById('kfp').addEventListener('click',function(){fs=Math.min(2.4,Math.round((fs+0.1)*10)/10);ls('kfs',String(fs));lay(true);show();});
+document.addEventListener('keydown',function(e){
+  var k=e.key;
+  if(k==='ArrowRight'||k==='PageDown'||k===' ')go(pg+1);
+  else if(k==='ArrowLeft'||k==='PageUp')go(pg-1);
+});
+main.addEventListener('scroll',function(){main.scrollLeft=0;main.scrollTop=0;});
+window.addEventListener('resize',sched);window.addEventListener('orientationchange',sched);window.addEventListener('load',sched);
+document.addEventListener('toggle',sched,true);
+kp.addEventListener('load',function(e){if(e.target&&e.target.tagName==='IMG')sched();},true);
+}catch(err){h.className=h.className.replace(/(^|\s)kp(\s|$)/,' ');}
+})();
+</script></body></html>

@@ -1,0 +1,1008 @@
+<!doctype html>
+<html lang="en-GB"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex,nofollow,noarchive,nosnippet">
+<meta name="referrer" content="no-referrer">
+<title>DDIA 4: Storage and Retrieval</title>
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/book-digest/style.css">
+<script>
+(function(){var d=document.documentElement,q=location.search,m=null;
+try{if(/[?&]kindle=1/.test(q)){localStorage.setItem('kmode','1');document.cookie='kmode=1;path=/book-digest;max-age=31536000';}
+else if(/[?&]kindle=0/.test(q)){localStorage.setItem('kmode','0');document.cookie='kmode=0;path=/book-digest;max-age=31536000';}}catch(e){}
+try{m=localStorage.getItem('kmode');}catch(e){}
+if(m===null){var c=document.cookie.match(/(?:^|; )kmode=(\d)/);if(c)m=c[1];}
+if(/[?&]kindle=1/.test(q))m='1';else if(/[?&]kindle=0/.test(q))m='0';
+if(m==='1'||(m!=='0'&&/Kindle|Silk|KF[A-Z]{2,}|Kobo/i.test(navigator.userAgent)))d.className+=' k';})();
+</script></head><body>
+<div class="top"><a class="btn" href="/book-digest/">&#9776; Index</a><a class="btn" href="/book-digest/designing-data-intensive-applications/">Contents</a><span class="ttl">Designing Data Intensive Applications</span><span class="sp"></span><a class="btn" href="/book-digest/designing-data-intensive-applications/ddia-03-data-models-and-query-languages/" aria-label="Previous">&lsaquo; Prev</a><a class="btn" href="/book-digest/designing-data-intensive-applications/ddia-05-encoding-and-evolution/" aria-label="Next">Next &rsaquo;</a><a class="btn" id="kt" href="?kindle=1" title="Page-turning view for e-readers">Kindle</a></div>
+<main>
+<h1 id="ddia-4-storage-and-retrieval">DDIA 4: Storage and Retrieval</h1>
+<p>Source: Martin Kleppmann and Chris Riccomini, <em>Designing Data-Intensive Applications</em>, 2nd edition (O'Reilly, 2026), chapter 4. Previous: <a href="/book-digest/designing-data-intensive-applications/ddia-03-data-models-and-query-languages/">DDIA 3: Data Models and Query Languages</a>. Next: <a href="/book-digest/designing-data-intensive-applications/ddia-05-encoding-and-evolution/">DDIA 5: Encoding and Evolution</a>.</p>
+<div class="callout c-abstract"><div class="callout-title">Takeaways</div><div class="callout-body">
+<ul>
+<li>A database must store data and return it later; the choice of storage engine, and its tuning, depends on understanding what it does underneath.</li>
+<li>OLTP engines come in two families: log-structured (SSTables and LSM-trees: sequential writes, immutable files, compaction) and update-in-place (B-trees: fixed pages, a write-ahead log). Rule of thumb: LSM for write-heavy, B-tree for reads; benchmark your own workload.</li>
+<li>Every index speeds reads and costs disk space and write speed, so you choose indexes from your query patterns.</li>
+<li>Analytics uses column-oriented storage with compression, sorted rows, and compiled or vectorised execution.</li>
+<li>Other indexes: multidimensional (R-trees), full-text (inverted indexes) and vector indexes (flat, IVF, HNSW) for semantic search.</li>
+</ul>
+</div></div>
+<h2 id="4-1-why-care-how-a-database-stores-data">4.1 Why care how a database stores data</h2>
+<ul>
+<li>At the most fundamental level a database stores data and gives it back. Chapter 3 covered the data model and query interface; this chapter takes the database's point of view.</li>
+<li>You will probably not write a storage engine, but you must choose one and configure it for your workload, so you need a rough idea of what it does.</li>
+<li>Big divide:
+<ul>
+<li>engines optimised for transactions (OLTP) versus analytics (see chapter 1)
+<ul>
+<li>The chapter covers log-structured engines (immutable data files) and update-in-place engines (B-trees), both used for key-value storage and secondary indexes</li>
+</ul>
+</li>
+<li>then analytics engines</li>
+<li>then advanced indexes.</li>
+</ul>
+</li>
+</ul>
+<h2 id="4-2-storage-and-indexing-for-oltp">4.2 Storage and indexing for OLTP</h2>
+<h3 id="the-world-s-simplest-database">The world's simplest database</h3>
+<ul>
+<li>Two bash functions implement a key-value store:</li>
+</ul>
+<pre class="hl"><code><span class="ch">#!/bin/bash</span>
+
+db_set<span class="w"> </span><span class="o">()</span><span class="w"> </span><span class="o">{</span>
+<span class="w">  </span><span class="nb">echo</span><span class="w"> </span><span class="s2">"</span><span class="nv">$1</span><span class="s2">,</span><span class="nv">$2</span><span class="s2">"</span><span class="w"> </span>&gt;&gt;<span class="w"> </span>database
+<span class="o">}</span>
+
+db_get<span class="w"> </span><span class="o">()</span><span class="w"> </span><span class="o">{</span>
+<span class="w">  </span>grep<span class="w"> </span><span class="s2">"^</span><span class="nv">$1</span><span class="s2">,"</span><span class="w"> </span>database<span class="w"> </span><span class="p">|</span><span class="w"> </span>sed<span class="w"> </span>-e<span class="w"> </span><span class="s2">"s/^</span><span class="nv">$1</span><span class="s2">,//"</span><span class="w"> </span><span class="p">|</span><span class="w"> </span>tail<span class="w"> </span>-n<span class="w"> </span><span class="m">1</span>
+<span class="o">}</span>
+</code></pre>
+<ul>
+<li><code>db_set key value</code> appends a line <code>key,value</code>; <code>db_get key</code> returns the most recent value (hence <code>tail -n 1</code>). The value may be a JSON document.</li>
+</ul>
+<pre class="hl"><code><span class="gp">$ </span>db_set<span class="w"> </span><span class="m">12</span><span class="w"> </span><span class="s1">'{"name":"London","attractions":["Big Ben","London Eye"]}'</span>
+<span class="gp">$ </span>db_set<span class="w"> </span><span class="m">42</span><span class="w"> </span><span class="s1">'{"name":"San Francisco","attractions":["Golden Gate Bridge"]}'</span>
+<span class="gp">$ </span>db_get<span class="w"> </span><span class="m">42</span>
+<span class="go">{"name":"San Francisco","attractions":["Golden Gate Bridge"]}</span>
+<span class="gp">$ </span>db_set<span class="w"> </span><span class="m">42</span><span class="w"> </span><span class="s1">'{"name":"San Francisco","attractions":["Exploratorium"]}'</span>
+<span class="gp">$ </span>db_get<span class="w"> </span><span class="m">42</span>
+<span class="go">{"name":"San Francisco","attractions":["Exploratorium"]}</span>
+<span class="gp">$ </span>cat<span class="w"> </span>database
+<span class="go">12,{"name":"London","attractions":["Big Ben","London Eye"]}</span>
+<span class="go">42,{"name":"San Francisco","attractions":["Golden Gate Bridge"]}</span>
+<span class="go">42,{"name":"San Francisco","attractions":["Exploratorium"]}</span>
+</code></pre>
+<ul>
+<li>Old values are not overwritten; the last occurrence of a key wins.</li>
+<li>Writes are fast because appending to a file is efficient
+<ul>
+<li>Many databases use a <strong>log</strong>: an append-only data file</li>
+<li>Real ones also handle concurrent writes, reclaim disk space so the log does not grow forever, and partially written records after a crash.</li>
+</ul>
+</li>
+<li>Here &quot;log&quot; means an append-only sequence of records on disk, not application log text; it may be binary and for internal use.</li>
+<li>Reads are terrible: each lookup scans the whole file, O(n); doubling the records doubles the time.</li>
+<li>Fix with an <strong>index</strong>:
+<ul>
+<li>an additional structure derived from the primary data (for example sorted by key)</li>
+<li>You can add and remove indexes without changing the database contents; they only affect query performance</li>
+<li>You may need several indexes to search the data several ways.</li>
+</ul>
+</li>
+<li>The trade-off:
+<ul>
+<li>well-chosen indexes speed reads, but each consumes disk space and slows writes (nothing beats appending to a file). So databases do not index everything by default</li>
+<li>you choose indexes from your typical queries.</li>
+</ul>
+</li>
+</ul>
+<h3 id="log-structured-storage">Log-structured storage</h3>
+<ul>
+<li>Keep the append-only file and speed reads with an in-memory hash map from every key to the byte offset of its latest value (Figure 4-1).</li>
+</ul>
+<p><img src="/book-digest/designing-data-intensive-applications/img/ddia-04-hash-log.svg" alt="Figure 4-1: hash map over an append-only log" loading="lazy" /></p>
+<ul>
+<li>On each append update the map; to read, look up the offset, seek, read. If that file region is in the filesystem cache, no disk I/O is needed.</li>
+<li>Problems:
+<ul>
+<li>old overwritten entries are never freed, so you can run out of disk</li>
+<li>the map is not persisted, so a restart must rescan the log, which is slow for much data</li>
+<li>the map must fit in memory; an on-disk hash map performs badly (random I/O, expensive growth, fiddly collision logic)</li>
+<li>range queries are inefficient: you cannot easily scan keys 10000 to 19999, only look up each key</li>
+</ul>
+</li>
+</ul>
+<h4 id="the-sstable-file-format">The SSTable file format</h4>
+<ul>
+<li>Hash tables are not often used for database indexes; sorting by key is more common. A <strong>Sorted String Table (SSTable)</strong> stores key-value pairs sorted by key, each key once (Figure 4-2).</li>
+<li>You need not keep all keys in memory:
+<ul>
+<li>group pairs into blocks of a few kilobytes and index only the first key of each block, a <strong>sparse</strong> index</li>
+<li>It lives in a separate part of the SSTable, for example an immutable B-tree or a trie.</li>
+</ul>
+</li>
+<li>Example: blocks start at <code>handbag</code> and <code>handsome</code>. Looking for <code>handiwork</code> (not in the index) it must lie between them, so seek to <code>handbag</code> and scan that block.</li>
+<li>Each block can be compressed, saving disk and I/O bandwidth for a bit more CPU.</li>
+</ul>
+<p><img src="/book-digest/designing-data-intensive-applications/img/ddia-04-sstable.svg" alt="Figure 4-2: SSTable with a sparse index" loading="lazy" /></p>
+<h4 id="constructing-and-merging-sstables">Constructing and merging SSTables</h4>
+<ul>
+<li>SSTables read well but are hard to write to:
+<ul>
+<li>you cannot append without breaking the sort order, and rewriting the file on each insert is too expensive</li>
+<li>The <strong>log-structured</strong> approach is a hybrid of an append-only log and a sorted file:</li>
+<li>a write goes into an in-memory ordered map such as a red-black tree, skip list or trie: the <strong>memtable</strong></li>
+<li>when the memtable exceeds a threshold (typically a few megabytes) write it out as a sorted SSTable, the newest <strong>segment</strong>, stored beside older ones, each with its own index
+<ul>
+<li>new writes go to a new memtable meanwhile</li>
+</ul>
+</li>
+<li>to read, check the memtable, then the newest segment, then older ones, until found or the oldest segment is reached</li>
+<li>in the background, <strong>merge and compact</strong> segments, discarding overwritten or deleted values</li>
+</ul>
+</li>
+<li>Merging works like mergesort (Figure 4-3):
+<ul>
+<li>read the input files side by side, copy the lowest key to the output, and if a key appears in several inputs keep only the newest value</li>
+<li>Output is a sorted segment with one value per key, using little memory.</li>
+</ul>
+</li>
+<li>Crash safety for the memtable:
+<ul>
+<li>a separate on-disk log, with every write appended immediately</li>
+<li>It is unsorted (its only job is to restore the memtable) and the matching part is discarded after each flush.</li>
+</ul>
+</li>
+<li><strong>Delete</strong> by appending a special record called a <strong>tombstone</strong>; merging uses it to drop older values of that key, and it can be dropped once merged into the oldest segment.</li>
+<li>This is essentially RocksDB, Cassandra, ScyllaDB and HBase, all inspired by Google's Bigtable paper (which introduced the terms SSTable and memtable)
+<ul>
+<li>Published in 1996 as the <strong>Log-Structured Merge-tree (LSM-tree)</strong>, building on log-structured filesystems</li>
+<li>such engines are called LSM storage engines.</li>
+</ul>
+</li>
+<li>A segment is written in one pass and then immutable
+<ul>
+<li>compaction runs in a background thread while reads continue on the input segments, then reads switch to the merged one and the inputs are deleted.</li>
+</ul>
+</li>
+<li>Segments can also live on object storage (SlateDB and Delta Lake do this).</li>
+<li>Immutability simplifies crash recovery:
+<ul>
+<li>delete an unfinished SSTable and start again. The write log may have incomplete records after a crash or full disk</li>
+<li>checksums detect and discard them (chapter 8).</li>
+</ul>
+</li>
+</ul>
+<p><img src="/book-digest/designing-data-intensive-applications/img/ddia-04-lsm.svg" alt="The LSM-tree" loading="lazy" /></p>
+<h4 id="bloom-filters">Bloom filters</h4>
+<ul>
+<li>Reading a key last updated long ago, or one that does not exist, means checking several segments
+<ul>
+<li>A <strong>Bloom filter</strong> in each segment gives a fast, approximate check whether a key is in that SSTable.</li>
+</ul>
+</li>
+<li>Figure 4-4:
+<ul>
+<li>a filter of 16 bits holding two keys</li>
+<li>Each key is hashed to several numbers used as bit indexes; those bits are set to 1</li>
+<li><code>handbag</code> hashes to (2, 9, 4), so bits 2, 9 and 4 are set</li>
+<li>The bitmap is stored in the SSTable beside the sparse index and is small compared with the rest.</li>
+</ul>
+</li>
+<li>To query, compute the same hashes and check the bits (fast bitwise CPU operations). <code>handheld</code> hashes to (6, 11, 2): bit 2 is 1 but the others are 0.</li>
+<li>If any bit is 0, the key is definitely absent. If all bits are 1, the key is likely present, but they may have been set by other keys: a <strong>false positive</strong>.</li>
+<li>False-positive probability depends on number of keys, bits per key and total bits
+<ul>
+<li>an online calculator helps. Rule of thumb: 10 bits per key gives a 1% false-positive rate, and every 5 extra bits per key cuts it tenfold.</li>
+</ul>
+</li>
+<li>False positives are harmless in LSM engines:
+<ul>
+<li>&quot;not present&quot; lets you skip the SSTable safely</li>
+<li>&quot;present&quot; means consult the sparse index and block, and if it was false you only wasted a little work.</li>
+</ul>
+</li>
+</ul>
+<p><img src="/book-digest/designing-data-intensive-applications/img/ddia-04-bloom.svg" alt="Figure 4-4: Bloom filter" loading="lazy" /></p>
+<h4 id="compaction-strategies">Compaction strategies</h4>
+<ul>
+<li>Which SSTables to compact and when is configurable in many LSM systems.</li>
+</ul>
+<table>
+<thead>
+<tr>
+<th>Strategy</th>
+<th>How it works</th>
+<th>Strengths</th>
+<th>Costs</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Size-tiered</td>
+<td>newer, smaller SSTables merge into older, larger ones (four 256 MB files might become one 898 MB file, less than 1,024 MB because of deletions, overwrites and time-to-live expiry)</td>
+<td>very high write throughput, since data is rewritten only a few times in large sequential merges</td>
+<td>old SSTables get very large; merging needs a lot of temporary disk space</td>
+</tr>
+<tr>
+<td>Leveled</td>
+<td>fixed-size SSTables in levels L0, L1, ...; L0 holds the newest; beyond L0 SSTables are key-range partitioned (L1 might have a to m and n to z); each level is bigger than the one before; when a level exceeds its limit, SSTables merge into the next level</td>
+<td>incremental, less disk, more efficient reads (fewer SSTables to check)</td>
+<td>more rewriting</td>
+</tr>
+</tbody>
+</table>
+<ul>
+<li>Rule of thumb:
+<ul>
+<li>size-tiered for mostly writes and few reads</li>
+<li>leveled when reads dominate, or when a few keys are written often and many rarely. Most implementations offer several strategies.</li>
+</ul>
+</li>
+</ul>
+<p><img src="/book-digest/designing-data-intensive-applications/img/ddia-04-compaction.svg" alt="Compaction strategies" loading="lazy" /></p>
+<div class="callout c-info"><div class="callout-title">Embedded storage engines</div><div class="callout-body">
+<ul>
+<li>Some databases run as a network service; <strong>embedded</strong> databases are libraries in your application's process, reading and writing local files through function calls. Examples: RocksDB, SQLite, LMDB, DuckDB, KùzuDB.</li>
+<li>Common in mobile apps for the local user's data. On a backend they fit when data fits one machine and there are few concurrent transactions, for example a multitenant system with small, fully separate tenants, one embedded database per tenant.</li>
+<li>The techniques in this chapter apply to both embedded and client/server databases (scaling across machines is chapters 6 and 7).</li>
+</ul>
+</div></div>
+<h3 id="b-trees">B-trees</h3>
+<ul>
+<li>The most widely used structure for reading and writing records by key
+<ul>
+<li>Introduced in 1970, called &quot;ubiquitous&quot; less than 10 years later, the standard index in almost all relational databases and many nonrelational ones.</li>
+</ul>
+</li>
+<li>Like SSTables, B-trees keep pairs sorted by key (good for lookups and range queries), but the design differs:
+<ul>
+<li>log-structured indexes use variable-size segments of several megabytes or more, written once, immutable</li>
+<li>B-trees use fixed-size <strong>blocks or pages</strong>, which may be overwritten in place; a page is traditionally 4 KiB, PostgreSQL uses 8 KiB and MySQL 16 KiB by default</li>
+</ul>
+</li>
+<li>A page has a page number, a pointer on disk; page number times page size is the byte offset in the file. Pages reference each other, forming a tree (Figure 4-5).</li>
+<li>One page is the root; every lookup starts there
+<ul>
+<li>A page holds several keys and references to child pages, each child covering a continuous key range, with the keys between references marking the boundaries</li>
+<li>(Strictly a B+ tree, but the book does not distinguish variants.)</li>
+</ul>
+</li>
+<li>Looking up 251: follow the reference between boundaries 200 and 300, then the sub-range page, down to a <strong>leaf page</strong> that holds each key's value inline or a reference to where the value is.</li>
+<li>The <strong>branching factor</strong> is the number of child references per page: six in the figure, typically several hundred in practice.</li>
+<li><strong>Update</strong>
+<ul>
+<li>an existing key: find its leaf page and overwrite it on disk. <strong>Add</strong> a key: find the page whose range contains it</li>
+<li>if there is no room, split into two half-full pages and update the parent (Figure 4-6).</li>
+<li>Example:
+<ul>
+<li>insert 334 into the full page for 333 to 345: split into 333 to 337 (including 334) and 337 to 345, with boundary 337 in the parent
+<ul>
+<li>If the parent is full it splits too, possibly up to the root</li>
+</ul>
+</li>
+<li>a split root gets a new root above it.</li>
+</ul>
+</li>
+<li>Deleting keys (which may require merging nodes) is more complex.</li>
+</ul>
+</li>
+<li>The tree stays balanced: n keys give depth O(log n). Most databases fit in three or four levels; a four-level tree of 4 KiB pages with branching factor 500 stores up to 250 TB.</li>
+</ul>
+<p><img src="/book-digest/designing-data-intensive-applications/img/ddia-04-btree.svg" alt="Figures 4-5 and 4-6: B-tree lookup and page split" loading="lazy" /></p>
+<h4 id="making-b-trees-reliable">Making B-trees reliable</h4>
+<ul>
+<li>The basic write overwrites a page in place, assuming its location does not change and references stay valid. LSM-trees never modify files in place.</li>
+<li>Overwriting several pages (a split) is dangerous:
+<ul>
+<li>a crash partway leaves a corrupted tree (for example an orphan page with no parent)</li>
+<li>If hardware cannot write a whole page atomically you can get a <strong>torn page</strong>.</li>
+</ul>
+</li>
+<li>Solution:
+<ul>
+<li>a <strong>write-ahead log (WAL)</strong>: an append-only file to which every modification must be written before applying it to the pages</li>
+<li>After a crash it restores the tree to a consistent state</li>
+<li>(Filesystems call this journaling.)</li>
+</ul>
+</li>
+<li>Pages are buffered in memory before being written; the WAL ensures nothing is lost. Once data is in the WAL and flushed to disk with the <code>fsync</code> system call, it is durable.</li>
+</ul>
+<h4 id="b-tree-variants">B-tree variants</h4>
+<ul>
+<li>Copy-on-write (for example LMDB):
+<ul>
+<li>write a modified page to a new location and create new parent versions pointing to it, instead of overwriting and keeping a WAL</li>
+<li>Also useful for concurrency control (see snapshot isolation in chapter 8).</li>
+</ul>
+</li>
+<li>Abbreviated keys: interior pages only need enough of a key to mark boundaries, so more keys per page, a higher branching factor and fewer levels.</li>
+<li>Lay out leaf pages in sequential order on disk to reduce seeks on range scans; hard to maintain as the tree grows.</li>
+<li>Extra pointers, for example sibling references between leaves, to scan in order without going back to the parent.</li>
+</ul>
+<p><img src="/book-digest/designing-data-intensive-applications/img/ddia-04-wal.svg" alt="B-tree crash safety with a WAL" loading="lazy" /></p>
+<h3 id="comparing-b-trees-and-lsm-trees">Comparing B-trees and LSM-trees</h3>
+<ul>
+<li>Rule of thumb:
+<ul>
+<li>LSM-trees suit write-heavy applications, B-trees are faster for reads</li>
+<li>But benchmarks are sensitive to workload details, so test with your own</li>
+<li>Engines can also blend both (for example several B-trees merged LSM-style).</li>
+</ul>
+</li>
+</ul>
+<p><strong>Read performance</strong></p>
+<ul>
+<li>B-tree: one page per level, a small number of levels, generally fast and predictable.</li>
+<li>LSM: checks several SSTables at different compaction stages; Bloom filters reduce disk I/O. Which is faster depends on the engine and workload.</li>
+<li>Range queries are simple on B-trees
+<ul>
+<li>On LSM they need to scan all segments in parallel and combine results, and Bloom filters do not help (you cannot hash every key in a range), so range queries cost more than point queries.</li>
+</ul>
+</li>
+<li>Heavy writes can cause latency spikes in a log-structured engine if the memtable fills before data is written out (compaction cannot keep up)
+<ul>
+<li>Many engines, including RocksDB, apply backpressure: suspend all reads and writes until the memtable is written.</li>
+</ul>
+</li>
+<li>Modern SSDs, especially NVMe SSDs on the PCIe bus, serve many parallel reads; both structures can give high read throughput if designed to use that parallelism.</li>
+</ul>
+<p><strong>Sequential versus random writes</strong></p>
+<ul>
+<li>A B-tree with keys scattered over the key space writes scattered pages (random writes). An LSM writes whole segment files (sequential writes), much bigger than a page.</li>
+<li>Disks generally have higher sequential than random write throughput, so an LSM can usually handle higher write throughput on the same hardware
+<ul>
+<li>The difference is big on spinning disks, smaller but real on SSDs.</li>
+</ul>
+</li>
+</ul>
+<div class="callout c-info"><div class="callout-title">Sequential versus random writes on SSDs</div><div class="callout-body">
+<ul>
+<li>HDD: a random write must mechanically move the head and wait for the platter, milliseconds. SSDs including NVMe have no mechanical limit and overtook HDDs for many uses.</li>
+<li>Still, SSDs favour sequential writes: flash is read or written one page (typically 4 KiB) at a time but <strong>erased</strong> one block (typically 512 KiB) at a time.</li>
+<li>Before erasing a block, the controller must move pages with valid data elsewhere: <strong>garbage collection (GC)</strong>.</li>
+<li>Sequential writes fill whole blocks that belong to one file; deleting the file lets the block be erased with no GC. Random writes mix valid and invalid pages in a block, so GC does more work, consuming write bandwidth the application cannot use and wearing the flash faster.</li>
+</ul>
+</div></div>
+<p><strong>Write amplification</strong></p>
+<ul>
+<li>One application write becomes several disk I/Os in any engine.
+<ul>
+<li>LSM:
+<ul>
+<li>written to the log, again when the memtable is flushed, and again at every compaction involving the pair</li>
+<li>(If values are much larger than keys, store values separately and compact only keys and references.)</li>
+</ul>
+</li>
+<li>B-tree: every piece of data at least twice, in the WAL and in the page; sometimes a whole page is written though a few bytes changed, to allow recovery.</li>
+</ul>
+</li>
+<li><strong>Write amplification</strong> = total bytes written to disk divided by the bytes an append-only log with no index would write (sometimes defined in I/O operations).</li>
+<li>In write-heavy applications the bottleneck may be disk bandwidth: the higher the amplification, the fewer writes per second.</li>
+<li>Which is lower depends on key and value lengths and the mix of overwrites and inserts
+<ul>
+<li>LSM-trees tend to have lower amplification for typical workloads, since they do not write whole pages and can compress SSTable chunks</li>
+<li>Lower amplification also wears SSDs more slowly.</li>
+</ul>
+</li>
+<li>Measure write throughput long enough: an empty LSM-tree has no compaction yet, so all bandwidth goes to new writes; as it grows, writes share bandwidth with compaction.</li>
+</ul>
+<p><strong>Disk space usage</strong></p>
+<ul>
+<li>B-trees fragment:
+<ul>
+<li>after many deletions the file holds unused pages that cannot easily be returned to the OS, since they are mid-file</li>
+<li>a background process such as PostgreSQL's vacuum moves pages around.</li>
+</ul>
+</li>
+<li>LSM fragmentation is less of a problem, because compaction rewrites files anyway and SSTables have no unused page space
+<ul>
+<li>Blocks compress better, often giving smaller files</li>
+<li>Overwritten data lingers until compaction, but this is low with leveled compaction; size-tiered uses more disk, especially temporarily.</li>
+</ul>
+</li>
+<li>Multiple copies matter when you must be sure data is deleted (data protection law): in most LSM engines a deleted record can persist in higher levels until the tombstone has propagated through every compaction level, which can take long
+<ul>
+<li>Specialist designs propagate deletions faster.</li>
+</ul>
+</li>
+<li>Immutable SSTables make snapshots (backups, test copies) easy: record which segment files exist and do not delete them; no copy needed. Harder in an overwritten B-tree.</li>
+</ul>
+<p><img src="/book-digest/designing-data-intensive-applications/img/ddia-04-compare.svg" alt="B-trees versus LSM-trees" loading="lazy" /></p>
+<h3 id="multicolumn-and-secondary-indexes">Multicolumn and secondary indexes</h3>
+<ul>
+<li>A <strong>primary key</strong> uniquely identifies a row, document or vertex; other records refer to it by that key, and the index resolves the reference.</li>
+<li><strong>Secondary indexes</strong> allow searching by other columns; create several per table with <code>CREATE INDEX</code>. In Figure 3-1 you would likely put one on the <code>user_id</code> columns.</li>
+<li>Built from a key-value index; the difference is that indexed values need not be unique
+<ul>
+<li>Either make each value a list of matching row IDs (like a postings list in full-text indexes), or make each entry unique by appending a row ID</li>
+<li>Both B-trees and log-structured storage can implement it.</li>
+</ul>
+</li>
+</ul>
+<h3 id="storing-values-within-the-index">Storing values within the index</h3>
+<ul>
+<li>The key is what queries search by; what else the index stores varies:
+<ul>
+<li><strong>Clustered index:</strong>
+<ul>
+<li>the actual data (row, document, vertex) is stored directly in the index. MySQL InnoDB's primary key is always clustered</li>
+<li>SQL Server allows one clustered index per table.</li>
+</ul>
+</li>
+<li><strong>Reference to the data:</strong>
+<ul>
+<li>the value is the row's primary key (InnoDB secondary indexes) or a location on disk</li>
+<li>In the latter case rows live in a <strong>heap file</strong>, in no particular order (append-only, or tracking deleted rows for reuse)</li>
+<li>PostgreSQL uses a heap file.</li>
+</ul>
+</li>
+<li><strong>Covering index</strong>
+<ul>
+<li>(index with included columns): a middle ground storing some columns in the index plus the full row on the heap or in the clustered index</li>
+<li>A query answered from the index alone is covered</li>
+<li>Faster for some queries, but duplicated data uses disk and slows writes.</li>
+</ul>
+</li>
+</ul>
+</li>
+<li>Updating a value without changing the key:
+<ul>
+<li>with a heap file the record can be overwritten in place if the new value is no larger</li>
+<li>If larger, it probably moves to a new heap location with enough space, and either every index is updated to the new location or a forwarding pointer is left at the old one.</li>
+</ul>
+</li>
+<li>Queries on several columns at once are covered in the multidimensional section below.</li>
+</ul>
+<p><img src="/book-digest/designing-data-intensive-applications/img/ddia-04-secondary.svg" alt="Where an index points" loading="lazy" /></p>
+<h3 id="keeping-everything-in-memory">Keeping everything in memory</h3>
+<ul>
+<li>Disk structures answer disk limitations:
+<ul>
+<li>data must be laid out carefully, yet disks are durable and cheaper per gigabyte than RAM</li>
+<li>As RAM gets cheaper and many datasets are small, in-memory databases become feasible, perhaps spread over several machines.</li>
+</ul>
+</li>
+<li>Some, such as Memcached, are for caching only, where data loss on restart is acceptable. Others aim for durability:
+<ul>
+<li>special hardware such as battery-powered RAM</li>
+<li>a log of changes written to disk</li>
+<li>periodic snapshots</li>
+<li>replicating in-memory state to other machines</li>
+</ul>
+</li>
+<li>These are still in-memory databases because the disk is only an append-only log and reads come from memory. Disk files also help operations: easy to back up, inspect and analyse.</li>
+<li>Products:
+<ul>
+<li>VoltDB, SingleStore and Oracle TimesTen (relational; vendors claim big gains from removing on-disk overheads)</li>
+<li>RAMCloud (open source key-value store, log-structured in memory and on disk)</li>
+<li>Redis and Couchbase give weak durability by writing to disk asynchronously.</li>
+</ul>
+</li>
+<li>Counterintuitive:
+<ul>
+<li>the speed advantage is not from avoiding disk reads</li>
+<li>A disk-based engine with enough memory never reads from disk either, since the OS caches blocks</li>
+<li>The advantage is avoiding the overhead of encoding in-memory structures into a disk-writable form.</li>
+</ul>
+</li>
+<li>Another benefit: data models that are hard to implement with disk indexes. Redis offers priority queues and sets, simple because everything is in memory.</li>
+</ul>
+<h2 id="4-3-data-storage-for-analytics">4.3 Data storage for analytics</h2>
+<ul>
+<li>Warehouses are usually relational (SQL suits analytics), with graphical tools generating SQL, visualising and supporting drill-down and slicing and dicing.</li>
+<li>The SQL interface looks like an OLTP database's, but the internals differ because query patterns differ
+<ul>
+<li>Many vendors now focus on one or the other</li>
+<li>HTAP products (SQL Server, SAP HANA, SingleStore) increasingly are two separate storage and query engines behind a common SQL interface.</li>
+</ul>
+</li>
+</ul>
+<h3 id="cloud-data-warehouses">Cloud data warehouses</h3>
+<ul>
+<li>Established vendors (Teradata, Vertica, SAP HANA) offer on-premises and cloud versions
+<ul>
+<li>cloud-only ones (Google BigQuery, Amazon Redshift, Snowflake) are widely adopted and use object storage and serverless compute.</li>
+</ul>
+</li>
+<li>Benefits: better integration with other cloud services (automatic log ingestion, Google Dataflow, AWS Kinesis) and more elasticity, since computation is decoupled from storage on object storage: scale each independently (see chapter 1).</li>
+<li>Open source warehouses (Hive, Trino, Spark) evolved with the cloud; with analytics data in lakes on object storage they have broken into separate components:</li>
+</ul>
+<table>
+<thead>
+<tr>
+<th>Component</th>
+<th>Role</th>
+<th>Examples</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Query engine</td>
+<td>parses SQL, optimises into execution plans, runs them with parallel distributed tasks; some have built-in execution, others use Spark or Flink</td>
+<td>Trino, Apache DataFusion, Presto</td>
+</tr>
+<tr>
+<td>Storage format</td>
+<td>how table rows are encoded as bytes in a file on object storage or a distributed filesystem; other applications can read the same data</td>
+<td>Parquet, ORC, Lance, Nimble</td>
+</tr>
+<tr>
+<td>Table format</td>
+<td>files such as Parquet are immutable, so a table format defines which files make a table plus its schema, to support inserts and deletes; offers time travel (query a table as of an earlier time), GC, even transactions</td>
+<td>Apache Iceberg, Databricks Delta</td>
+</tr>
+<tr>
+<td>Data catalog</td>
+<td>defines which tables a database contains (create, rename, drop); usually a standalone service with a REST interface; Iceberg's can run in a client or separately; decoupling lets data discovery and governance systems read the metadata</td>
+<td>Snowflake Polaris, Databricks Unity Catalog</td>
+</tr>
+</tbody>
+</table>
+<p><img src="/book-digest/designing-data-intensive-applications/img/ddia-04-warehouse-components.svg" alt="Cloud data warehouse components" loading="lazy" /></p>
+<h3 id="column-oriented-storage">Column-oriented storage</h3>
+<ul>
+<li>With trillions of rows and petabytes in fact tables, storage and query efficiency is hard. Dimension tables are much smaller (millions of rows), so the focus is on facts.</li>
+<li>Fact tables are often over 100 columns wide, but a typical warehouse query touches four or five (<code>SELECT *</code> is rarely needed)
+<ul>
+<li>Example 4-1 reads a huge number of rows but only three columns of <code>fact_sales</code>: <code>date_key</code>, <code>product_sk</code> and <code>quantity</code>.</li>
+</ul>
+</li>
+</ul>
+<pre class="hl"><code><span class="k">SELECT</span>
+<span class="w">  </span><span class="n">dim_date</span><span class="p">.</span><span class="n">weekday</span><span class="p">,</span><span class="w"> </span><span class="n">dim_product</span><span class="p">.</span><span class="n">category</span><span class="p">,</span>
+<span class="w">  </span><span class="k">SUM</span><span class="p">(</span><span class="n">fact_sales</span><span class="p">.</span><span class="n">quantity</span><span class="p">)</span><span class="w"> </span><span class="k">AS</span><span class="w"> </span><span class="n">quantity_sold</span>
+<span class="k">FROM</span><span class="w"> </span><span class="n">fact_sales</span>
+<span class="w">  </span><span class="k">JOIN</span><span class="w"> </span><span class="n">dim_date</span><span class="w">    </span><span class="k">ON</span><span class="w"> </span><span class="n">fact_sales</span><span class="p">.</span><span class="n">date_key</span><span class="w">   </span><span class="o">=</span><span class="w"> </span><span class="n">dim_date</span><span class="p">.</span><span class="n">date_key</span>
+<span class="w">  </span><span class="k">JOIN</span><span class="w"> </span><span class="n">dim_product</span><span class="w"> </span><span class="k">ON</span><span class="w"> </span><span class="n">fact_sales</span><span class="p">.</span><span class="n">product_sk</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">dim_product</span><span class="p">.</span><span class="n">product_sk</span>
+<span class="k">WHERE</span>
+<span class="w">  </span><span class="n">dim_date</span><span class="p">.</span><span class="k">year</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="mi">2024</span><span class="w"> </span><span class="k">AND</span>
+<span class="w">  </span><span class="n">dim_product</span><span class="p">.</span><span class="n">category</span><span class="w"> </span><span class="k">IN</span><span class="w"> </span><span class="p">(</span><span class="s1">'Fresh fruit'</span><span class="p">,</span><span class="w"> </span><span class="s1">'Candy'</span><span class="p">)</span>
+<span class="k">GROUP</span><span class="w"> </span><span class="k">BY</span>
+<span class="w">  </span><span class="n">dim_date</span><span class="p">.</span><span class="n">weekday</span><span class="p">,</span><span class="w"> </span><span class="n">dim_product</span><span class="p">.</span><span class="n">category</span><span class="p">;</span>
+</code></pre>
+<ul>
+<li>Most OLTP databases are <strong>row-oriented</strong>:
+<ul>
+<li>all values of a row are stored together, and a document database stores a whole document as contiguous bytes</li>
+<li>Even with indexes on <code>date_key</code> or <code>product_sk</code>, a row store must load whole rows of over 100 attributes, parse and filter them: slow.</li>
+</ul>
+</li>
+<li><strong>Column-oriented (columnar)</strong> storage stores all the values of each column together, so a query reads and parses only the columns it uses (Figure 4-7).</li>
+<li>Column storage is easiest in the relational model but also applies to nonrelational data: Parquet is columnar and supports a document model based on Google's Dremel, using <strong>shredding</strong> or striping.</li>
+<li>It relies on every column storing rows in the same order, so the 23rd entry of each column reassembles row 23.</li>
+<li>In practice engines split the table into blocks of thousands or millions of rows and store each column separately within a block
+<ul>
+<li>Since queries often restrict a date range, blocks commonly hold a timestamp range, so a query loads only needed columns for overlapping blocks.</li>
+</ul>
+</li>
+<li>Used in almost all analytical databases:
+<ul>
+<li>Snowflake, DuckDB, Pinot, Druid</li>
+<li>formats Parquet, ORC, Lance, Nimble</li>
+<li>in-memory Apache Arrow and Pandas/NumPy</li>
+<li>some time-series databases (InfluxDB IOx, TimescaleDB).</li>
+</ul>
+</li>
+</ul>
+<div class="callout c-warning"><div class="callout-title">Not the same as wide-column</div><div class="callout-body">
+<ul>
+<li>Wide-column (column-family) stores such as Google Bigtable, Apache Accumulo and HBase let a row have thousands of columns, with no need for rows to share columns. Despite the name they are row-oriented, since all of a row's values are stored together.</li>
+</ul>
+</div></div>
+<p><img src="/book-digest/designing-data-intensive-applications/img/ddia-04-columns.svg" alt="Figure 4-7: row versus column storage" loading="lazy" /></p>
+<h4 id="column-compression">Column compression</h4>
+<ul>
+<li>Columns often repeat values, which compresses well, with different techniques per data (one particularly effective in warehouses: <strong>bitmap encoding</strong>, Figure 4-8).</li>
+<li>The number of distinct values is often small compared with the number of rows (billions of sales, 100,000 distinct products)
+<ul>
+<li>Turn a column with n distinct values into n bitmaps, one per value, with one bit per row: 1 if the row has that value.</li>
+</ul>
+</li>
+<li>Bitmaps are sparse (mostly 0s), so also run-length encode them: count consecutive 0s or 1s and store the counts
+<ul>
+<li><strong>Roaring bitmaps</strong> switch between plain and run-length forms, whichever is more compact.</li>
+</ul>
+</li>
+<li>Bitmap indexes suit warehouse queries:
+<ul>
+<li><code>WHERE product_sk IN (31, 68, 69)</code>: load the three bitmaps and compute the bitwise OR</li>
+<li><code>WHERE product_sk = 30 AND store_sk = 3</code>: load both bitmaps and compute the bitwise AND
+<ul>
+<li>valid because the columns hold rows in the same order, so bit k in one bitmap is the same row as bit k in another</li>
+</ul>
+</li>
+</ul>
+</li>
+<li>Bitmaps can also answer graph queries, such as users followed by X who also follow Y.</li>
+</ul>
+<h4 id="sort-order-in-column-storage">Sort order in column storage</h4>
+<ul>
+<li>Row order does not matter in a column store; the simplest is insertion order (append to each column). You can impose an order as an indexing mechanism, as with SSTables.</li>
+<li>Sort a whole row at a time, even though stored by column; sorting each column independently would lose which items belong together.</li>
+<li>The administrator picks sort columns from common queries
+<ul>
+<li>If queries often target date ranges, make <code>date_key</code> the first key so a query scans only the last month's rows</li>
+<li>A second key (for example <code>product_sk</code>) orders rows with equal first values, grouping a product's sales on the same day.</li>
+</ul>
+</li>
+<li>Sorting helps compression:
+<ul>
+<li>if the first sort column has few distinct values, it has long runs of repeated values, and run-length encoding can compress it to a few kilobytes even for billions of rows
+<ul>
+<li>The effect is strongest on the first key</li>
+</ul>
+</li>
+<li>later keys look more random and compress less, but having the first few sorted is still a win.</li>
+</ul>
+</li>
+</ul>
+<h4 id="writing-to-column-oriented-storage">Writing to column-oriented storage</h4>
+<ul>
+<li>Warehouse reads are aggregations over many rows, helped by columns, compression and sorting. Writes are usually bulk imports, often ETL.</li>
+<li>Inserting one row into the middle of a sorted columnar table would mean rewriting all compressed columns from that position onward. A bulk write amortises that cost.</li>
+<li>A log-structured approach batches writes:
+<ul>
+<li>all writes first go to a row-oriented, sorted in-memory store</li>
+<li>when enough accumulate they are merged with column-encoded files and written in bulk as new files. Old files stay immutable, so object storage suits them.</li>
+</ul>
+</li>
+<li>Queries read both the on-disk columns and the recent in-memory writes and combine them
+<ul>
+<li>the engine hides this, so inserts, updates and deletes show up immediately. Snowflake, Vertica, Apache Pinot and Apache Druid do this.</li>
+</ul>
+</li>
+</ul>
+<p><img src="/book-digest/designing-data-intensive-applications/img/ddia-04-bitmaps.svg" alt="Figure 4-8: bitmaps, run-length encoding and sort order" loading="lazy" /></p>
+<h3 id="query-execution-compilation-and-vectorisation">Query execution: compilation and vectorisation</h3>
+<ul>
+<li>A complex analytical SQL query becomes a <strong>query plan</strong> of stages called <strong>operators</strong>, possibly distributed across machines
+<ul>
+<li>Planners optimise which operators, their order and where each runs.</li>
+</ul>
+</li>
+<li>Within an operator the engine may find rows whose value is in a set (perhaps for a join), test whether a value exceeds 15, or check several columns of a row (product is bananas and store is the one of interest).</li>
+<li>Scanning millions of rows makes CPU time matter as well as disk reads
+<ul>
+<li>A simple operator acts like an interpreter, checking a query data structure for each row: too slow</li>
+<li>Two alternatives:</li>
+<li><strong>Query compilation:</strong> generate code for the query, compile it to machine code (often with LLVM) and run it on the column-encoded data in memory. Similar to JIT compilation in the JVM.</li>
+<li><strong>Vectorised processing:</strong>
+<ul>
+<li>interpret the query but process many values of a column per batch, using a fixed set of predefined operators
+<ul>
+<li>Example: pass <code>product_sk</code> and the bananas ID to an equality operator and get a bitmap</li>
+</ul>
+</li>
+<li>do the same for <code>store_sk</code></li>
+<li>pass both bitmaps to a bitwise AND (Figure 4-9) for sales of bananas in that store.</li>
+</ul>
+</li>
+</ul>
+</li>
+<li>Both are used and exploit modern CPUs by:
+<ul>
+<li>sequential memory access, to reduce cache misses</li>
+<li>tight inner loops with few instructions and no function calls, keeping the pipeline busy and avoiding branch mispredictions</li>
+<li>parallelism: threads and SIMD (single instruction, multiple data) instructions</li>
+<li>working directly on compressed data without decoding, saving allocation and copying</li>
+</ul>
+</li>
+</ul>
+<p><img src="/book-digest/designing-data-intensive-applications/img/ddia-04-execution.svg" alt="Compilation versus vectorisation" loading="lazy" /></p>
+<h3 id="materialised-views-and-data-cubes">Materialised views and data cubes</h3>
+<ul>
+<li>A <strong>materialised view</strong> is an actual copy of a query's results written to disk; a <strong>virtual view</strong> is only a shortcut the SQL engine expands into its query when you read it.</li>
+<li>When the underlying data changes, a materialised view must be updated
+<ul>
+<li>some databases do it automatically, and systems such as Materialize specialise in view maintenance (chapter 12, &quot;Maintaining materialized views&quot;)
+<ul>
+<li>More work on writes, better reads for repeated queries.</li>
+</ul>
+</li>
+</ul>
+</li>
+<li><strong>Materialised aggregates</strong> (COUNT, SUM, AVG, MIN, MAX) cache sums or counts that many queries use. A <strong>data cube</strong> (OLAP cube) is a grid of aggregates grouped by dimensions.</li>
+<li>Figure 4-10 with two dimensions, <code>date_key</code> and <code>product_sk</code>:
+<ul>
+<li>dates on one axis, products on the other, each cell the SUM of an attribute (for example <code>net_price</code>) for that pair</li>
+<li>Summing along a row or column reduces a dimension: sales by product regardless of date, or by date regardless of product.</li>
+</ul>
+</li>
+<li>Facts often have more dimensions: Figure 3-5 has five (date, product, store, promotion, customer), a hypercube whose principle is the same.</li>
+<li>Advantage: some queries are precomputed, for example total sales per store yesterday is a lookup along one dimension, no scan of millions of rows.</li>
+<li>Disadvantage:
+<ul>
+<li>less flexibility than raw data</li>
+<li>You cannot compute the share of sales from items over $100 if price is not a dimension</li>
+<li>So warehouses keep as much raw data as possible and use cubes only as a speed-up.</li>
+</ul>
+</li>
+</ul>
+<p><img src="/book-digest/designing-data-intensive-applications/img/ddia-04-cube.svg" alt="Figure 4-10: a data cube" loading="lazy" /></p>
+<h2 id="4-4-multidimensional-and-full-text-indexes">4.4 Multidimensional and full-text indexes</h2>
+<ul>
+<li>B-trees and LSM-trees give range queries over a single attribute (for example all names starting with L). Sometimes one attribute is not enough.</li>
+<li>The most common multicolumn index is a <strong>concatenated index</strong>:
+<ul>
+<li>it joins fields into one key in a stated order, like a phone book indexing <code>(lastname, firstname)</code> to a phone number</li>
+<li>It finds all people with a last name, or a last and first name together, but is useless for all people with a given first name.</li>
+</ul>
+</li>
+<li><strong>Multidimensional indexes</strong> query several columns at once, important for geospatial data. A restaurant site showing a map needs a two-dimensional range query:</li>
+</ul>
+<pre class="hl"><code><span class="k">SELECT</span><span class="w"> </span><span class="o">*</span><span class="w"> </span><span class="k">FROM</span><span class="w"> </span><span class="n">restaurants</span>
+<span class="k">WHERE</span><span class="w"> </span><span class="n">latitude</span><span class="w">  </span><span class="o">&gt;</span><span class="w"> </span><span class="mi">51</span><span class="p">.</span><span class="mi">4946</span><span class="w"> </span><span class="k">AND</span><span class="w"> </span><span class="n">latitude</span><span class="w">  </span><span class="o">&lt;</span><span class="w"> </span><span class="mi">51</span><span class="p">.</span><span class="mi">5079</span>
+<span class="w">  </span><span class="k">AND</span><span class="w"> </span><span class="n">longitude</span><span class="w"> </span><span class="o">&gt;</span><span class="w"> </span><span class="o">-</span><span class="mi">0</span><span class="p">.</span><span class="mi">1162</span><span class="w"> </span><span class="k">AND</span><span class="w"> </span><span class="n">longitude</span><span class="w"> </span><span class="o">&lt;</span><span class="w"> </span><span class="o">-</span><span class="mi">0</span><span class="p">.</span><span class="mi">1004</span><span class="p">;</span>
+</code></pre>
+<ul>
+<li>A concatenated index on latitude and longitude cannot answer this efficiently: it gives all restaurants in a latitude range at any longitude, or in a longitude range anywhere between the poles, not both.</li>
+<li>Options:
+<ul>
+<li>translate a 2-D location to one number with a <strong>space-filling curve</strong> and use a B-tree</li>
+<li>or, more commonly, spatial indexes such as <strong>R-trees</strong> or <strong>Bkd-trees</strong> that split space so nearby points share a subtree (PostGIS implements R-trees using PostgreSQL's Generalized Search Tree)
+<ul>
+<li>Regular grids of triangles, squares or hexagons also work.</li>
+</ul>
+</li>
+</ul>
+</li>
+<li>Not only for geography:
+<ul>
+<li>a three-dimensional (red, green, blue) index finds products in a colour range</li>
+<li>a two-dimensional (date, temperature) index finds observations in a year with temperature between 25 and 30 °C, which a one-dimensional index could only do by scanning and filtering.</li>
+</ul>
+</li>
+</ul>
+<h3 id="full-text-search">Full-text search</h3>
+<ul>
+<li>Search text documents by keywords anywhere in the text
+<ul>
+<li>Information retrieval is a large subject, often language-specific: some Asian languages have no spaces between words, so splitting needs a model of which character sequences are words
+<ul>
+<li>matching also covers typos, grammatical forms and synonyms</li>
+</ul>
+</li>
+<li>Those are out of scope.</li>
+</ul>
+</li>
+<li>At its core it is another multidimensional query:
+<ul>
+<li>each <strong>term</strong> is a dimension; a document containing term x has 1 in dimension x and otherwise 0</li>
+<li>&quot;red apples&quot; looks for 1 in <code>red</code> and 1 in <code>apples</code></li>
+<li>The number of dimensions can be huge.</li>
+</ul>
+</li>
+<li>The data structure is the <strong>inverted index</strong>:
+<ul>
+<li>a key-value structure from a term to the list of IDs of documents containing it (the <strong>postings list</strong>)</li>
+<li>With sequential document IDs the list can be a sparse bitmap (Figure 4-8), bit n set if document n has the term.</li>
+</ul>
+</li>
+<li>Documents containing both x and y: load the two bitmaps and bitwise AND, like a vectorised warehouse query (Figure 4-9), efficient even when run-length encoded.</li>
+<li>Lucene, the engine in Elasticsearch and Solr, works this way:
+<ul>
+<li>term-to-postings mapping in SSTable-like sorted files merged in the background log-structured</li>
+<li>PostgreSQL's GIN index also uses postings lists for full-text search and for indexing inside JSON documents.</li>
+</ul>
+</li>
+<li><strong>n-grams</strong>
+<ul>
+<li>instead of words: all substrings of length n, for example the trigrams of <code>hello</code> are <code>hel</code>, <code>ell</code>, <code>llo</code></li>
+<li>An inverted index of trigrams supports arbitrary substring search (three characters or more) and even regular expressions, at the cost of large indexes.</li>
+</ul>
+</li>
+<li>Typos:
+<ul>
+<li>Lucene searches words within an <strong>edit distance</strong> (distance 1 = one letter added, removed or replaced)</li>
+<li>It stores the term set as a finite state automaton over characters, similar to a trie, and turns it into a <strong>Levenshtein automaton</strong> for efficient search within a given distance.</li>
+</ul>
+</li>
+</ul>
+<h3 id="vector-embeddings">Vector embeddings</h3>
+<ul>
+<li><strong>Semantic search</strong>
+<ul>
+<li>goes beyond synonyms and typos to understand concepts and intent</li>
+<li>It matters for AI applications such as retrieval-augmented generation (RAG), which feeds search results into an LLM's output.</li>
+</ul>
+</li>
+<li>Example: a help page &quot;canceling your subscription&quot; should be found for &quot;how to close my account&quot; or &quot;terminate contract&quot;: close in meaning with different words.</li>
+<li>An embedding model (often an LLM) turns a document into a <strong>vector embedding</strong>, an array of floating-point numbers: a point in a multidimensional space, each number the location along one axis
+<ul>
+<li>Semantically similar inputs give nearby vectors.</li>
+</ul>
+</li>
+<li>Not the same &quot;vector&quot; as vectorised processing there, where a vector is a batch of bits processed with optimised code.</li>
+<li>Example in three dimensions:
+<ul>
+<li>agriculture <code>[0.38, 0.83, 0.41]</code>, vegetables <code>[0.36, 0.64, 0.67]</code> (close), star schemas <code>[0.85, 0.10, -0.52]</code> (far). Real models use much larger vectors, often over 1,000 numbers</li>
+<li>the individual numbers have no interpretable meaning.</li>
+</ul>
+</li>
+<li>Distance functions: <strong>cosine similarity</strong> (cosine of the angle between two vectors) and <strong>Euclidean distance</strong> (straight-line distance).</li>
+<li>Early embedding models for text: Word2Vec, BERT, GPT, usually neural networks. Models now also exist for video, audio and images, and multimodal models embed several modalities.</li>
+<li>A semantic search engine embeds the user's query (and context such as location), then uses a <strong>vector index</strong> to find documents with similar embeddings: the index returns the documents whose vectors are closest to the query vector
+<ul>
+<li>R-trees do not work well for many dimensions, so specialist indexes are used:</li>
+</ul>
+</li>
+</ul>
+<table>
+<thead>
+<tr>
+<th>Index</th>
+<th>How it works</th>
+<th>Trade-off</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Flat</td>
+<td>vectors stored as they are; a query reads every vector and measures distance</td>
+<td>accurate but slow</td>
+</tr>
+<tr>
+<td>Inverted file (IVF)</td>
+<td>vector space clustered into partitions (centroids); a query checks a number of partitions (probes)</td>
+<td>faster; approximate, since a query and a close document may land in different partitions; more probes means more accuracy, slower</td>
+</tr>
+<tr>
+<td>Hierarchical Navigable Small World (HNSW)</td>
+<td>several layers, each a graph where nodes are vectors and edges link nearby ones; start at the nearest vector in the sparse top layer, move to the same node one layer down and follow edges to closer vectors, until the last layer (Figure 4-11)</td>
+<td>approximate</td>
+</tr>
+</tbody>
+</table>
+<ul>
+<li>Many vector databases implement IVF and HNSW; Facebook's Faiss library has variations of each, and PostgreSQL's pgvector supports both. The papers on both are recommended for full detail.</li>
+</ul>
+<p><img src="/book-digest/designing-data-intensive-applications/img/ddia-04-indexes.svg" alt="Multidimensional, full-text and vector indexes" loading="lazy" /></p>
+<h2 id="summary-points">Summary points</h2>
+<ul>
+<li>OLTP is optimised for a high volume of small requests, reads and writes of few records through a primary key or secondary index (ordered key-to-record mappings that support ranges).</li>
+<li>Analytics is optimised for scans of many records: column storage with compression, plus compiled or vectorised execution.</li>
+<li>Log-structured engines (SSTables, LSM-trees, RocksDB, Cassandra, HBase, ScyllaDB, Lucene) never update a written file and tend to give high write throughput
+<ul>
+<li>Update-in-place engines (B-trees) treat the disk as overwritable fixed-size pages, are used in all major relational OLTP databases and many nonrelational ones, and tend to give higher read throughput and lower response times.</li>
+</ul>
+</li>
+<li>Beyond single-key indexes: multidimensional (R-trees), full-text (inverted indexes) and vector indexes.</li>
+<li>Knowing the internals lets you pick the engine for your application and imagine the effect of a tuning parameter; the chapter gives vocabulary to read your database's documentation.</li>
+</ul>
+<details class="callout c-note"><summary>Terms to carry forward</summary><div class="callout-body">
+<ul>
+<li><strong>Log, index, hash index, SSTable, sparse index, memtable, segment, tombstone, LSM-tree, compaction (size-tiered, leveled), Bloom filter, false positive.</strong></li>
+<li><strong>B-tree, page, branching factor, page split, write-ahead log, torn page, fsync, copy-on-write.</strong></li>
+<li><strong>Write amplification, random versus sequential writes, garbage collection (SSD), fragmentation, vacuum.</strong></li>
+<li><strong>Primary key, secondary index, clustered index, heap file, covering index, in-memory database.</strong></li>
+<li><strong>Row-oriented, column-oriented, bitmap encoding, run-length encoding, roaring bitmaps, sort order, query compilation, vectorised processing.</strong></li>
+<li><strong>Materialised view, data cube, concatenated index, R-tree, inverted index, postings list, n-gram, edit distance, vector embedding, flat, IVF and HNSW indexes.</strong></li>
+</ul>
+</div></details>
+<h2 id="q-a">Q&amp;A</h2>
+<h2 id="source">Source</h2>
+<ul>
+<li>Martin Kleppmann and Chris Riccomini, <em>Designing Data-Intensive Applications</em>, 2nd edition, O'Reilly Media, 2026, chapter 4, <a href="https://www.oreilly.com/library/view/designing-data-intensive-applications/9781098119058/ch04.html" target="_blank" rel="noopener noreferrer">https://www.oreilly.com/library/view/designing-data-intensive-applications/9781098119058/ch04.html</a></li>
+<li>Opening quote: Richard Feynman, Idiosyncratic Thinking seminar (1985).</li>
+<li>The chapter's references (over 100) are in the book and at <a href="https://github.com/ept/ddia2-references" target="_blank" rel="noopener noreferrer">https://github.com/ept/ddia2-references</a> .</li>
+</ul>
+<h2 id="related">Related</h2>
+<ul>
+<li><a href="/book-digest/designing-data-intensive-applications/ddia-03-data-models-and-query-languages/">DDIA 3: Data Models and Query Languages</a></li>
+<li><a href="/book-digest/designing-data-intensive-applications/ddia-05-encoding-and-evolution/">DDIA 5: Encoding and Evolution</a></li>
+</ul>
+<nav class="pager"><a href="/book-digest/designing-data-intensive-applications/ddia-03-data-models-and-query-languages/">&larr; DDIA 3: Data Models and Query Languages</a><a href="/book-digest/designing-data-intensive-applications/">Contents</a><a href="/book-digest/designing-data-intensive-applications/ddia-05-encoding-and-evolution/">DDIA 5: Encoding and Evolution &rarr;</a></nav></main>
+<style>
+main img{cursor:zoom-in}
+#zb{position:fixed;inset:0;background:rgba(0,0,0,.92);z-index:9999;display:none;touch-action:none;overflow:hidden}
+#zb img{position:absolute;left:0;top:0;transform-origin:0 0;max-width:none;background:#fff;border-radius:6px;user-select:none;-webkit-user-drag:none;cursor:grab}
+#zx{position:fixed;top:10px;right:12px;z-index:10000;display:none;font:600 15px system-ui;color:#fff;background:rgba(255,255,255,.18);border:0;border-radius:20px;padding:8px 14px}
+</style>
+<div id="zb"></div><button id="zx" aria-label="Close">Close</button>
+<script>
+(function(){
+var zb=document.getElementById('zb'),zx=document.getElementById('zx'),im=null,s=1,x=0,y=0,mn=1,P={},d0=0,s0=1,last=0,moved=false;
+function ap(){im.style.transform='translate('+x+'px,'+y+'px) scale('+s+')';}
+function fit(){var W=zb.clientWidth,H=zb.clientHeight,w=im.naturalWidth||W,h=im.naturalHeight||H;mn=Math.min(W/w,H/h,1);im.style.width=w+'px';im.style.height=h+'px';s=mn;x=(W-w*s)/2;y=(H-h*s)/2;ap();}
+function clamp(){var W=zb.clientWidth,H=zb.clientHeight,w=im.naturalWidth*s,h=im.naturalHeight*s;x=w<=W?(W-w)/2:Math.min(0,Math.max(W-w,x));y=h<=H?(H-h)/2:Math.min(0,Math.max(H-h,y));}
+function zoomAt(cx,cy,ns){ns=Math.max(mn,Math.min(ns,mn*8));x=cx-(cx-x)*ns/s;y=cy-(cy-y)*ns/s;s=ns;clamp();ap();}
+function open(src,alt){im=new Image();im.alt=alt||'';im.draggable=false;zb.innerHTML='';zb.appendChild(im);zb.style.display='block';zx.style.display='block';document.body.style.overflow='hidden';im.onload=fit;im.src=src;if(im.complete&&im.naturalWidth)fit();}
+function close(){zb.style.display='none';zx.style.display='none';zb.innerHTML='';document.body.style.overflow='';P={};}
+document.addEventListener('click',function(e){var t=e.target;if(t.tagName==='IMG'&&t.closest('main')&&zb.style.display!=='block'){e.preventDefault();open(t.currentSrc||t.src,t.alt);}});
+zx.addEventListener('click',close);
+document.addEventListener('keydown',function(e){if(e.key==='Escape')close();});
+zb.addEventListener('wheel',function(e){e.preventDefault();zoomAt(e.clientX,e.clientY,s*(e.deltaY<0?1.15:1/1.15));},{passive:false});
+zb.addEventListener('pointerdown',function(e){zb.setPointerCapture(e.pointerId);P[e.pointerId]={x:e.clientX,y:e.clientY};moved=false;var k=Object.keys(P);if(k.length===2){var a=P[k[0]],b=P[k[1]];d0=Math.hypot(a.x-b.x,a.y-b.y);s0=s;}});
+zb.addEventListener('pointermove',function(e){if(!P[e.pointerId])return;var k=Object.keys(P),o=P[e.pointerId];if(k.length===1){x+=e.clientX-o.x;y+=e.clientY-o.y;if(Math.abs(e.clientX-o.x)+Math.abs(e.clientY-o.y)>2)moved=true;P[e.pointerId]={x:e.clientX,y:e.clientY};clamp();ap();}else if(k.length===2){P[e.pointerId]={x:e.clientX,y:e.clientY};var a=P[k[0]],b=P[k[1]];moved=true;zoomAt((a.x+b.x)/2,(a.y+b.y)/2,s0*Math.hypot(a.x-b.x,a.y-b.y)/d0);}});
+function up(e){if(!P[e.pointerId])return;var wasOne=Object.keys(P).length===1;delete P[e.pointerId];if(wasOne&&!moved){var n=Date.now();if(n-last<300){zoomAt(e.clientX,e.clientY,s>mn*1.5?mn:mn*3);last=0;}else last=n;}}
+zb.addEventListener('pointerup',up);zb.addEventListener('pointercancel',function(e){delete P[e.pointerId];});
+})();
+</script>
+<script>
+(function(){
+var h=document.documentElement;
+if(!/(^|\s)k(\s|$)/.test(h.className))return;
+try{
+var main=document.querySelector('main');if(!main)return;
+var G=32,W=0,PH=0,pg=0,np=1,fs=1.25,KEY='kpg:'+location.pathname,tm=null;
+function ls(k,v){try{if(v===undefined)return localStorage.getItem(k);localStorage.setItem(k,v);}catch(e){}return null;}
+var s0=parseFloat(ls('kfs'));if(s0>0.8&&s0<2.6)fs=s0;
+var kp=document.createElement('div');kp.id='kp';
+while(main.firstChild)kp.appendChild(main.firstChild);
+main.appendChild(kp);
+var f=document.createElement('div');f.id='kf';
+f.innerHTML='<button id="kfm" type="button">A&minus;</button><button id="kfp" type="button">A+</button><button id="kpv" type="button">&lsaquo; Back</button><span id="kn">1 / 1</span><button id="knx" type="button">Next &rsaquo;</button><a href="?kindle=0">Exit</a>';
+document.body.appendChild(f);
+h.className+=' kp';
+var kn=document.getElementById('kn'),bp=document.getElementById('kpv'),bn=document.getElementById('knx');
+function lay(keep){
+  var fr=np>1?pg/(np-1):0;
+  document.body.style.height=window.innerHeight+'px';
+  document.body.style.fontSize=fs+'em';
+  var cs=getComputedStyle(main);
+  W=Math.floor(main.clientWidth-parseFloat(cs.paddingLeft)-parseFloat(cs.paddingRight));
+  PH=Math.floor(main.clientHeight-parseFloat(cs.paddingTop)-parseFloat(cs.paddingBottom));
+  if(W<100||PH<100)return;
+  kp.style.width=W+'px';kp.style.height=PH+'px';
+  kp.style.webkitColumnWidth=W+'px';kp.style.columnWidth=W+'px';
+  kp.style.webkitColumnGap=G+'px';kp.style.columnGap=G+'px';
+  var im=kp.getElementsByTagName('img');
+  for(var i=0;i<im.length;i++)im[i].style.maxHeight=(PH-12)+'px';
+  var r0=kp.getBoundingClientRect().left,le=kp.lastElementChild,rt=le?le.getBoundingClientRect().right-r0:0;
+  var w=Math.max(kp.scrollWidth,rt);
+  np=Math.max(1,Math.ceil((w+G-4)/(W+G)));
+  pg=keep===false?pg:Math.round(fr*(np-1));
+  pg=Math.max(0,Math.min(np-1,pg));
+}
+function show(){
+  var tx='translateX('+(-pg*(W+G))+'px)';
+  kp.style.webkitTransform=tx;kp.style.transform=tx;
+  kn.textContent=(pg+1)+' / '+np;
+  bp.disabled=pg<=0;bn.disabled=pg>=np-1;
+  main.scrollLeft=0;main.scrollTop=0;window.scrollTo(0,0);
+  ls(KEY,np>1?String(pg/(np-1)):'0');
+}
+function go(n){pg=Math.max(0,Math.min(np-1,n));show();}
+function sched(){clearTimeout(tm);tm=setTimeout(function(){lay(true);show();},60);}
+function toId(id){
+  var el=id&&document.getElementById(id);if(!el)return false;
+  var d=el.getBoundingClientRect().left-kp.getBoundingClientRect().left;
+  go(Math.floor((d+2)/(W+G)));return true;
+}
+function closest(n,sel){
+  var m=Element.prototype.matches||Element.prototype.webkitMatchesSelector||Element.prototype.msMatchesSelector;
+  while(n&&n.nodeType===1){if(m.call(n,sel))return n;n=n.parentNode;}
+  return null;
+}
+lay(false);
+var hid=location.hash?decodeURIComponent(location.hash.slice(1)):'';
+if(!(hid&&toId(hid))){
+  var sv=parseFloat(ls(KEY));
+  if(sv>=0&&sv<=1)pg=Math.round(sv*(np-1));
+  show();
+}
+document.addEventListener('click',function(e){
+  var n=e.target,a=closest(n,'a[href^="#"]');
+  if(a&&closest(a,'#kp')){e.preventDefault();toId(decodeURIComponent(a.getAttribute('href').slice(1)));return;}
+  if(closest(n,'a,button,summary,input,#kf,#zb,#zx,.top')||n.tagName==='IMG')return;
+  go(pg+(e.clientX/window.innerWidth<0.3?-1:1));
+});
+bp.addEventListener('click',function(){go(pg-1);});
+bn.addEventListener('click',function(){go(pg+1);});
+document.getElementById('kfm').addEventListener('click',function(){fs=Math.max(0.9,Math.round((fs-0.1)*10)/10);ls('kfs',String(fs));lay(true);show();});
+document.getElementById('kfp').addEventListener('click',function(){fs=Math.min(2.4,Math.round((fs+0.1)*10)/10);ls('kfs',String(fs));lay(true);show();});
+document.addEventListener('keydown',function(e){
+  var k=e.key;
+  if(k==='ArrowRight'||k==='PageDown'||k===' ')go(pg+1);
+  else if(k==='ArrowLeft'||k==='PageUp')go(pg-1);
+});
+main.addEventListener('scroll',function(){main.scrollLeft=0;main.scrollTop=0;});
+window.addEventListener('resize',sched);window.addEventListener('orientationchange',sched);window.addEventListener('load',sched);
+document.addEventListener('toggle',sched,true);
+kp.addEventListener('load',function(e){if(e.target&&e.target.tagName==='IMG')sched();},true);
+}catch(err){h.className=h.className.replace(/(^|\s)kp(\s|$)/,' ');}
+})();
+</script></body></html>

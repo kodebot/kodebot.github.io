@@ -1,0 +1,1213 @@
+<!doctype html>
+<html lang="en-GB"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex,nofollow,noarchive,nosnippet">
+<meta name="referrer" content="no-referrer">
+<title>DDIA 6: Replication</title>
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/book-digest/style.css">
+<script>
+(function(){var d=document.documentElement,q=location.search,m=null;
+try{if(/[?&]kindle=1/.test(q)){localStorage.setItem('kmode','1');document.cookie='kmode=1;path=/book-digest;max-age=31536000';}
+else if(/[?&]kindle=0/.test(q)){localStorage.setItem('kmode','0');document.cookie='kmode=0;path=/book-digest;max-age=31536000';}}catch(e){}
+try{m=localStorage.getItem('kmode');}catch(e){}
+if(m===null){var c=document.cookie.match(/(?:^|; )kmode=(\d)/);if(c)m=c[1];}
+if(/[?&]kindle=1/.test(q))m='1';else if(/[?&]kindle=0/.test(q))m='0';
+if(m==='1'||(m!=='0'&&/Kindle|Silk|KF[A-Z]{2,}|Kobo/i.test(navigator.userAgent)))d.className+=' k';})();
+</script></head><body>
+<div class="top"><a class="btn" href="/book-digest/">&#9776; Index</a><a class="btn" href="/book-digest/designing-data-intensive-applications/">Contents</a><span class="ttl">Designing Data Intensive Applications</span><span class="sp"></span><a class="btn" href="/book-digest/designing-data-intensive-applications/ddia-05-encoding-and-evolution/" aria-label="Previous">&lsaquo; Prev</a><a class="btn" href="/book-digest/designing-data-intensive-applications/ddia-07-sharding/" aria-label="Next">Next &rsaquo;</a><a class="btn" id="kt" href="?kindle=1" title="Page-turning view for e-readers">Kindle</a></div>
+<main>
+<h1 id="ddia-6-replication">DDIA 6: Replication</h1>
+<p>Source: Martin Kleppmann and Chris Riccomini, <em>Designing Data-Intensive Applications</em>, 2nd edition (O'Reilly, 2026), chapter 6. Previous: <a href="/book-digest/designing-data-intensive-applications/ddia-05-encoding-and-evolution/">DDIA 5: Encoding and Evolution</a>. Next: <a href="/book-digest/designing-data-intensive-applications/ddia-07-sharding/">DDIA 7: Sharding</a>.</p>
+<div class="callout c-abstract"><div class="callout-title">Takeaways</div><div class="callout-body">
+<ul>
+<li>Replication keeps a copy of the same data on several machines, for latency (data near users), availability and durability (survive failures) and read scalability. All the difficulty is in handling changes.</li>
+<li>Three families: single-leader, multi-leader and leaderless replication. Almost all distributed databases use one of them.</li>
+<li>Synchronous replication gives an up-to-date follower but blocks writes if it is down, so systems use one synchronous follower (semisynchronous) or fully asynchronous replication, which can lose acknowledged writes on leader failure.</li>
+<li>Failover is risky: lost writes, split brain, a wrong timeout. Replication lag causes anomalies that need read-your-writes, monotonic reads and consistent prefix reads.</li>
+<li>Replication does not replace backups: a deletion is replicated too.</li>
+</ul>
+</div></div>
+<h2 id="6-1-what-replication-is-for">6.1 What replication is for</h2>
+<ul>
+<li><strong>Replication</strong> means keeping a copy of the same data on several machines connected by a network. Reasons (see chapter 1):
+<ul>
+<li>keep data geographically close to users, reducing latency</li>
+<li>keep working if parts fail, raising availability and durability</li>
+<li>scale out the machines serving reads, raising read throughput</li>
+</ul>
+</li>
+<li>This chapter assumes each machine can hold the whole dataset; chapter 7 relaxes that with sharding (partitioning).</li>
+<li>Unchanging data is easy:
+<ul>
+<li>copy it once</li>
+<li>All the difficulty is handling changes</li>
+<li>Three algorithm families replicate changes between nodes: <strong>single-leader</strong>, <strong>multi-leader</strong> and <strong>leaderless</strong></li>
+<li>Each has pros and cons.</li>
+</ul>
+</li>
+<li>Other trade-offs: synchronous versus asynchronous replication, and handling failed replicas; these are often configuration options, and the principles are similar across databases.</li>
+<li>The principles have changed little since the 1970s because the fundamental constraints of networks are the same. Yet terms such as eventual consistency still confuse
+<ul>
+<li>the chapter makes them precise (read-your-writes, monotonic reads).</li>
+</ul>
+</li>
+</ul>
+<div class="callout c-info"><div class="callout-title">Backups and replication</div><div class="callout-body">
+<ul>
+<li>You still need backups. Replicas quickly reflect writes from one node on others; backups keep old snapshots so you can go back in time. If you accidentally delete data, replication propagates the deletion, so only a backup restores it.</li>
+<li>They are complementary: backups are sometimes part of setting up replication, and archiving replication logs can be part of a backup process.</li>
+<li>Some databases keep immutable snapshots of past states internally, but on the same storage as the current state. With a lot of data it can be cheaper to keep old backups in an object store tuned for rarely accessed data and only the current state in primary storage.</li>
+</ul>
+</div></div>
+<h2 id="6-2-single-leader-replication">6.2 Single-leader replication</h2>
+<ul>
+<li>Each node holding a copy is a <strong>replica</strong>. Every write must reach every replica, or they would diverge.</li>
+<li>The most common solution is <strong>leader-based</strong> (primary-backup, active/passive) replication (Figure 6-1):
+<ul>
+<li>one replica is the <strong>leader</strong> (also primary or source); clients send writes to it, and it writes the new data to local storage</li>
+<li>the other replicas are <strong>followers</strong> (read replicas, secondaries, hot standbys)
+<ul>
+<li>the leader sends each data change to all followers as a <strong>replication log</strong> or change stream, and each follower applies the writes in the same order the leader processed them</li>
+</ul>
+</li>
+<li>reads can go to the leader or any follower; writes only to the leader, so followers are read-only for clients</li>
+</ul>
+</li>
+<li>If the database is sharded (chapter 7), each shard has one leader; leaders of different shards may sit on different nodes.</li>
+<li>Widely used:
+<ul>
+<li>built in to PostgreSQL, MySQL, Oracle Data Guard, SQL Server Always On availability groups</li>
+<li>document databases such as MongoDB and DynamoDB</li>
+<li>message brokers such as Kafka</li>
+<li>replicated block devices such as DRBD</li>
+<li>some network filesystems.</li>
+</ul>
+</li>
+<li>Consensus algorithms such as Raft (used in CockroachDB, TiDB, etcd, RabbitMQ quorum queues) are also single-leader and automatically elect a new leader on failure (chapter 10).</li>
+<li>Avoid the older term &quot;master-slave&quot;: same meaning, widely considered offensive.</li>
+</ul>
+<p><img src="/book-digest/designing-data-intensive-applications/img/ddia-06-single-leader.svg" alt="Figure 6-1: single-leader replication" loading="lazy" /></p>
+<h3 id="synchronous-versus-asynchronous-replication">Synchronous versus asynchronous replication</h3>
+<ul>
+<li>Figure 6-2: a user updates a profile image. The leader forwards the change and tells the client it succeeded.
+<ul>
+<li>to follower 1, replication is <strong>synchronous</strong>: the leader waits for its confirmation before reporting success and before making the write visible to other clients</li>
+<li>to follower 2, it is <strong>asynchronous</strong> (nonblocking): the leader sends the message and does not wait</li>
+</ul>
+</li>
+<li>Replication is usually fast (most systems apply changes on followers in under a second), but there is no guarantee
+<ul>
+<li>Followers can fall behind by minutes or more: recovering from a failure, running near maximum capacity, or network problems.</li>
+</ul>
+</li>
+<li>Synchronous:
+<ul>
+<li>the follower surely has an up-to-date copy consistent with the leader, so if the leader fails the data is safe</li>
+<li>But if the synchronous follower does not respond (crash, network fault), the write cannot be processed and the leader must block all writes.</li>
+</ul>
+</li>
+<li>So making every follower synchronous is impracticable (one outage halts the system)
+<ul>
+<li>Typical: one synchronous follower, the rest asynchronous</li>
+<li>If the synchronous one becomes unavailable or slow, an asynchronous one is promoted to synchronous</li>
+<li>You always have an up-to-date copy on at least two nodes</li>
+<li>This is <strong>semisynchronous</strong>.</li>
+</ul>
+</li>
+<li>Some systems update a <strong>majority</strong> (say three of five, including the leader) synchronously and the rest asynchronously: a <strong>quorum</strong> (see &quot;Using quorums for reading and writing&quot; below)
+<ul>
+<li>used in eventually consistent systems and consensus-based leader election (chapter 10).</li>
+</ul>
+</li>
+<li>Fully asynchronous:
+<ul>
+<li>if the leader fails and is not recoverable, writes not yet replicated are lost, so an acknowledged write is not guaranteed durable</li>
+<li>The advantage is that the leader keeps accepting writes even if all followers have fallen behind.</li>
+</ul>
+</li>
+<li>Weakening durability sounds bad, but asynchronous replication is widely used, especially with many or geographically distributed followers.</li>
+</ul>
+<p><img src="/book-digest/designing-data-intensive-applications/img/ddia-06-sync-async.svg" alt="Figure 6-2: synchronous and asynchronous followers" loading="lazy" /></p>
+<h3 id="setting-up-new-followers">Setting up new followers</h3>
+<ul>
+<li>You set up followers to add replicas or replace failed nodes
+<ul>
+<li>Copying data files is not enough: the data keeps changing, so a plain copy sees different parts at different times</li>
+<li>Locking writes would hurt availability.</li>
+</ul>
+</li>
+<li>Process (usually no downtime):
+<ol>
+<li>take a consistent snapshot of the leader's database, ideally without locking everything (most databases can, as backups need it; sometimes third-party tools such as Percona XtraBackup for MySQL)</li>
+<li>copy the snapshot to the new follower</li>
+<li>the follower asks the leader for all changes since the snapshot; the snapshot must be tied to an exact position in the replication log (PostgreSQL: log sequence number; MySQL: binlog coordinates or global transaction identifiers, GTIDs)</li>
+<li>when it has processed the backlog it has <strong>caught up</strong> and continues with live changes</li>
+</ol>
+</li>
+<li>Some systems automate it fully; others need an arcane multistep manual workflow.</li>
+<li>You can archive the replication log to an object store with periodic snapshots, which gives backups and disaster recovery, and lets you do steps 1 and 2 by downloading the files
+<ul>
+<li>WAL-G does this for PostgreSQL, MySQL and SQL Server</li>
+<li>Litestream for SQLite.</li>
+</ul>
+</li>
+</ul>
+<div class="callout c-info"><div class="callout-title">Databases backed by object storage</div><div class="callout-body">
+<ul>
+<li>Benefits of keeping database data in S3, Google Cloud Storage or Azure Blob Storage for live queries:
+<ul>
+<li>cheap: rarely queried data on cheaper, higher-latency storage while the working set stays in memory, SSDs and NVMe</li>
+<li>multi-zone, dual-region or multi-region replication with very high durability, bypassing inter-zone network fees</li>
+<li>the object store's conditional write (a compare-and-set, CAS) can implement transactions and leader election</li>
+<li>data from several databases in one object store simplifies integration, especially in open formats such as Parquet and Iceberg</li>
+</ul>
+</li>
+<li>Costs: much higher read and write latency than local disks or Amazon EBS; per-API-call fees force batching, which adds latency; objects are often immutable, so random writes into a large object are very expensive; many stores lack filesystem interfaces (FUSE mounts often miss POSIX features such as nonsequential writes or symlinks).</li>
+<li>Responses: tiered storage (cold on object storage, hot on SSD, NVMe or memory); object storage as the main tier with a separate low-latency store for the WAL (Amazon EBS, Neon's Safekeepers); or a <strong>zero-disk architecture (ZDA)</strong> that persists all data to object storage and uses disks and memory only as cache, so nodes hold no persistent state. Examples: WarpStream, Confluent Freight, Bufstream, Redpanda Serverless (Kafka-compatible), most modern cloud data warehouses, Turbopuffer, SlateDB.</li>
+</ul>
+</div></div>
+<p><img src="/book-digest/designing-data-intensive-applications/img/ddia-06-new-follower.svg" alt="Setting up a new follower" loading="lazy" /></p>
+<h3 id="handling-node-outages">Handling node outages</h3>
+<ul>
+<li>Any node can fail, unexpectedly or for planned maintenance (a kernel security patch). Rebooting nodes without downtime is a big operational advantage
+<ul>
+<li>the goal is to keep the system running and the impact small.</li>
+</ul>
+</li>
+</ul>
+<p><strong>Follower failure: catch-up recovery</strong></p>
+<ul>
+<li>Each follower keeps on local disk a log of the changes it received
+<ul>
+<li>After a crash and restart, or a network interruption, it knows the last transaction it processed, asks the leader for the changes since, applies them, and has caught up.</li>
+</ul>
+</li>
+<li>Performance can be hard: a high write rate or a long outage means a big backlog, loading both the follower and the leader.</li>
+<li>The leader can delete its log once all followers have confirmed it, but if a follower is down long it must choose: keep the log until the follower recovers (risking disk space) or delete it (the follower must then be restored from a backup).</li>
+</ul>
+<p><strong>Leader failure: failover</strong></p>
+<ul>
+<li>Trickier:
+<ul>
+<li>a follower must be promoted, clients reconfigured to write to it, and other followers must consume changes from it</li>
+<li>This is <strong>failover</strong>, manual (an administrator is notified) or automatic</li>
+<li>Automatic steps:</li>
+</ul>
+<ol>
+<li><strong>Detect that the leader failed.</strong> No foolproof way (crash, power cut, network), so most use a <strong>timeout</strong> (for example 30 seconds without a response). A planned shutdown can hand off safely.</li>
+<li><strong>Choose a new leader:</strong> an election (majority of remaining replicas) or an appointment by a previously chosen controller node. The best candidate has the most up-to-date changes. Agreement on the new leader is a consensus problem (chapter 10).</li>
+<li><strong>Reconfigure</strong> so clients write to the new leader (see &quot;Request routing&quot;, chapter 7). If the old leader returns it may still think it is leader, so the system must make it a follower.</li>
+</ol>
+</li>
+<li>Things that go wrong:
+<ul>
+<li>with asynchronous replication the new leader may lack some of the old leader's writes
+<ul>
+<li>the usual solution discards the old leader's unreplicated writes, so writes you believed committed were not durable</li>
+</ul>
+</li>
+<li>discarding is dangerous when other systems must be coordinated with the database. GitHub incident: an out-of-date MySQL follower was promoted
+<ul>
+<li>its autoincrement counter lagged, so it reused primary keys already assigned and also used in a Redis store, causing inconsistency between MySQL and Redis and some private data disclosed to the wrong users</li>
+</ul>
+</li>
+<li><strong>split brain:</strong>
+<ul>
+<li>two nodes both believe they are leader</li>
+<li>if both accept writes with no conflict resolution, data is lost or corrupted. A safety catch can shut one down, but a badly designed one can shut both down, and it may be too late</li>
+</ul>
+</li>
+<li>the timeout is hard to set: too long means slow recovery
+<ul>
+<li>too short causes unnecessary failovers (a load spike or network glitch can exceed it), which worsen an already struggling system</li>
+</ul>
+</li>
+</ul>
+</li>
+<li><strong>Fencing</strong>
+<ul>
+<li>(limiting or shutting down old leaders) guards against split brain</li>
+<li>see &quot;Distributed locks and leases&quot; (chapter 9). These problems have no easy solutions, so some teams prefer manual failover even when the software supports automatic.</li>
+</ul>
+</li>
+<li>Most important:
+<ul>
+<li>choose an up-to-date follower. With synchronous or semisynchronous replication it is the one the old leader waited for</li>
+<li>with asynchronous, pick the highest log sequence number. Losing a fraction of a second of writes may be tolerable</li>
+<li>being days behind is catastrophic.</li>
+</ul>
+</li>
+<li>These are fundamental distributed systems problems (unreliable networks; trade-offs among consistency, durability, availability and latency), covered in chapters 9 and 10.</li>
+</ul>
+<p><img src="/book-digest/designing-data-intensive-applications/img/ddia-06-failover.svg" alt="Failover and what can go wrong" loading="lazy" /></p>
+<h3 id="implementation-of-replication-logs">Implementation of replication logs</h3>
+<p><strong>Statement-based replication</strong></p>
+<ul>
+<li>The leader logs every write statement (<code>INSERT</code>, <code>UPDATE</code>, <code>DELETE</code>) and sends it to followers, who parse and execute it as if from a client. It breaks in several ways:
+<ul>
+<li>nondeterministic functions such as <code>NOW()</code> or <code>RAND()</code> give different values on each replica</li>
+<li>autoincrement columns, or statements depending on existing data (<code>UPDATE ... WHERE ...</code>), must run in exactly the same order on every replica</li>
+<li>side effects (triggers, stored procedures, user-defined functions) may differ unless deterministic</li>
+</ul>
+</li>
+<li>Workarounds exist (the leader replaces nondeterministic calls with fixed values when logging)
+<ul>
+<li>Executing deterministic statements in a fixed order resembles event sourcing, also known as <strong>state machine replication</strong> (see &quot;Using shared logs&quot;, chapter 10).</li>
+</ul>
+</li>
+<li>MySQL used it before version 5.1; it is still used because it is compact, but MySQL by default switches to row-based replication if a statement is nondeterministic
+<ul>
+<li>VoltDB uses it and makes it safe by requiring deterministic transactions</li>
+<li>Many databases prefer other methods.</li>
+</ul>
+</li>
+</ul>
+<p><strong>Write-ahead log (WAL) shipping</strong></p>
+<ul>
+<li>The WAL (chapter 4) already holds all the information needed to rebuild the indexes and heap, so the leader also sends it over the network
+<ul>
+<li>the follower builds a copy of the exact same files. Used by PostgreSQL and Oracle.</li>
+</ul>
+</li>
+<li>Disadvantage:
+<ul>
+<li>the log is very low level (which bytes changed in which disk blocks), tightly coupling replication to the storage engine</li>
+<li>If the storage format changes between versions, leader and followers usually cannot run different software versions.</li>
+</ul>
+</li>
+<li>That has operational impact:
+<ul>
+<li>if a follower may run a newer version, you can upgrade with zero downtime by upgrading followers and then failing over</li>
+<li>WAL shipping often does not allow this, so upgrades need downtime.</li>
+</ul>
+</li>
+</ul>
+<p><strong>Logical (row-based) log replication</strong></p>
+<ul>
+<li>Use a different log for replication than for the storage engine: a <strong>logical log</strong>, as opposed to the (physical) data representation
+<ul>
+<li>For a relational database it is a sequence of records at row granularity:</li>
+<li>inserted row: the new values of all columns</li>
+<li>deleted row: enough to identify it, typically the primary key, or the old values of all columns if there is no key</li>
+<li>updated row: enough to identify it plus the new values of all (or the changed) columns</li>
+</ul>
+</li>
+<li>A multi-row transaction produces several records followed by a commit record
+<ul>
+<li>MySQL, when row-based, keeps a separate logical log, the <strong>binlog</strong>, besides the WAL</li>
+<li>PostgreSQL implements logical replication by decoding the physical WAL into row insert, update and delete events.</li>
+</ul>
+</li>
+<li>Decoupled from engine internals, it is easier to keep backward compatible, so leader and follower can run different versions, allowing upgrades with minimal downtime.</li>
+<li>External applications can parse it easily, for example to feed a warehouse for offline analysis, or a system building custom indexes and caches: <strong>change data capture</strong> (chapter 12).</li>
+</ul>
+<p><img src="/book-digest/designing-data-intensive-applications/img/ddia-06-replication-logs.svg" alt="Three replication log formats" loading="lazy" /></p>
+<h2 id="6-3-problems-with-replication-lag">6.3 Problems with replication lag</h2>
+<ul>
+<li>Replication serves fault tolerance, scalability and latency
+<ul>
+<li>With mostly reads and few writes (common for online services), create many followers and spread reads over them, serving reads from nearby replicas</li>
+<li>This <strong>read-scaling</strong> architecture realistically works only with asynchronous replication: synchronous replication to all followers makes any node failure or network outage block writes, and more nodes means more likely one is down.</li>
+</ul>
+</li>
+<li>With asynchronous followers a reader may see stale data
+<ul>
+<li>Running the same query on leader and follower at once may give different results</li>
+<li>The state is temporary: stop writing and followers catch up</li>
+<li>This is <strong>eventual consistency</strong>.</li>
+</ul>
+</li>
+</ul>
+<div class="callout c-info"><div class="callout-title">Origin of the term</div><div class="callout-body">
+<ul>
+<li>&quot;Eventual consistency&quot; was coined by Douglas Terry et al. and popularised by Werner Vogels, and became the battle cry of many NoSQL projects. It is not only NoSQL: followers of an asynchronously replicated relational database behave the same.</li>
+</ul>
+</div></div>
+<ul>
+<li>&quot;Eventually&quot; is deliberately vague: no limit on how far a replica can fall behind
+<ul>
+<li>Normally <strong>replication lag</strong> is a fraction of a second, unnoticeable
+<ul>
+<li>near capacity or with network trouble it can reach seconds or minutes, and then inconsistencies become real problems</li>
+</ul>
+</li>
+<li>Three examples follow.</li>
+</ul>
+</li>
+</ul>
+<h3 id="reading-your-own-writes">Reading your own writes</h3>
+<ul>
+<li>Many applications let a user submit data and then view it
+<ul>
+<li>The write goes to the leader, but the view may read from a follower</li>
+<li>With asynchronous replication, the new data may not have reached the replica yet (Figure 6-3): to the user it looks lost.</li>
+</ul>
+</li>
+<li>Needed: <strong>read-after-write</strong> (read-your-writes) consistency: if the user reloads the page they always see their own submitted updates. It promises nothing about other users' updates.</li>
+<li>Techniques with leader-based replication:
+<ul>
+<li>read from the leader (or a synchronous follower) anything the user may have modified, otherwise from an asynchronous follower
+<ul>
+<li>Needs a way to know what may be modified: for example a social profile editable only by its owner, so always read your own profile from the leader and others' from a follower.</li>
+</ul>
+</li>
+<li>if most things are editable that is ineffective (everything reads from the leader, negating read scaling), so use other criteria: track the time of the last update and for one minute after it read from the leader
+<ul>
+<li>or monitor replication lag and block queries on followers more than a minute behind.</li>
+</ul>
+</li>
+<li>the client remembers the timestamp of its most recent write, and the system ensures the serving replica has at least that timestamp
+<ul>
+<li>otherwise another replica serves it or the query waits
+<ul>
+<li>The timestamp may be a logical one (log sequence number) or the system clock (then clock synchronisation is critical; see &quot;Unreliable clocks&quot;).</li>
+</ul>
+</li>
+</ul>
+</li>
+<li>replicas in several regions add complexity: requests needing the leader must be routed to its region.</li>
+</ul>
+</li>
+<li><strong>Cross-device read-after-write:</strong> a user enters data on a desktop browser and views it in a mobile app. Then:
+<ul>
+<li>remembering the last update timestamp is harder, since one device does not know what the other did; the metadata must be centralised</li>
+<li>with replicas in multiple regions, a user's devices may be routed to different regions (home broadband versus cellular)
+<ul>
+<li>if you need the leader, route all of a user's devices to the same region first</li>
+</ul>
+</li>
+</ul>
+</li>
+</ul>
+<p><img src="/book-digest/designing-data-intensive-applications/img/ddia-06-read-your-writes.svg" alt="Figure 6-3: reading your own writes" loading="lazy" /></p>
+<div class="callout c-info"><div class="callout-title">Regions and availability zones</div><div class="callout-body">
+<ul>
+<li>A <strong>region</strong> is one or more datacentres in a single geographic location. Each datacentre is an <strong>availability zone</strong> (zone): a separate physical facility with its own power and cooling. A region has several zones joined by very fast links.</li>
+<li>Latency between zones is low enough that most distributed systems run across zones as if in one. Multi-zone setups survive a zone outage, not a regional outage. Surviving a regional outage needs multiple regions, with higher latency, lower throughput and larger cloud network bills (see &quot;Multi-leader replication topologies&quot;).</li>
+</ul>
+</div></div>
+<h3 id="monotonic-reads">Monotonic reads</h3>
+<ul>
+<li>Reading from asynchronous followers can show things <strong>moving backward in time</strong>
+<ul>
+<li>Figure 6-4: user 2345 makes the same query twice, first to a follower with little lag, then to one with more lag (likely if each refresh is routed to a random server)</li>
+<li>The first returns a comment just added by user 1234; the second returns nothing because the lagging follower has not received that write</li>
+<li>The comment appears, then disappears.</li>
+</ul>
+</li>
+<li><strong>Monotonic reads</strong>
+<ul>
+<li>guarantee this does not happen: if one user makes several reads in sequence they never read older data after newer data</li>
+<li>Weaker than strong consistency, stronger than eventual consistency.</li>
+</ul>
+</li>
+<li>One way:
+<ul>
+<li>each user always reads from the same replica (different users may use different ones), chosen for example by a hash of the user ID instead of at random</li>
+<li>If that replica fails, the user's queries must be rerouted.</li>
+</ul>
+</li>
+</ul>
+<p><img src="/book-digest/designing-data-intensive-applications/img/ddia-06-monotonic-reads.svg" alt="Figure 6-4: time appears to go backward" loading="lazy" /></p>
+<h3 id="consistent-prefix-reads">Consistent prefix reads</h3>
+<ul>
+<li>A violation of causality
+<ul>
+<li>A dialog: Mr</li>
+<li>Poons asks &quot;How far into the future can you see, Mrs</li>
+<li>Cake?&quot; and Mrs</li>
+<li>Cake answers &quot;About 10 seconds usually, Mr</li>
+<li>Poons.&quot; The answer depends on the question.</li>
+</ul>
+</li>
+<li>A third person observes through followers. Mrs. Cake's words reach a follower with little lag, Mr. Poons's with more (Figure 6-5), so the observer hears the answer before the question.</li>
+<li><strong>Consistent prefix reads</strong> guarantee that if writes happen in a certain order, anyone reading them sees them in the same order.</li>
+<li>Mainly a problem in sharded databases (chapter 7): if the database always applied writes in the same order, reads would see a consistent prefix, but different shards often operate independently with no global write order, so a reader may see some parts older and others newer.</li>
+<li>A solution: write causally related data to the same shard (not always efficient). Some algorithms track causal dependencies explicitly (&quot;The happens-before relation and concurrency&quot;).</li>
+</ul>
+<p><img src="/book-digest/designing-data-intensive-applications/img/ddia-06-consistent-prefix.svg" alt="Figure 6-5: answer seen before the question" loading="lazy" /></p>
+<h3 id="solutions-for-replication-lag">Solutions for replication lag</h3>
+<ul>
+<li>With an eventually consistent system, ask how the application behaves if lag grows to minutes or hours
+<ul>
+<li>If &quot;no problem&quot;, fine; if it gives a bad user experience, design for a stronger guarantee such as read-after-write</li>
+<li>Pretending replication is synchronous when it is asynchronous is a recipe for problems.</li>
+</ul>
+</li>
+<li>The application can add guarantees by reading from the leader or a synchronous follower, but doing so in application code is complex and easy to get wrong.</li>
+<li>The simplest model for developers is a database with strong consistency for replicas, such as <strong>linearizability</strong> (chapter 10), and ACID transactions (chapter 8), so you can mostly ignore replication and treat the database as one node
+<ul>
+<li>In the early 2010s NoSQL held that these limited scalability and large systems had to embrace eventual consistency.</li>
+</ul>
+</li>
+<li>Since then, many databases provide strong consistency and transactions plus fault tolerance, availability and scalability
+<ul>
+<li>This is the <strong>NewSQL</strong> trend (see chapter 3): less about SQL, more about new approaches to scalable transaction management.</li>
+</ul>
+</li>
+<li>Yet some applications still choose weaker replication, which can be more resilient to network interruptions and has lower overhead than transactional systems
+<ul>
+<li>the rest of the chapter covers those.</li>
+</ul>
+</li>
+</ul>
+<h2 id="6-4-multi-leader-replication">6.4 Multi-leader replication</h2>
+<ul>
+<li>Single-leader has one major downside: all writes go through one leader, so if you cannot reach it (for example a network interruption) you cannot write.</li>
+<li>A <strong>multi-leader</strong> (active/active, bidirectional) configuration lets more than one node accept writes. Each node that processes a write forwards the change to all the others
+<ul>
+<li>each leader is also a follower of the others.</li>
+</ul>
+</li>
+<li>Synchronous versus asynchronous:
+<ul>
+<li>with leaders A and B and synchronous replication, an interrupted link means you cannot write to A</li>
+<li>Synchronous multi-leader is then like single-leader (B is leader and A forwards writes to it), so the chapter treats only <strong>asynchronous</strong> multi-leader, where any leader can process writes even when cut off from the others.</li>
+</ul>
+</li>
+</ul>
+<h3 id="geographically-distributed-operation">Geographically distributed operation</h3>
+<ul>
+<li>It rarely makes sense within one region:
+<ul>
+<li>benefits rarely outweigh the complexity</li>
+<li>It is reasonable with replicas in several regions (to tolerate a whole-region failure, or to be near users): a <strong>geographically distributed</strong> (geo-distributed, geo-replicated) setup.</li>
+</ul>
+</li>
+<li>Single-leader puts the leader in one region and every write must go there
+<ul>
+<li>Multi-leader has a leader per region (Figure 6-6): ordinary leader-follower replication inside a region (followers possibly in another availability zone), and each region's leader replicates its changes to the other regions' leaders.</li>
+</ul>
+</li>
+</ul>
+<table>
+<thead>
+<tr>
+<th>Aspect</th>
+<th>Single-leader</th>
+<th>Multi-leader</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Performance</td>
+<td>every write crosses the internet to the leader's region: high write latency</td>
+<td>each write is processed locally and replicated asynchronously: inter-region delay hidden</td>
+</tr>
+<tr>
+<td>Regional outage</td>
+<td>failover promotes a follower in another region</td>
+<td>each region keeps operating independently; replication catches up on return</td>
+</tr>
+<tr>
+<td>Network problems</td>
+<td>very sensitive to the inter-region link, as clients wait on it</td>
+<td>tolerates interruptions: each leader keeps accepting writes</td>
+</tr>
+<tr>
+<td>Consistency</td>
+<td>strong guarantees possible, such as serializable transactions (chapter 8)</td>
+<td>much weaker: you cannot guarantee a bank account stays non-negative or that a username is unique, because leaders may accept individually fine writes that together violate the constraint</td>
+</tr>
+</tbody>
+</table>
+<ul>
+<li>The consistency limit is fundamental to distributed systems
+<ul>
+<li>If you must enforce such constraints, use single-leader</li>
+<li>Multi-leader can still provide useful consistency properties for many apps (see &quot;Dealing with conflicting writes&quot;).</li>
+</ul>
+</li>
+<li>Multi-leader is less common than single-leader but supported by many databases (MySQL, Oracle, SQL Server, YugabyteDB), sometimes as an external add-on (Redis Enterprise, EDB Postgres Distributed, pglogical)
+<ul>
+<li>It is often retrofitted, so there are subtle configuration pitfalls and surprising interactions (autoincrement keys, triggers, integrity constraints), and it is often considered dangerous territory to avoid if possible.</li>
+</ul>
+</li>
+</ul>
+<p><img src="/book-digest/designing-data-intensive-applications/img/ddia-06-multi-leader.svg" alt="Figure 6-6: multi-leader replication across regions" loading="lazy" /></p>
+<h3 id="multi-leader-replication-topologies">Multi-leader replication topologies</h3>
+<ul>
+<li>
+<p>A <strong>replication topology</strong> is the set of paths along which writes propagate. With two leaders only one is plausible; with more, several (Figure 6-7):</p>
+<ul>
+<li><strong>all-to-all:</strong> every leader sends writes to every other, the most general</li>
+<li><strong>circular:</strong> each node receives writes from one node and forwards them (plus its own) to one other</li>
+<li><strong>star:</strong> one root node forwards to all others; generalises to a tree (unrelated to a star schema)</li>
+</ul>
+</li>
+<li>
+<p>In circular and star topologies a write passes through several nodes, so nodes forward changes received from others</p>
+<ul>
+<li>To prevent infinite loops, every node has a unique identifier and each write is tagged with the identifiers of all nodes it has passed</li>
+<li>a node ignores a change tagged with its own identifier.</li>
+</ul>
+</li>
+<li>
+<p>Problems:</p>
+<ul>
+<li>circular and star: if one node fails it can interrupt replication between others until fixed, usually by manual reconfiguration
+<ul>
+<li>denser topologies such as all-to-all tolerate faults better since messages take several paths</li>
+</ul>
+</li>
+<li>all-to-all: some links are faster, so messages may <strong>overtake</strong> others (Figure 6-8)
+<ul>
+<li>Client A inserts a row on leader 1 and client B updates that row on leader 3, but leader 2 may receive the update first (an update to a row that does not exist) and the insert later.
+<img src="/book-digest/designing-data-intensive-applications/img/ddia-06-topologies.svg" alt="Figures 6-7 and 6-8: topologies and overtaking writes" loading="lazy" /></li>
+</ul>
+</li>
+</ul>
+</li>
+<li>
+<p>This is a causality problem like consistent prefix reads</p>
+<ul>
+<li>A timestamp on each write is not enough, because clocks are not in sync well enough (chapter 9)</li>
+<li><strong>Version vectors</strong> order events correctly (&quot;Detecting concurrent writes&quot;), but many multi-leader systems do not use good ordering techniques</li>
+<li>Read the documentation and test that your database gives the guarantees you believe.</li>
+</ul>
+</li>
+</ul>
+<h3 id="sync-engines-and-local-first-software">Sync engines and local-first software</h3>
+<ul>
+<li>Multi-leader also fits apps that must work while disconnected, such as calendar apps on phone and laptop: you read meetings and enter new ones at any time, and changes sync to the server and your other devices when next online.</li>
+<li>Every device has a local database replica acting as a leader, with asynchronous multi-leader sync between devices
+<ul>
+<li>Lag can be hours or days</li>
+<li>It is multi-leader replication between regions taken to the extreme: each device a &quot;region&quot; with a very unreliable network.</li>
+</ul>
+</li>
+</ul>
+<p><strong>Real-time collaboration, offline-first and local-first apps</strong></p>
+<ul>
+<li>Google Docs and Sheets, Figma and Linear respond fast because input appears in the UI without a server round trip, and edits reach collaborators with low latency
+<ul>
+<li>Each browser tab with the shared file is a replica and updates replicate asynchronously to other users' devices, so even without offline editing it is multi-leader.</li>
+</ul>
+</li>
+<li>Both need similar infrastructure: capture changes and send them at once (online) or store them locally (offline), receive collaborators' changes, merge them into the local copy, update the UI, and resolve conflicts for concurrent changes.</li>
+<li>A library supporting this is a <strong>sync engine</strong>
+<ul>
+<li>An app that lets you keep editing offline is <strong>offline-first</strong></li>
+<li><strong>Local-first software</strong> is collaborative software that is offline-first and keeps working even if the developer shuts down all their online services, for example with a sync engine using an open sync protocol with several providers</li>
+<li>Git is local-first (without real-time collaboration): sync via GitHub, GitLab or any host.</li>
+</ul>
+</li>
+</ul>
+<p><strong>Pros and cons of sync engines</strong></p>
+<ul>
+<li>The dominant web-app style keeps little client state and asks the server each time
+<ul>
+<li>A sync engine keeps persistent client state and moves server communication to a background process</li>
+<li>Advantages:</li>
+<li>local data means a faster UI; some apps aim to respond in the next graphics frame, 16 ms at 60 Hz</li>
+<li>working offline is valuable (mobile); with a sync engine offline is just a very large network delay, so no separate offline mode</li>
+<li>simpler frontend programming: reads and writes on local data almost never fail, giving a more declarative style, instead of error handling for every service call</li>
+<li>with a reactive programming model, real-time display of others' edits is easy to implement</li>
+</ul>
+</li>
+<li>Limit:
+<ul>
+<li>sync engines work best when all data a user may need is downloaded in advance, so they are unsuitable for very large data: a user's own files, fine</li>
+<li>an ecommerce site's whole catalogue, no.</li>
+</ul>
+</li>
+<li>History:
+<ul>
+<li>Lotus Notes pioneered the idea in the 1980s without the term</li>
+<li>Today: proprietary backends (Google Firestore, Realm, Ditto) and open source ones suited to local-first (PouchDB/CouchDB, Automerge, Yjs).</li>
+</ul>
+</li>
+<li>Multiplayer games have a similar need; the game-development term is <strong>netcode</strong>, with game-specific techniques not covered.</li>
+</ul>
+<h2 id="6-5-dealing-with-conflicting-writes">6.5 Dealing with conflicting writes</h2>
+<ul>
+<li>The biggest problem with multi-leader replication, in geo-distributed servers and in sync engines alike, is <strong>write conflicts</strong>: concurrent writes on different leaders.</li>
+<li>Figure 6-9:
+<ul>
+<li>a wiki page edited by two users at once</li>
+<li>User 1 changes the title from A to B, user 2 independently from A to C</li>
+<li>Each is accepted by its local leader, and the conflict appears on asynchronous replication</li>
+<li>A single-leader database does not have this.</li>
+</ul>
+</li>
+</ul>
+<div class="callout c-info"><div class="callout-title">What &quot;concurrent&quot; means</div><div class="callout-body">
+<ul>
+<li>Two writes are concurrent when neither was aware of the other when written. It does not matter whether they happened at the same moment (offline edits may be far apart in time); what matters is whether one was made in a state where the other had already taken effect.</li>
+</ul>
+</div></div>
+<h3 id="conflict-avoidance">Conflict avoidance</h3>
+<ul>
+<li>Prevent conflicts: if all writes to a record go through the same leader, no conflict. Impossible for offline sync clients, sometimes possible in geo-replicated servers.</li>
+<li>Example: when users edit only their own data, route each user to a &quot;home&quot; region and always use that region's leader; per user it is single-leader.</li>
+<li>It breaks when the designated leader changes (a region fails, or a user moves), since a write during the change can conflict.</li>
+<li>Unique IDs: with two leaders and an autoincrement counter, one leader issues only odd numbers and the other even ones. Other schemes: &quot;ID generators and logical clocks&quot;.</li>
+</ul>
+<h3 id="last-write-wins-discarding-concurrent-writes">Last write wins (discarding concurrent writes)</h3>
+<ul>
+<li>If conflicts cannot be avoided, the simplest resolution tags each write with a timestamp and keeps the one with the greatest
+<ul>
+<li>Equal timestamps: compare values (for strings, the earlier alphabetically)</li>
+<li>This is <strong>last write wins (LWW)</strong>.</li>
+</ul>
+</li>
+<li>Misleading name:
+<ul>
+<li>for concurrent writes the &quot;most recent&quot; is undefined, so the timestamp order is essentially random</li>
+<li>In practice one concurrent write is chosen randomly and the others are <strong>silently discarded</strong>, though their leaders accepted them</li>
+<li>Replicas converge, <strong>at the cost of data loss</strong>.</li>
+</ul>
+</li>
+<li>Fine if you avoid conflicts (insert unique keys, never update). Otherwise decide whether lost updates are a problem; if so use another approach.</li>
+<li>With real-time clock timestamps it is sensitive to clock synchronisation: a node with a fast clock can make your later write lose. A logical clock fixes this.</li>
+</ul>
+<h3 id="manual-conflict-resolution">Manual conflict resolution</h3>
+<ul>
+<li>Like Git merge conflicts
+<ul>
+<li>A database cannot halt replication until a human acts, so it stores all concurrently written values as <strong>siblings</strong> (here B and C)
+<ul>
+<li>the next read returns all of them and you resolve in application code (for example concatenate to B/C) or by asking the user, then write the result back</li>
+</ul>
+</li>
+<li>CouchDB works this way</li>
+<li>Problems:</li>
+<li>the API changes: a title becomes a set of strings, usually one element, sometimes several</li>
+<li>asking users to merge is a lot of work for developer (a conflict UI) and user (confused about what and why); automatic merging is often better</li>
+<li>careless automatic merging surprises: Amazon's shopping cart once merged concurrent updates as a set union, so an item removed on one sibling reappeared (Figure 6-10: device 1 removes Book, device 2 removes DVD; after merge both reappear)</li>
+<li>several nodes may resolve the same conflict concurrently, creating a new conflict, or resolve it inconsistently (B/C versus C/B, merging to B/C/C/B)</li>
+</ul>
+</li>
+</ul>
+<h3 id="automatic-conflict-resolution">Automatic conflict resolution</h3>
+<ul>
+<li>For many applications the best approach is an algorithm that merges concurrent writes into a consistent state: replicas that processed the same writes end in the same state in any order (<strong>convergence</strong>)
+<ul>
+<li>Eventual consistency plus convergence is <strong>strong eventual consistency</strong>.</li>
+</ul>
+</li>
+<li>LWW is a simple example. Better algorithms preserve the intended effect of all updates:
+<ul>
+<li><strong>text:</strong> detect inserted and deleted characters between versions and keep all insertions and deletions; concurrent inserts at one position are ordered deterministically</li>
+<li><strong>collections</strong> (an ordered to-do list or unordered cart): merge like text by tracking insertions and deletions; tracking that Book and DVD were deleted gives Cart = {Soap}</li>
+<li><strong>counters</strong> (likes): count increments and decrements per sibling and add them, with no double counting and no dropped updates</li>
+<li><strong>key-value maps:</strong> merge same-key updates with one of the above for the values; different keys are independent</li>
+</ul>
+</li>
+<li>Limits:
+<ul>
+<li>to enforce &quot;a list holds at most five items&quot; when users concurrently add beyond five, you must drop some</li>
+<li>Automatic resolution still builds many useful apps, and for collaborative offline-first or local-first apps conflict resolution is inevitable and best automated.</li>
+</ul>
+</li>
+</ul>
+<h3 id="crdts-and-operational-transformation">CRDTs and operational transformation</h3>
+<ul>
+<li>Two families: <strong>conflict-free replicated datatypes (CRDTs)</strong> and <strong>operational transformation (OT)</strong>. Different philosophies and performance, both able to merge all the types above.</li>
+<li>Figure 6-11: two replicas start with <code>ice</code>. One prepends <code>n</code> to make <code>nice</code>; concurrently the other appends <code>!</code> to make <code>ice!</code>. Both merge to <code>nice!</code>, differently:
+<ul>
+<li><strong>OT:</strong>
+<ul>
+<li>record the index of each edit (<code>n</code> at index 0, <code>!</code> at index 3)</li>
+<li>Applying <code>!</code> at index 3 to <code>nice</code> would give <code>nic!e</code>, so transform its index to 4 to account for the earlier insert.</li>
+</ul>
+</li>
+<li><strong>CRDT:</strong>
+<ul>
+<li>give each character a unique immutable ID (<code>1A</code> for <code>i</code>, <code>2A</code> for <code>c</code>, ...) and address positions by ID, not index</li>
+<li>The <code>!</code> operation carries its own ID (<code>4B</code>) and the ID of the character it follows (<code>3A</code>); inserting at the start uses <code>nil</code> as predecessor</li>
+<li>Concurrent inserts at the same position are ordered by ID</li>
+<li>Replicas converge without transformation.</li>
+</ul>
+</li>
+</ul>
+</li>
+<li>Lists, arrays, key-value maps and other types work similarly; combining the advantages of both in one algorithm is possible.</li>
+<li>OT is most used for real-time collaborative text editing such as Google Docs
+<ul>
+<li>CRDTs appear in distributed databases such as Redis Enterprise, Riak and Azure Cosmos DB. JSON sync engines use CRDTs (Automerge, Yjs) or OT (ShareDB).</li>
+</ul>
+</li>
+</ul>
+<p><img src="/book-digest/designing-data-intensive-applications/img/ddia-06-conflicts.svg" alt="Figures 6-9 to 6-11: conflicts, the cart anomaly and OT versus CRDT" loading="lazy" /></p>
+<h3 id="types-of-conflict">Types of conflict</h3>
+<ul>
+<li>Some conflicts are clear (two writes set the same field to different values, Figure 6-9)
+<ul>
+<li>Others are subtle: a meeting room booking system inserts a record per booking and must forbid overlapping bookings for a room</li>
+<li>Even if the app checks availability first, two bookings made close together both see the room free before inserting</li>
+<li>No quick answer; chapter 8 shows more conflicts and chapter 13 covers scalable detection and resolution.</li>
+</ul>
+</li>
+</ul>
+<h2 id="6-6-leaderless-replication">6.6 Leaderless replication</h2>
+<ul>
+<li>Single-leader and multi-leader send a write to one node (the leader), and the system copies it
+<ul>
+<li>the leader fixes the order of writes. <strong>Leaderless</strong> systems abandon the leader: any replica accepts writes directly from clients.</li>
+</ul>
+</li>
+<li>Some of the earliest replicated systems were leaderless, then forgotten in the relational era, and became fashionable again after Amazon used it for its in-house <strong>Dynamo</strong> in 2007
+<ul>
+<li>Riak, Cassandra and ScyllaDB are open source datastores inspired by it, so this is <strong>Dynamo-style</strong>.</li>
+</ul>
+</li>
+</ul>
+<div class="callout c-warning"><div class="callout-title">Dynamo is not DynamoDB</div><div class="callout-body">
+<ul>
+<li>The original Dynamo was described in a paper but never released outside Amazon. DynamoDB, a more recent Amazon cloud database, has a completely different architecture: single-leader replication based on Multi-Paxos.</li>
+</ul>
+</div></div>
+<ul>
+<li>In some implementations the client sends writes to several replicas itself
+<ul>
+<li>in others a coordinator node does so for the client. Unlike a leader, the coordinator does not enforce an order of writes, a difference with profound consequences.</li>
+</ul>
+</li>
+</ul>
+<h3 id="writing-to-the-database-when-a-node-is-down">Writing to the database when a node is down</h3>
+<ul>
+<li>Three replicas, one down for a reboot. Single-leader may need a failover. Leaderless has no failover: all replicas are equal (Figure 6-12).</li>
+<li>Client 1234 sends the write to all three in parallel
+<ul>
+<li>two accept it and one misses it. If two of three acknowledgements suffice, the write is successful and the client ignores the one that missed.</li>
+</ul>
+</li>
+<li>When the down node returns, it is missing writes, so reads from it may be stale
+<ul>
+<li>So reads also go to several nodes in parallel and may differ</li>
+<li>To tell which is current, every written value carries a version number or timestamp; the client takes the greatest (even if only one replica returned it).</li>
+</ul>
+</li>
+</ul>
+<p><img src="/book-digest/designing-data-intensive-applications/img/ddia-06-leaderless.svg" alt="Figure 6-12: quorum write, quorum read and repair" loading="lazy" /></p>
+<h3 id="catching-up-on-missed-writes">Catching up on missed writes</h3>
+<ul>
+<li>Dynamo-style datastores use:
+<ul>
+<li><strong>Read repair:</strong>
+<ul>
+<li>the client sees a stale response in a parallel read and writes the newer value back</li>
+<li>In Figure 6-12 user 2345 gets version 6 from replica 3 and version 7 from replicas 1 and 2, so it writes version 7 to replica 3</li>
+<li>Works well for values read often.</li>
+</ul>
+</li>
+<li><strong>Hinted handoff:</strong> if a replica is unavailable another stores its writes as hints, sends them when it returns and deletes them. Helps even for values never read.</li>
+<li><strong>Anti-entropy:</strong> a background process compares replicas and copies missing data, in no particular order and with possibly a long delay, unlike a leader's replication log.</li>
+</ul>
+</li>
+</ul>
+<h3 id="using-quorums-for-reading-and-writing">Using quorums for reading and writing</h3>
+<ul>
+<li>With n replicas, each write must be confirmed by <strong>w</strong> nodes and each read must query at least <strong>r</strong> nodes
+<ul>
+<li>If <strong>w + r &gt; n</strong>, a read gets an up-to-date value, since at least one of the r nodes read must have the latest write</li>
+<li>These are <strong>quorum</strong> reads and writes; r and w are the minimum votes needed.</li>
+</ul>
+</li>
+<li>Example n = 3, w = 2, r = 2 (Figure 6-12)
+<ul>
+<li>Typical: n odd (3 or 5), w = r = (n + 1) / 2 rounded up</li>
+<li>A read-heavy workload can use w = n and r = 1: faster reads, but one failed node fails all writes.</li>
+</ul>
+</li>
+<li>There may be more than n nodes in the cluster; a value lives on only n of them, which allows sharding (chapter 7).</li>
+<li>Tolerance:
+<ul>
+<li>if w &lt; n you can still write with a node down</li>
+<li>if r &lt; n you can still read. With n = 3, w = 2, r = 2 tolerate one unavailable node</li>
+<li>with n = 5, w = 3, r = 3 tolerate two (Figure 6-13).</li>
+</ul>
+</li>
+<li>Requests normally go to all n replicas in parallel
+<ul>
+<li>w and r say how many you wait for. If fewer than w or r respond, the operation errors. A node may be unavailable for any reason (crash, full disk, network)</li>
+<li>only success matters.</li>
+</ul>
+</li>
+</ul>
+<h3 id="understanding-the-limitations-of-quorum-consistency">Understanding the limitations of quorum consistency</h3>
+<ul>
+<li>With w + r &gt; n the read and write sets overlap in at least one node
+<ul>
+<li>Usually r and w are majorities (more than n/2), tolerating up to n/2 rounded down failures, but quorums need only overlap</li>
+<li>other assignments are possible.</li>
+</ul>
+</li>
+<li>Smaller w and r (w + r &lt;= n) means stale reads are more likely, but lower latency and higher availability: only when reachable replicas fall below w or r does the database stop accepting writes or reads.</li>
+<li>Even with w + r &gt; n, edge cases are confusing:
+<ul>
+<li>a node with a new value fails and is restored from a replica with an old value, so replicas with the new value may fall below w</li>
+<li>during rebalancing (chapter 7) nodes disagree on which should hold the n replicas, so read and write quorums may not overlap</li>
+<li>a read concurrent with a write may or may not see it; one read may see the new value and a later one the old (see &quot;Implementing linearizable systems&quot;)</li>
+<li>a write that succeeded on some replicas but failed overall (fewer than w) is not rolled back, so after a failed write reads may or may not return it</li>
+<li>with real-time clock timestamps (Cassandra and ScyllaDB), a node with a faster clock can silently drop writes (see LWW; &quot;Relying on synchronized clocks&quot;)</li>
+<li>concurrent writes may be applied in different orders on different replicas, causing a conflict (&quot;Detecting concurrent writes&quot;)</li>
+</ul>
+</li>
+<li>So quorums look like a guarantee but are not:
+<ul>
+<li>Dynamo-style databases suit use cases that tolerate eventual consistency. w and r tune the probability of stale reads</li>
+<li>do not treat them as absolute guarantees.</li>
+</ul>
+</li>
+</ul>
+<p><img src="/book-digest/designing-data-intensive-applications/img/ddia-06-quorum.svg" alt="Figure 6-13: quorum overlap" loading="lazy" /></p>
+<h3 id="monitoring-staleness">Monitoring staleness</h3>
+<ul>
+<li>Monitor whether databases return up-to-date results, and alert if replication falls behind (network problem, overloaded node).</li>
+<li>Leader-based: the database exposes replication lag, which is possible because every node has a position in the log (writes applied): leader position minus follower position is the lag.</li>
+<li>Leaderless has no fixed write order, so monitoring is harder
+<ul>
+<li>The number of hints stored for handoff is a health signal but hard to interpret</li>
+<li>Eventual consistency is deliberately vague, but for operability you need to quantify &quot;eventual&quot;.</li>
+</ul>
+</li>
+</ul>
+<h3 id="single-leader-versus-leaderless-performance">Single-leader versus leaderless performance</h3>
+<ul>
+<li>Single-leader can give strong consistency that is hard or impossible in leaderless, but reading from the leader to be current has costs:
+<ul>
+<li>read throughput is limited by the leader</li>
+<li>on leader failure you wait for detection and failover; even a quick one raises response times, a long one means unavailability</li>
+<li>leader performance problems (overload, contention) hit users immediately</li>
+</ul>
+</li>
+<li>Leaderless is more resilient:
+<ul>
+<li>no failover, and requests go to several replicas in parallel, so one slow or unavailable replica has little effect</li>
+<li>the client uses the fastest responses. Using the fastest responses is <strong>request hedging</strong>, and it can significantly reduce tail latency.</li>
+</ul>
+</li>
+<li>The resilience comes from not distinguishing normal from failure
+<ul>
+<li>This helps with <strong>gray failures</strong> (a node degraded and slow but not down) and overload (recovery by hinted handoff adds load)</li>
+<li>a leader system must decide whether to fail over, which itself causes disruption.</li>
+</ul>
+</li>
+<li>Leaderless has performance problems too:
+<ul>
+<li>a replica must detect that another is down to store hints, and the handoff adds load when the system is already strained</li>
+<li>more replicas means larger quorums and more responses to wait for, raising the chance of hitting a slow one; in practice seldom more than four of seven or five of nine</li>
+<li>a large network interruption cutting a client off from many replicas can make a quorum impossible
+<ul>
+<li>some databases allow any reachable replica to accept the write: a <strong>sloppy quorum</strong> (Riak and Dynamo) or consistency level <code>ANY</code> (Cassandra and ScyllaDB)
+<ul>
+<li>No guarantee later reads see it, but it may beat failing</li>
+</ul>
+</li>
+</ul>
+</li>
+</ul>
+</li>
+<li>Multi-leader can be even more resilient to network interruptions (only one local leader is needed), but reads can be arbitrarily stale
+<ul>
+<li>Quorums are a compromise: good fault tolerance and a high likelihood of reading current data.</li>
+</ul>
+</li>
+</ul>
+<h3 id="multi-region-operation">Multi-region operation</h3>
+<ul>
+<li>Leaderless suits multi-region operation, designed to tolerate conflicting concurrent writes, network interruptions and latency spikes.</li>
+<li>Cassandra and ScyllaDB:
+<ul>
+<li>a client picks a <strong>coordinator</strong> in its local region</li>
+<li>it forwards the write to all replicas in its region and to one replica in every other region, which forwards to the others there, avoiding repeated cross-region requests
+<ul>
+<li>Consistency levels choose how many responses are needed: a quorum across all regions, a separate quorum per region, or a quorum only in the local region (avoids waiting on other regions, more likely stale).</li>
+</ul>
+</li>
+</ul>
+</li>
+<li>Riak keeps all client-to-node communication within one region (n is replicas in one region)
+<ul>
+<li>cross-region replication between clusters is asynchronous in the background, like multi-leader.</li>
+</ul>
+</li>
+</ul>
+<h2 id="6-7-detecting-concurrent-writes">6.7 Detecting concurrent writes</h2>
+<ul>
+<li>As in multi-leader, leaderless allows concurrent writes to one key
+<ul>
+<li>Conflicts may be detected at write time, or later in read repair, hinted handoff or anti-entropy</li>
+<li>Events arrive in different orders because of variable delays and partial failures.</li>
+</ul>
+</li>
+<li>Figure 6-14:
+<ul>
+<li>clients A and B write key X in a three-node store at the same time</li>
+<li>Node 1 gets A's write but never B's (a transient outage)</li>
+<li>Node 2 gets A then B</li>
+<li>Node 3 gets B then A</li>
+<li>If each node simply overwrote, they become permanently inconsistent: node 2 thinks X is B, the others A.</li>
+</ul>
+</li>
+<li>To converge use a conflict resolution mechanism:
+<ul>
+<li>LWW (Cassandra and ScyllaDB), manual resolution, or CRDTs (Riak)</li>
+<li>LWW is easy (higher timestamp overwrites lower), but a timestamp cannot tell whether two values truly conflict (concurrent) or one followed the other</li>
+<li>Explicit resolution needs to detect concurrent writes.</li>
+</ul>
+</li>
+</ul>
+<h3 id="the-happens-before-relation-and-concurrency">The happens-before relation and concurrency</h3>
+<ul>
+<li>Figure 6-8:
+<ul>
+<li>A's insert happens before B's increment, since B increments the value A inserted: B is <strong>causally dependent</strong> on A</li>
+<li>Figure 6-14: the two writes are concurrent, since neither client knew the other was writing.</li>
+</ul>
+</li>
+<li>Operation A <strong>happens before</strong> B if B knows about A, depends on A or builds on A. Two operations are <strong>concurrent if neither happens before the other</strong>.</li>
+<li>For any two operations there are three possibilities:
+<ul>
+<li>A before B, B before A, or concurrent</li>
+<li>If one happened before the other the later overwrites the earlier; if concurrent there is a conflict to resolve</li>
+<li>We need an algorithm to tell which case applies.</li>
+</ul>
+</li>
+</ul>
+<p><img src="/book-digest/designing-data-intensive-applications/img/ddia-06-concurrent-writes.svg" alt="Figure 6-14: concurrent writes with no defined order" loading="lazy" /></p>
+<h3 id="concurrency-time-and-relativity">Concurrency, time and relativity</h3>
+<ul>
+<li>Concurrent does not mean &quot;at the same time&quot;:
+<ul>
+<li>because of clock problems it is hard to tell whether two things happened at exactly the same time (chapter 9)</li>
+<li>Two operations are <strong>concurrent if both are unaware of each other</strong>, whatever the physical time.</li>
+</ul>
+</li>
+<li>People link this to special relativity:
+<ul>
+<li>events too far apart for light to travel between them cannot affect each other</li>
+<li>In computers, operations can be concurrent even though light would have allowed one to affect the other: a slow or interrupted network can keep one operation from learning of another that happened some time earlier.</li>
+</ul>
+</li>
+</ul>
+<h3 id="capturing-the-happens-before-relationship">Capturing the happens-before relationship</h3>
+<ul>
+<li>Start with one replica, then generalise. The algorithm:
+<ul>
+<li>the server keeps a <strong>version number</strong> per key, increments it on every write, and stores it with the value</li>
+<li>a client <strong>must read a key before writing</strong>; the server returns <strong>all siblings</strong> (values not overwritten) plus the latest version number</li>
+<li>a write includes the version number from the prior read, and the client merges all values it received (for example with a CRDT, with user input)
+<ul>
+<li>the response returns all siblings too, which lets writes chain (as in the cart example)</li>
+</ul>
+</li>
+<li>on a write with a version number, the server may overwrite all values with that version or below (they were merged into the new value) but must keep values with a higher version (concurrent with the incoming write)</li>
+</ul>
+</li>
+<li>The server detects concurrency from version numbers alone, without interpreting the value, which can be any data structure
+<ul>
+<li>A write without a version number is concurrent with everything: it overwrites nothing and shows up as another sibling.</li>
+</ul>
+</li>
+<li>Figure 6-15: two clients add to one shopping cart (or two air traffic controllers adding aircraft to a sector). Five writes:
+<ol>
+<li>client 1 adds milk: first write, stored as version 1, echoed back with the version</li>
+<li>client 2 adds eggs, unaware of the milk: stored as version 2; the server keeps <code>eggs</code> and <code>milk</code> as siblings and returns both with version 2</li>
+<li>client 1, unaware of eggs, adds flour and sends <code>[milk, flour]</code> with version 1: the server sees it supersedes <code>[milk]</code> but is concurrent with <code>[eggs]</code>, assigns version 3, overwrites <code>[milk]</code>, keeps <code>[eggs]</code>, returns both</li>
+<li>client 2 (holding <code>[milk]</code> and <code>[eggs]</code>) merges and adds ham: <code>[eggs, milk, ham]</code>, sent with version 2; the server sees it overwrites <code>[eggs]</code> but is concurrent with <code>[milk, flour]</code>, so the two values left are <code>[milk, flour]</code> (version 3) and <code>[eggs, milk, ham]</code> (version 4)</li>
+<li>client 1 (holding <code>[milk, flour]</code> and <code>[eggs]</code>) merges and adds bacon: <code>[milk, flour, eggs, bacon]</code> with version 3; this overwrites <code>[milk, flour]</code> but is concurrent with <code>[eggs, milk, ham]</code>, which is kept</li>
+</ol>
+</li>
+<li>Figure 6-16 draws the causal dependencies:
+<ul>
+<li>arrows show which operation knew about or depended on which</li>
+<li>Clients are never fully up to date, since another operation is always concurrent, but old versions get overwritten and <strong>no writes are lost</strong>.</li>
+</ul>
+</li>
+</ul>
+<p><img src="/book-digest/designing-data-intensive-applications/img/ddia-06-version-vectors.svg" alt="Figures 6-15 and 6-16: version numbers capture causality" loading="lazy" /></p>
+<h3 id="version-vectors">Version vectors</h3>
+<ul>
+<li>Several leaderless replicas accepting writes need a <strong>version number per replica as well as per key</strong>: each replica increments its own number on a write and tracks the numbers it has seen from the others
+<ul>
+<li>The collection of all replicas' version numbers is a <strong>version vector</strong></li>
+<li>The most interesting variant is the <strong>dotted version vector</strong>, used in Riak 2.0.</li>
+</ul>
+</li>
+<li>Like the version numbers above, version vectors go to clients on reads and come back on writes (Riak encodes it as a string called <strong>causal context</strong>)
+<ul>
+<li>They let the database tell overwrites from concurrent writes, and make it safe to read from one replica and write to another: siblings may result, but no data is lost if they are merged correctly.</li>
+</ul>
+</li>
+<li>A version vector is sometimes called a <strong>vector clock</strong>, though they differ subtly; when comparing replica state, version vectors are the right structure.</li>
+</ul>
+<h2 id="summary-points">Summary points</h2>
+<ul>
+<li>Replication serves:
+<ul>
+<li><strong>high availability:</strong> keep running when a machine, zone or region goes down</li>
+<li><strong>durability:</strong> do not lose data if a machine or region fails permanently</li>
+<li><strong>disconnected operation:</strong> keep working through a network interruption</li>
+<li><strong>latency:</strong> put data near users</li>
+<li><strong>scalability:</strong> serve more reads than one machine can</li>
+</ul>
+</li>
+<li>It is simple in concept and tricky in practice: it needs careful thought about concurrency, faults and their consequences (at minimum unavailable nodes and network interruptions, not counting silent corruption from software or hardware errors).</li>
+<li>Three approaches:
+<ul>
+<li><strong>single-leader:</strong> all writes to one leader that streams changes to followers; reads from any replica but follower reads may be stale</li>
+<li><strong>multi-leader:</strong> writes to any of several leaders that stream changes to each other and to followers</li>
+<li><strong>leaderless:</strong> write to several nodes and read from several in parallel to detect and fix stale nodes</li>
+</ul>
+</li>
+<li>Single-leader is popular because it is easy to understand and offers strong consistency
+<ul>
+<li>Multi-leader and leaderless are more robust to faulty nodes, network interruptions and latency spikes, at the cost of conflict resolution and weaker consistency.</li>
+</ul>
+</li>
+<li>Synchronous versus asynchronous has a profound effect during faults: promoting an asynchronous follower after a leader fails can lose recently committed data.</li>
+<li>Consistency models for replication lag:
+<ul>
+<li><strong>read-after-write</strong> (users see what they submitted)</li>
+<li><strong>monotonic reads</strong> (never see an earlier state after a later one)</li>
+<li><strong>consistent prefix reads</strong> (see data in a causally sensible order, such as a question before its reply).</li>
+</ul>
+</li>
+<li>Convergence for multi-leader and leaderless:
+<ul>
+<li>a version vector or similar to detect concurrent writes, and a conflict resolution algorithm such as a CRDT to merge them</li>
+<li>LWW and manual resolution are also possible.</li>
+</ul>
+</li>
+<li>The chapter assumed every replica holds the whole database; chapter 7 covers sharding.</li>
+</ul>
+<details class="callout c-note"><summary>Terms to carry forward</summary><div class="callout-body">
+<ul>
+<li><strong>Replica, leader, follower, replication log, synchronous, asynchronous, semisynchronous, quorum.</strong></li>
+<li><strong>Failover, split brain, fencing, timeout, catch-up recovery, log sequence number.</strong></li>
+<li><strong>Statement-based, WAL shipping, logical (row-based) log, change data capture.</strong></li>
+<li><strong>Replication lag, eventual consistency, read-after-write, monotonic reads, consistent prefix reads.</strong></li>
+<li><strong>Multi-leader, replication topology (all-to-all, circular, star), sync engine, offline-first, local-first.</strong></li>
+<li><strong>Write conflict, last write wins, siblings, CRDT, operational transformation, strong eventual consistency.</strong></li>
+<li><strong>Leaderless, Dynamo-style, read repair, hinted handoff, anti-entropy, w + r &gt; n, sloppy quorum, request hedging.</strong></li>
+<li><strong>Happens-before, concurrent, version vector, dotted version vector, vector clock.</strong></li>
+</ul>
+</div></details>
+<h2 id="q-a">Q&amp;A</h2>
+<h2 id="source">Source</h2>
+<ul>
+<li>Martin Kleppmann and Chris Riccomini, <em>Designing Data-Intensive Applications</em>, 2nd edition, O'Reilly Media, 2026, chapter 6, <a href="https://www.oreilly.com/library/view/designing-data-intensive-applications/9781098119058/ch06.html" target="_blank" rel="noopener noreferrer">https://www.oreilly.com/library/view/designing-data-intensive-applications/9781098119058/ch06.html</a></li>
+<li>Opening quote: Douglas Adams, <em>Mostly Harmless</em> (1992).</li>
+<li>&quot;Eventual consistency&quot; attribution (Terry et al.; Vogels) is as stated in the chapter. Its other references are in the book and at <a href="https://github.com/ept/ddia2-references" target="_blank" rel="noopener noreferrer">https://github.com/ept/ddia2-references</a> .</li>
+</ul>
+<h2 id="related">Related</h2>
+<ul>
+<li><a href="/book-digest/designing-data-intensive-applications/ddia-05-encoding-and-evolution/">DDIA 5: Encoding and Evolution</a></li>
+<li><a href="/book-digest/designing-data-intensive-applications/ddia-07-sharding/">DDIA 7: Sharding</a></li>
+</ul>
+<nav class="pager"><a href="/book-digest/designing-data-intensive-applications/ddia-05-encoding-and-evolution/">&larr; DDIA 5: Encoding and Evolution</a><a href="/book-digest/designing-data-intensive-applications/">Contents</a><a href="/book-digest/designing-data-intensive-applications/ddia-07-sharding/">DDIA 7: Sharding &rarr;</a></nav></main>
+<style>
+main img{cursor:zoom-in}
+#zb{position:fixed;inset:0;background:rgba(0,0,0,.92);z-index:9999;display:none;touch-action:none;overflow:hidden}
+#zb img{position:absolute;left:0;top:0;transform-origin:0 0;max-width:none;background:#fff;border-radius:6px;user-select:none;-webkit-user-drag:none;cursor:grab}
+#zx{position:fixed;top:10px;right:12px;z-index:10000;display:none;font:600 15px system-ui;color:#fff;background:rgba(255,255,255,.18);border:0;border-radius:20px;padding:8px 14px}
+</style>
+<div id="zb"></div><button id="zx" aria-label="Close">Close</button>
+<script>
+(function(){
+var zb=document.getElementById('zb'),zx=document.getElementById('zx'),im=null,s=1,x=0,y=0,mn=1,P={},d0=0,s0=1,last=0,moved=false;
+function ap(){im.style.transform='translate('+x+'px,'+y+'px) scale('+s+')';}
+function fit(){var W=zb.clientWidth,H=zb.clientHeight,w=im.naturalWidth||W,h=im.naturalHeight||H;mn=Math.min(W/w,H/h,1);im.style.width=w+'px';im.style.height=h+'px';s=mn;x=(W-w*s)/2;y=(H-h*s)/2;ap();}
+function clamp(){var W=zb.clientWidth,H=zb.clientHeight,w=im.naturalWidth*s,h=im.naturalHeight*s;x=w<=W?(W-w)/2:Math.min(0,Math.max(W-w,x));y=h<=H?(H-h)/2:Math.min(0,Math.max(H-h,y));}
+function zoomAt(cx,cy,ns){ns=Math.max(mn,Math.min(ns,mn*8));x=cx-(cx-x)*ns/s;y=cy-(cy-y)*ns/s;s=ns;clamp();ap();}
+function open(src,alt){im=new Image();im.alt=alt||'';im.draggable=false;zb.innerHTML='';zb.appendChild(im);zb.style.display='block';zx.style.display='block';document.body.style.overflow='hidden';im.onload=fit;im.src=src;if(im.complete&&im.naturalWidth)fit();}
+function close(){zb.style.display='none';zx.style.display='none';zb.innerHTML='';document.body.style.overflow='';P={};}
+document.addEventListener('click',function(e){var t=e.target;if(t.tagName==='IMG'&&t.closest('main')&&zb.style.display!=='block'){e.preventDefault();open(t.currentSrc||t.src,t.alt);}});
+zx.addEventListener('click',close);
+document.addEventListener('keydown',function(e){if(e.key==='Escape')close();});
+zb.addEventListener('wheel',function(e){e.preventDefault();zoomAt(e.clientX,e.clientY,s*(e.deltaY<0?1.15:1/1.15));},{passive:false});
+zb.addEventListener('pointerdown',function(e){zb.setPointerCapture(e.pointerId);P[e.pointerId]={x:e.clientX,y:e.clientY};moved=false;var k=Object.keys(P);if(k.length===2){var a=P[k[0]],b=P[k[1]];d0=Math.hypot(a.x-b.x,a.y-b.y);s0=s;}});
+zb.addEventListener('pointermove',function(e){if(!P[e.pointerId])return;var k=Object.keys(P),o=P[e.pointerId];if(k.length===1){x+=e.clientX-o.x;y+=e.clientY-o.y;if(Math.abs(e.clientX-o.x)+Math.abs(e.clientY-o.y)>2)moved=true;P[e.pointerId]={x:e.clientX,y:e.clientY};clamp();ap();}else if(k.length===2){P[e.pointerId]={x:e.clientX,y:e.clientY};var a=P[k[0]],b=P[k[1]];moved=true;zoomAt((a.x+b.x)/2,(a.y+b.y)/2,s0*Math.hypot(a.x-b.x,a.y-b.y)/d0);}});
+function up(e){if(!P[e.pointerId])return;var wasOne=Object.keys(P).length===1;delete P[e.pointerId];if(wasOne&&!moved){var n=Date.now();if(n-last<300){zoomAt(e.clientX,e.clientY,s>mn*1.5?mn:mn*3);last=0;}else last=n;}}
+zb.addEventListener('pointerup',up);zb.addEventListener('pointercancel',function(e){delete P[e.pointerId];});
+})();
+</script>
+<script>
+(function(){
+var h=document.documentElement;
+if(!/(^|\s)k(\s|$)/.test(h.className))return;
+try{
+var main=document.querySelector('main');if(!main)return;
+var G=32,W=0,PH=0,pg=0,np=1,fs=1.25,KEY='kpg:'+location.pathname,tm=null;
+function ls(k,v){try{if(v===undefined)return localStorage.getItem(k);localStorage.setItem(k,v);}catch(e){}return null;}
+var s0=parseFloat(ls('kfs'));if(s0>0.8&&s0<2.6)fs=s0;
+var kp=document.createElement('div');kp.id='kp';
+while(main.firstChild)kp.appendChild(main.firstChild);
+main.appendChild(kp);
+var f=document.createElement('div');f.id='kf';
+f.innerHTML='<button id="kfm" type="button">A&minus;</button><button id="kfp" type="button">A+</button><button id="kpv" type="button">&lsaquo; Back</button><span id="kn">1 / 1</span><button id="knx" type="button">Next &rsaquo;</button><a href="?kindle=0">Exit</a>';
+document.body.appendChild(f);
+h.className+=' kp';
+var kn=document.getElementById('kn'),bp=document.getElementById('kpv'),bn=document.getElementById('knx');
+function lay(keep){
+  var fr=np>1?pg/(np-1):0;
+  document.body.style.height=window.innerHeight+'px';
+  document.body.style.fontSize=fs+'em';
+  var cs=getComputedStyle(main);
+  W=Math.floor(main.clientWidth-parseFloat(cs.paddingLeft)-parseFloat(cs.paddingRight));
+  PH=Math.floor(main.clientHeight-parseFloat(cs.paddingTop)-parseFloat(cs.paddingBottom));
+  if(W<100||PH<100)return;
+  kp.style.width=W+'px';kp.style.height=PH+'px';
+  kp.style.webkitColumnWidth=W+'px';kp.style.columnWidth=W+'px';
+  kp.style.webkitColumnGap=G+'px';kp.style.columnGap=G+'px';
+  var im=kp.getElementsByTagName('img');
+  for(var i=0;i<im.length;i++)im[i].style.maxHeight=(PH-12)+'px';
+  var r0=kp.getBoundingClientRect().left,le=kp.lastElementChild,rt=le?le.getBoundingClientRect().right-r0:0;
+  var w=Math.max(kp.scrollWidth,rt);
+  np=Math.max(1,Math.ceil((w+G-4)/(W+G)));
+  pg=keep===false?pg:Math.round(fr*(np-1));
+  pg=Math.max(0,Math.min(np-1,pg));
+}
+function show(){
+  var tx='translateX('+(-pg*(W+G))+'px)';
+  kp.style.webkitTransform=tx;kp.style.transform=tx;
+  kn.textContent=(pg+1)+' / '+np;
+  bp.disabled=pg<=0;bn.disabled=pg>=np-1;
+  main.scrollLeft=0;main.scrollTop=0;window.scrollTo(0,0);
+  ls(KEY,np>1?String(pg/(np-1)):'0');
+}
+function go(n){pg=Math.max(0,Math.min(np-1,n));show();}
+function sched(){clearTimeout(tm);tm=setTimeout(function(){lay(true);show();},60);}
+function toId(id){
+  var el=id&&document.getElementById(id);if(!el)return false;
+  var d=el.getBoundingClientRect().left-kp.getBoundingClientRect().left;
+  go(Math.floor((d+2)/(W+G)));return true;
+}
+function closest(n,sel){
+  var m=Element.prototype.matches||Element.prototype.webkitMatchesSelector||Element.prototype.msMatchesSelector;
+  while(n&&n.nodeType===1){if(m.call(n,sel))return n;n=n.parentNode;}
+  return null;
+}
+lay(false);
+var hid=location.hash?decodeURIComponent(location.hash.slice(1)):'';
+if(!(hid&&toId(hid))){
+  var sv=parseFloat(ls(KEY));
+  if(sv>=0&&sv<=1)pg=Math.round(sv*(np-1));
+  show();
+}
+document.addEventListener('click',function(e){
+  var n=e.target,a=closest(n,'a[href^="#"]');
+  if(a&&closest(a,'#kp')){e.preventDefault();toId(decodeURIComponent(a.getAttribute('href').slice(1)));return;}
+  if(closest(n,'a,button,summary,input,#kf,#zb,#zx,.top')||n.tagName==='IMG')return;
+  go(pg+(e.clientX/window.innerWidth<0.3?-1:1));
+});
+bp.addEventListener('click',function(){go(pg-1);});
+bn.addEventListener('click',function(){go(pg+1);});
+document.getElementById('kfm').addEventListener('click',function(){fs=Math.max(0.9,Math.round((fs-0.1)*10)/10);ls('kfs',String(fs));lay(true);show();});
+document.getElementById('kfp').addEventListener('click',function(){fs=Math.min(2.4,Math.round((fs+0.1)*10)/10);ls('kfs',String(fs));lay(true);show();});
+document.addEventListener('keydown',function(e){
+  var k=e.key;
+  if(k==='ArrowRight'||k==='PageDown'||k===' ')go(pg+1);
+  else if(k==='ArrowLeft'||k==='PageUp')go(pg-1);
+});
+main.addEventListener('scroll',function(){main.scrollLeft=0;main.scrollTop=0;});
+window.addEventListener('resize',sched);window.addEventListener('orientationchange',sched);window.addEventListener('load',sched);
+document.addEventListener('toggle',sched,true);
+kp.addEventListener('load',function(e){if(e.target&&e.target.tagName==='IMG')sched();},true);
+}catch(err){h.className=h.className.replace(/(^|\s)kp(\s|$)/,' ');}
+})();
+</script></body></html>

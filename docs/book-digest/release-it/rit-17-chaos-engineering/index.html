@@ -1,0 +1,459 @@
+<!doctype html>
+<html lang="en-GB"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex,nofollow,noarchive,nosnippet">
+<meta name="referrer" content="no-referrer">
+<title>Release It! 17: Chaos Engineering</title>
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/book-digest/style.css">
+<script>
+(function(){var d=document.documentElement,q=location.search,m=null;
+try{if(/[?&]kindle=1/.test(q)){localStorage.setItem('kmode','1');document.cookie='kmode=1;path=/book-digest;max-age=31536000';}
+else if(/[?&]kindle=0/.test(q)){localStorage.setItem('kmode','0');document.cookie='kmode=0;path=/book-digest;max-age=31536000';}}catch(e){}
+try{m=localStorage.getItem('kmode');}catch(e){}
+if(m===null){var c=document.cookie.match(/(?:^|; )kmode=(\d)/);if(c)m=c[1];}
+if(/[?&]kindle=1/.test(q))m='1';else if(/[?&]kindle=0/.test(q))m='0';
+if(m==='1'||(m!=='0'&&/Kindle|Silk|KF[A-Z]{2,}|Kobo/i.test(navigator.userAgent)))d.className+=' k';})();
+</script></head><body>
+<div class="top"><a class="btn" href="/book-digest/">&#9776; Index</a><a class="btn" href="/book-digest/release-it/">Contents</a><span class="ttl">Release It</span><span class="sp"></span><a class="btn" href="/book-digest/release-it/rit-16-adaptation/" aria-label="Previous">&lsaquo; Prev</a><a class="btn" id="kt" href="?kindle=1" title="Page-turning view for e-readers">Kindle</a></div>
+<main>
+<div id="kpn" hidden data-prev="/book-digest/release-it/rit-16-adaptation/" data-pl="chapter" data-next="/book-digest/designing-data-intensive-applications/ddia-00-preface/" data-nl="book"></div><h1 id="release-it-17-chaos-engineering">Release It! 17: Chaos Engineering</h1>
+<p>Source: Michael T. Nygard, <em>Release It!</em>, 2nd edition (Pragmatic Bookshelf, 2018), chapter 17. Previous: <a href="/book-digest/release-it/rit-16-adaptation/">Release It! 16: Adaptation</a>.</p>
+<div class="callout c-abstract"><div class="callout-title">Takeaways</div><div class="callout-body">
+<ul>
+<li>Chaos engineering is experimenting on a distributed system to build confidence in its resilience; it is empirical, runs in production, and looks at the whole system because safety does not compose.</li>
+<li>Efficient systems drift toward their safety boundary and break all at once; regular small breakage keeps them strong, as a weightlifter uses iron.</li>
+<li>Netflix's Chaos Monkey kills instances; the family adds latency, failed calls and conformity checks; adopt it opt-in first.</li>
+<li>Prepare a blast radius, tracing, a definition of healthy and a recovery plan; test a hypothesis about an externally visible invariant.</li>
+<li>Target by reasoning and by learning from traces, automate with moderation, and run people drills such as the zombie day, with an abort word.</li>
+</ul>
+</div></div>
+<h2 id="17-0-introduction">17.0 Introduction</h2>
+<p>Imagine telling your boss: &quot;Hey boss, I'm going to log into production and kill some boxes. Just a few here and there. Shouldn't hurt anything.&quot; The conversation might end with a visit from Human Resources and an order to clean out your desk, &quot;maybe even a visit to the local psychiatric facility&quot;.</p>
+<p><strong>Killing instances is a radical idea, but not a crazy one.</strong> It is one technique in an emerging discipline called <strong>chaos engineering</strong>.</p>
+<h2 id="17-1-breaking-things-to-make-them-better">17.1 Breaking things to make them better</h2>
+<p>According to the <strong>Principles of Chaos Engineering</strong> (footnote [93]), chaos engineering is &quot;<strong>the discipline of experimenting on a distributed system in order to build confidence in the system's capability to withstand turbulent conditions in production</strong>&quot;. That makes it <strong>empirical rather than formal</strong>: we do not use models to understand what the system should do, we <strong>run experiments to learn what it does</strong>.</p>
+<h3 id="why-production-and-why-the-whole-system">Why production, and why the whole system</h3>
+<p>It deals with distributed, frequently large-scale systems, and <strong>staging or QA is no guide to their behaviour at scale</strong>:</p>
+<ul>
+<li>Chapter 7's scaling effects showed that different ratios of instances cause qualitatively different behaviour
+<ul>
+<li>the same is true of traffic. <strong>Congested networks behave qualitatively differently</strong> from uncongested ones, and systems fine on a low-latency, low-loss network may break badly on a congested one.</li>
+</ul>
+</li>
+<li>Staging is never a full-size replica: &quot;Are you going to build a second Facebook as the staging version of Facebook? Of course not.&quot;</li>
+</ul>
+<p>Many problems <strong>only show in the whole system</strong>: excessive retries leading to timeouts, cascading failures, dogpiles, slow responses and single points of failure. They cannot be simulated off production because of scale, and <strong>testing components in isolation does not give confidence either</strong>, because &quot;like concurrency, <strong>safety is not a composable property</strong>&quot;.</p>
+<h3 id="worked-example-two-safe-services-one-unsafe-composition">Worked example: two safe services, one unsafe composition</h3>
+<p>A client enforces a <strong>50 ms timeout</strong> on its calls. Each provider has a response-time distribution with an <strong>average of 20 ms</strong> and an observed <strong>99.9th percentile of 30 ms</strong>.</p>
+<ul>
+<li>The client can call <strong>either one</strong> with high confidence.</li>
+<li>Called <strong>in sequence</strong>, the two calls still meet the 50 ms budget <strong>on average</strong> (20 + 20 = 40 ms), but <strong>a sizable percentage of calls will break the window</strong>, so the client now looks unreliable.</li>
+</ul>
+<p>That is why chaos engineering takes the whole-system view: it deals with <strong>emergent properties that cannot be observed in individual components</strong>.</p>
+<h2 id="17-2-antecedents-of-chaos-engineering">17.2 Antecedents of chaos engineering</h2>
+<p>Chaos engineering draws on fields concerned with safety, reliability and control: <strong>cybernetics, complex adaptive systems and the study of high-reliability organisations</strong>. The multidisciplinary field of <strong>resilience engineering</strong> offers a rich area to explore (footnote [94]).</p>
+<h3 id="drift-into-failure">Drift into failure</h3>
+<p>In <em>Drift into Failure</em> [Sid11], <strong>Sidney Dekker</strong>, a pioneer of resilience engineering, describes <strong>drift</strong>. A system (here meaning the whole collection of people, technology and processes, not just the information systems) lives within three key boundaries.</p>
+<ul>
+<li>Over time there is <strong>pressure to increase economic return</strong>, and human nature means people do not want to work at the upper limit of productivity
+<ul>
+<li>Together these create <strong>a gradient pushing the whole system toward the safety boundary</strong> and the barriers built to prevent disasters.</li>
+</ul>
+</li>
+<li><strong>Dekker's airliner:</strong>
+<ul>
+<li>jets fly faster at higher altitude (at a cost in fuel efficiency), so more turnarounds and more passengers mean more revenue</li>
+<li>But at the <strong>revenue-optimal altitude</strong> the range between stall speed and the speed where the flight surfaces create turbulence is much narrower than in thicker air, so there is <strong>less room for error</strong> where it pays most.</li>
+</ul>
+</li>
+<li><strong>Distributed systems do the same.</strong>
+<ul>
+<li>Absent other forces we optimise for maximum gain, pushing throughput to what the machines and network can bear: maximally utilised and profitable &quot;right up until the time a disruption occurs&quot;</li>
+<li>&quot;**Highly efficient systems handle disruption badly</li>
+<li>They tend to break all at once.**&quot;</li>
+</ul>
+</li>
+</ul>
+<p><strong>Chaos engineering is the balancing force.</strong> It springs from the view that we should optimise for <strong>availability and tolerance to disruption in a hostile, turbulent world</strong> rather than for throughput in an idealised environment.</p>
+<h3 id="measuring-events-that-do-not-happen">Measuring events that do not happen</h3>
+<p>In <em>General Principles of Systems Design</em> [Wei88] <strong>Gerald Weinberg</strong> describes the <strong>fundamental regulator paradox</strong> (a regulator being a feedback and control component):</p>
+<ul>
+<li>&quot;The task of a regulator is to eliminate variation, but this variation is the ultimate source of information about the quality of its work
+<ul>
+<li>Therefore, the better job a regulator does, the less information it gets about how to improve.&quot;</li>
+</ul>
+</li>
+<li>Paraphrased: &quot;You don't know how much you depend on your IT staff until they go on vacation.&quot;</li>
+<li>The related <strong>&quot;Volkswagen microbus&quot; paradox</strong>:
+<ul>
+<li>you learn to fix the things that often break, not those that rarely break, so when those do break the situation is likely more dire</li>
+<li><strong>We want a continuous low level of breakage</strong> so the system can handle the big things.</li>
+</ul>
+</li>
+</ul>
+<h3 id="antifragility">Antifragility</h3>
+<p><strong>Nassim Taleb's</strong> <em>Antifragile</em> [Tal12] describes systems that <strong>improve from stress</strong>. Distributed information systems are not naturally like that. We expect disorder, but want <strong>enough of it during normal operation</strong> that the system is not flummoxed when it comes.</p>
+<p>&quot;We use chaos engineering the way a weightlifter uses iron: to create <strong>tolerable levels of stress and breakage</strong> to increase the strength of the system over time.&quot;</p>
+<h2 id="17-3-the-simian-army">17.3 The Simian Army</h2>
+<p>Probably the best-known chaos engineering example is Netflix's <strong>Chaos Monkey</strong>. Every once in a while it wakes up, <strong>picks an autoscaling cluster and kills one of its instances</strong>. The cluster should recover automatically; if it does not, there is a problem and the team owning the service has to fix it.</p>
+<h3 id="why-netflix-built-it">Why Netflix built it</h3>
+<p>Chaos Monkey was born during Netflix's migration to <strong>AWS</strong> and a <strong>microservice architecture</strong>. As services proliferated, availability could be jeopardised by an increasing number of components; unless the whole service could be made <strong>immune to component failures</strong>, they were doomed.</p>
+<p>So every cluster needed to autoscale and recover from the failure of any instance. But how do you keep every deployment of every cluster robust &quot;when hidden coupling is so easy to introduce&quot;?</p>
+<ul>
+<li>The choice was <strong>not &quot;either/or&quot;</strong> between robust components and a robust whole system, but &quot;<strong>and</strong>&quot;: use stability patterns to make instances more likely to survive, knowing &quot;there's no amount of code you can put into an instance that keeps AWS from terminating the instance&quot;.</li>
+<li>Instances in AWS are terminated <strong>just often enough to be a big problem at scale, but not so often that every deployment of every service gets tested</strong>
+<ul>
+<li>So Netflix needed failures to happen <strong>more often</strong>, until they were &quot;totally routine&quot;: the agile adage &quot;<strong>If something hurts, do it more often.</strong>&quot;</li>
+</ul>
+</li>
+</ul>
+<h3 id="the-other-monkeys">The other monkeys</h3>
+<p>Others followed: <strong>Latency Monkey, Janitor Monkey, Conformity Monkey</strong> and even <strong>Chaos Kong</strong>. Netflix made the <strong>Simian Army</strong> open source (footnote [95]). It learned that <strong>every new kind of monkey improves its overall availability</strong>; and, as Heather Nakama noted at the third Chaos Community Day, &quot;people really like the word 'monkey'&quot;.</p>
+<h3 id="opt-in-or-opt-out">Opt in or opt out?</h3>
+<table>
+<thead>
+<tr>
+<th>Approach</th>
+<th>How it works</th>
+<th>Trade-off</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><strong>Opt out</strong> (Netflix)</td>
+<td>Every production service is subject to Chaos Monkey. A waiver needs sign-off and is recorded in a database that Chaos Monkey consults. Exempt services carry a stigma; engineering management reviews the list and prods owners to fix their service</td>
+<td>Much higher adoption; people may not understand what they are opting out of, or how serious ignoring the opt-out could be</td>
+</tr>
+<tr>
+<td><strong>Opt in</strong> (other companies)</td>
+<td>Teams volunteer</td>
+<td>Much lower adoption, but may be the only feasible route for a mature, entrenched architecture, where there is too much fragility to run chaos tests everywhere</td>
+</tr>
+</tbody>
+</table>
+<p>When <strong>adding chaos to an organisation, consider starting with opt-in</strong>: much less resistance, and you can publicise success stories before moving to opt-out.</p>
+<h2 id="17-4-adopting-your-own-monkey">17.4 Adopting your own monkey</h2>
+<p>When Chaos Monkey launched, <strong>most developers were surprised by how many vulnerabilities it uncovered</strong>. Even services long in production had subtle configuration problems. Some had <strong>cluster membership rosters that grew without bounds</strong>: old IP addresses stayed on the list though the owner would never be seen again (or worse, &quot;if that IP came back it was as a different service!&quot;).</p>
+<p><img src="/book-digest/release-it/img/rit-17-experiment.svg" alt="The steps of a chaos experiment" loading="lazy" /></p>
+<h3 id="prerequisites">Prerequisites</h3>
+<ol>
+<li><strong>Chaos engineering cannot kill your company or your customers.</strong> Netflix &quot;had it easy&quot;: customers press play again if it does not work, and &quot;will forgive just about anything except cutting off the end of <em>Stranger Things</em>&quot;. If every request is irreplaceably valuable, chaos engineering is not for you: &quot;You must be able to break the system <strong>without breaking the bank</strong>!&quot;</li>
+<li><strong>A way to limit exposure</strong>, the <strong>blast radius</strong>: how many customers are affected and how badly. Pick &quot;victims&quot; by criteria; it may start as simple as &quot;every 10,000th request will fail&quot;, but you will soon need more sophisticated selection and control.</li>
+<li><strong>A way to track a user and request through the tiers</strong> and tell whether the whole request ultimately succeeded. The trace serves two purposes: if the request <strong>succeeds</strong>, it shows where redundancy saved it; if it <strong>fails</strong>, where it failed.</li>
+<li><strong>Know what &quot;healthy&quot; looks like, and from whose perspective.</strong> Can your monitoring tell failure rates rising from 0.01 to 0.02 percent for users in Europe but not South America? Measurements may fail when things get weird, especially if monitoring shares the network with production traffic. Charity Majors, CEO of <a href="http://Honeycomb.io" target="_blank" rel="noopener noreferrer">Honeycomb.io</a>: &quot;<strong>If you have a wall full of green dashboards, that means your monitoring tools aren't good enough.</strong>&quot; There is always something weird going on.</li>
+<li><strong>A recovery plan.</strong> The system may not return to health when you stop the chaos, so know what to restart, disconnect or clean up.</li>
+</ol>
+<h3 id="designing-the-experiment">Designing the experiment</h3>
+<p>Even with great measurements (say your A/B system can tag a request as control or test), do not kill boxes yet. <strong>Begin with a hypothesis.</strong></p>
+<ul>
+<li>Chaos Monkey's was &quot;<strong>Clustered services should be unaffected by instance failures</strong>&quot;
+<ul>
+<li>observation quickly <strong>invalidated</strong> it. Another: &quot;The application is responsive even under high latency conditions.&quot;</li>
+</ul>
+</li>
+<li>Express it as <strong>invariants the system should uphold under turbulent conditions</strong>
+<ul>
+<li>Focus on <strong>externally observable behaviour, not internals</strong>: some healthy steady state the system maintains as a whole.</li>
+</ul>
+</li>
+<li><strong>Check you can tell whether the steady state holds now</strong>
+<ul>
+<li>tweak measurements if not. Look for blind spots such as a hidden delay in network switches or a lost trace between legacy applications.</li>
+</ul>
+</li>
+<li>Decide <strong>what evidence would reject the hypothesis</strong>
+<ul>
+<li>A non-zero failure rate may not be enough: a request that starts outside your organisation has failures from external conditions (aborted mobile connections)</li>
+<li>You may need statistics to know how large a change is sufficient evidence.</li>
+</ul>
+</li>
+</ul>
+<h3 id="injecting-chaos">Injecting chaos</h3>
+<p>Apply your knowledge of the system to <strong>inject</strong> faults: kill an instance, add latency, make a service call fail.</p>
+<table>
+<thead>
+<tr>
+<th>Injection</th>
+<th>What it finds</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><strong>Killing instances</strong> (Chaos Monkey): the most basic and crude</td>
+<td>Weaknesses in the system, &quot;but it's not the end of the story&quot;</td>
+</tr>
+<tr>
+<td><strong>Latency</strong> (Latency Monkey)</td>
+<td>Services that just <strong>time out and report errors</strong> when they should have a useful fallback; <strong>undetected race conditions</strong> that show only when responses arrive in a different order</td>
+</tr>
+<tr>
+<td><strong>Failing a call</strong> (Netflix <strong>failure injection testing, FIT</strong>, footnote [96])</td>
+<td>Vulnerability to <strong>loss of a whole service</strong> in deep call trees. FIT tags a request at the inbound edge (an API gateway, say) with a cookie: &quot;down the line, this request is going to fail when service G calls service H&quot;. At G's call site the framework sees the cookie and reports the call failed <strong>without making the request</strong>. Netflix has one common framework for all outbound calls, so it propagates the cookie uniformly</td>
+</tr>
+</tbody>
+</table>
+<p>(This FIT is not the &quot;framework for integrated testing&quot; mentioned under non-breaking API changes.) So three injections can be applied in various places: kill an instance of any autoscaled cluster, add latency to any connection, fail any service-to-service call. <strong>Which ones are interesting enough, and where?</strong></p>
+<div class="callout c-quote"><div class="callout-title">Sidebar: Introducing chaos to your neighbours, by Nora Jones</div><div class="callout-body">
+<p>Nora Jones, senior software engineer and co-author of <em>Chaos Engineering</em> (O'Reilly, 2017), was hired as the first and only person on internal tools and developer productivity at a new e-commerce startup that had just launched and released code several times a day. Lightning feature development meant a lack of tests and caution, so she was sometimes <strong>paged at 4 a.m. on a Saturday</strong>.</p>
+<ul>
+<li>Two weeks in, her manager asked to start experimenting with chaos engineering. Being new, she emailed all developers and business owners that chaos engineering was starting in <strong>QA</strong> and that anyone who considered their services &quot;unsafe to chaos&quot; could opt out of the first round.</li>
+<li>She got little response; after a couple of weeks of nagging she took silence for consent and &quot;unleashed my armies of chaos&quot;. <strong>They took QA down for a week</strong>, and she met everyone at the company.</li>
+<li>Moral: &quot;chaos engineering is a quick way to meet your new colleagues, but it's not a great way. Proceed with caution and control your failures delicately, especially when it's the first time you're enabling chaos.&quot;</li>
+</ul>
+</div></div>
+<h3 id="targeting-chaos">Targeting chaos</h3>
+<p><strong>Randomness</strong> is how Chaos Monkey works: pick a cluster at random, an instance at random, kill it. For beginners random is as good as any: &quot;Most software has so many problems that shooting at random targets will uncover something alarming.&quot;</p>
+<p>Once the easy stuff is fixed, <strong>this is a search problem</strong> for faults that lead to failures, and <strong>most faults do not cause failures</strong>. Injecting into service calls, you search for the crucial calls and face <strong>dimensionality</strong>.</p>
+<ul>
+<li><strong>Example:</strong>
+<ul>
+<li>a partner data load runs every Tuesday</li>
+<li>a fault in one part leaves bad data</li>
+<li>later a service using that data throws and returns a 500. Random search is very unlikely to find that.</li>
+</ul>
+</li>
+<li>Random works at first because the fault space is <strong>densely populated</strong>
+<ul>
+<li>later it is <strong>sparse but not uniform</strong> (some services, network segments, and state-request combinations still hold latent killer bugs). Exhaustively searching the space of possible faults is hopeless: with x services it grows exponentially in the worst case (the book prints a formula that was lost in the captured text, so no figure is given here).</li>
+</ul>
+</li>
+<li>So devise <strong>targeted injections</strong>
+<ul>
+<li>Humans can: a top-level request generates a <strong>tree of calls</strong> supporting it; kick out one support and the request may or may not fail, and <strong>either way we learn something</strong></li>
+<li>So study the times faults happened <strong>without failures</strong>: the system did something to stop the fault becoming a failure, and we should learn from those happy outcomes too</li>
+<li>Humans apply system knowledge, <strong>abductive reasoning and pattern matching</strong>, where computers are weak.</li>
+</ul>
+</li>
+</ul>
+<div class="callout c-quote"><div class="callout-title">Sidebar: Cunning malevolent intelligence</div><div class="callout-body">
+<p><strong>Peter Alvaro</strong> (University of California, Santa Cruz) works on principles for learning how to break systems <strong>by observing what they do well</strong>.</p>
+<ul>
+<li>Collect <strong>traces of normal workload</strong> (not deliberately perturbed), build a <strong>database of inferences</strong> about which services each request type needs, a graph, and use <strong>graph algorithms</strong> to find links to cut with an experimentation platform (ChAP, below).</li>
+<li>After cutting a link the request may still succeed: perhaps a secondary service appears, a new call not previously active, which goes into the database like the redundancy a human would learn; or the cut link simply was not crucial.</li>
+<li>A few iterations can <strong>drastically narrow the search space</strong>; Peter calls it building a &quot;cunning malevolent intelligence&quot;, dramatically reducing the time to productive chaos tests.</li>
+</ul>
+</div></div>
+<h3 id="automate-and-repeat">Automate and repeat</h3>
+<p>&quot;Shouldn't something called 'chaos' be fun and exciting? No! In the best case, it's <strong>totally boring</strong> because the system just keeps running as usual.&quot; If you did find a vulnerability, the recovery was probably at least a little exciting. Then do two things: <strong>fix that instance of the weakness</strong>, and <strong>see what else is vulnerable to the same class of problem</strong>.</p>
+<ul>
+<li>With a known class, <strong>automate the testing</strong>, along with <strong>moderation</strong>: &quot;There's such a thing as too much chaos.&quot; An instance-killing injection should not kill the <strong>last instance</strong> in a cluster
+<ul>
+<li>a G-to-H failure should not simultaneously fail every fallback G uses when H is down.</li>
+</ul>
+</li>
+<li>Companies with dedicated chaos teams build <strong>platforms</strong> that decide how much chaos, when, to whom, and which services are off-limits, so &quot;one poor customer&quot; is not flagged for all experiments at once
+<ul>
+<li>Netflix's is the <strong>Chaos Automation Platform (ChAP)</strong> (footnote [97]).</li>
+</ul>
+</li>
+<li>The platform decides <strong>what</strong> to inject and <strong>when</strong> and leaves the <strong>how</strong> to existing tools
+<ul>
+<li><strong>Ansible</strong> is popular because it needs no agent on the target nodes. It also <strong>reports its tests to monitoring</strong>, so test events can be correlated with changes in production behaviour.</li>
+</ul>
+</li>
+</ul>
+<h2 id="17-5-disaster-simulations">17.5 Disaster simulations</h2>
+<p>Chaos is not only about faults in the software: &quot;Every single person in your organization is mortal and fallible.&quot; People get sick, break bones, have family emergencies, quit without notice; natural disasters can make a building or whole city inaccessible. &quot;What happens when your <strong>single point of failure</strong> goes home every evening?&quot;</p>
+<p><strong>High-reliability organisations use drills and simulations</strong> to find the same kind of systemic weakness on the human side. In the large this is a <strong>business continuity exercise</strong> involving much of the company, but it can be run smaller: plan a time when some number of people are designated <strong>incapacitated</strong> and see whether business continues as usual.</p>
+<h3 id="the-zombie-apocalypse-simulation">The zombie apocalypse simulation</h3>
+<ul>
+<li><strong>Randomly select 50 percent of your people</strong>
+<ul>
+<li>and count them as zombies for the day</li>
+<li>&quot;They are not required to eat any brains, but they are required to <strong>stay away from work and not respond to communication attempts</strong>.&quot;</li>
+</ul>
+</li>
+<li>As with Chaos Monkey, the first runs will <strong>immediately uncover processes that cannot be done when people are out</strong>: a system needing a role only one person holds, or one person who knows how to configure a virtual switch
+<ul>
+<li>Record them as issues during the simulation.</li>
+</ul>
+</li>
+<li>Afterwards <strong>review the issues like an outage postmortem</strong> and close the gaps by improving documentation, changing roles, or automating a formerly manual process.</li>
+<li>Do <strong>not</strong> combine fault injection with a zombie day on the very first run
+<ul>
+<li>Once you can survive a normal day without people, <strong>ramp up the stress by creating an abnormal situation at 20 percent zombiehood</strong>.</li>
+</ul>
+</li>
+</ul>
+<p><strong>Safety:</strong> have a way to <strong>abort</strong>. Give the zombies a <strong>code word</strong> meaning &quot;this is not part of the drill&quot;, in case a major situation comes up and you go from &quot;learning opportunity&quot; to &quot;existential crisis&quot;.</p>
+<h2 id="17-6-wrapping-up">17.6 Wrapping up</h2>
+<p>&quot;Chaos engineering starts with paradoxes.&quot; <strong>Stable systems become fragile</strong>: dependencies creep in and failure modes proliferate whenever you turn your back on the software. We need to <strong>break things, regularly and in a semi-controlled way</strong>, to make the software <strong>and the people who build it</strong> more resilient.</p>
+<h2 id="summary-points">Summary points</h2>
+<ul>
+<li><strong>Chaos engineering is empirical:</strong> run experiments on the whole production system, because safety is not composable and staging cannot show large-scale behaviour.</li>
+<li><strong>Efficient systems drift toward the safety boundary</strong> and then break all at once; chaos is the balancing force.</li>
+<li><strong>Regulators hide their own information:</strong> the better the control, the less you learn, so keep a continuous low level of breakage.</li>
+<li><strong>Netflix's monkeys</strong> (Chaos, Latency, Janitor, Conformity, Kong) make failure routine; opt-out gives coverage, opt-in gives support.</li>
+<li><strong>Before you start:</strong> a bounded blast radius, request tracing, a definition of healthy, and a recovery plan.</li>
+<li><strong>Experiment design:</strong> a hypothesis as an externally visible invariant, and evidence that would reject it.</li>
+<li><strong>Inject</strong> instance kills, latency and failed calls; target by reasoning or by learning from traces; study the faults that did not become failures.</li>
+<li><strong>Automate with moderation</strong> through a platform such as ChAP; never kill the last instance.</li>
+<li><strong>Simulate people too:</strong> the zombie day finds single points of failure in roles and knowledge; keep an abort code word.</li>
+</ul>
+<details class="callout c-note"><summary>Terms to carry forward</summary><div class="callout-body">
+<ul>
+<li><strong>Chaos engineering</strong>: experimenting on a distributed system to build confidence in its resilience under turbulent conditions.</li>
+<li><strong>Blast radius</strong>: how many customers a test affects and how badly.</li>
+<li><strong>Chaos Monkey and the Simian Army</strong>: Netflix tools that kill instances, add latency, and check conformity.</li>
+<li><strong>FIT and ChAP</strong>: Netflix's failure injection testing and Chaos Automation Platform.</li>
+<li><strong>Drift into failure</strong>: economic pressure pushes a system toward its safety boundary (Dekker).</li>
+<li><strong>Fundamental regulator paradox</strong>: the better the regulator works, the less it learns (Weinberg).</li>
+<li><strong>Antifragile</strong>: improving under stress (Taleb).</li>
+<li><strong>Zombie simulation</strong>: a drill where a random share of staff is declared unavailable for a day.</li>
+</ul>
+</div></details>
+<h2 id="q-a">Q&amp;A</h2>
+<h2 id="source">Source</h2>
+<ul>
+<li>Michael T
+<ul>
+<li>Nygard, <em>Release It!</em>, 2nd edition, Pragmatic Bookshelf, 2018, chapter 17 (ISBN 9781680504552), read through O'Reilly: <a href="https://learning.oreilly.com/library/view/release-it-2nd/9781680504552/" target="_blank" rel="noopener noreferrer">https://learning.oreilly.com/library/view/release-it-2nd/9781680504552/</a></li>
+</ul>
+</li>
+<li>Footnotes in the chapter:
+<ul>
+<li>[93] Principles of Chaos Engineering: <a href="http://principlesofchaos.org" target="_blank" rel="noopener noreferrer">http://principlesofchaos.org</a></li>
+<li>[94] Resilience engineering: <a href="https://www.kitchensoap.com/2011/04/07/resilience-engineering-part-i" target="_blank" rel="noopener noreferrer">https://www.kitchensoap.com/2011/04/07/resilience-engineering-part-i</a></li>
+<li>[95] Netflix open source (Simian Army): <a href="http://netflix.github.io" target="_blank" rel="noopener noreferrer">http://netflix.github.io</a></li>
+<li>[96] FIT: <a href="https://medium.com/netflix-techblog/fit-failure-injection-testing-35d8e2a9bb2" target="_blank" rel="noopener noreferrer">https://medium.com/netflix-techblog/fit-failure-injection-testing-35d8e2a9bb2</a></li>
+<li>[97] ChAP: <a href="https://medium.com/netflix-techblog/chap-chaos-automation-platform-53e6d528371f" target="_blank" rel="noopener noreferrer">https://medium.com/netflix-techblog/chap-chaos-automation-platform-53e6d528371f</a></li>
+</ul>
+</li>
+<li>Books cited:
+<ul>
+<li>Dekker, <em>Drift into Failure</em> (2011)</li>
+<li>Weinberg, <em>General Principles of Systems Design</em> (1988)</li>
+<li>Taleb, <em>Antifragile</em> (2012)</li>
+<li>none opened. The sidebar authors are named as the book names them.</li>
+</ul>
+</li>
+<li>Licence: commercial book, private study notes.</li>
+</ul>
+<h2 id="related">Related</h2>
+<ul>
+<li><a href="/book-digest/release-it/rit-16-adaptation/">Release It! 16: Adaptation</a></li>
+<li><a href="/book-digest/release-it/">Release It: contents</a></li>
+</ul>
+<nav class="pager"><a href="/book-digest/release-it/rit-16-adaptation/">&larr; Release It! 16: Adaptation</a><a href="/book-digest/release-it/">Contents</a><span></span></nav></main>
+<style>
+main img{cursor:zoom-in}
+#zb{position:fixed;inset:0;background:rgba(0,0,0,.92);z-index:9999;display:none;touch-action:none;overflow:hidden}
+#zb img{position:absolute;left:0;top:0;transform-origin:0 0;max-width:none;background:#fff;border-radius:6px;user-select:none;-webkit-user-drag:none;cursor:grab}
+#zx{position:fixed;top:10px;right:12px;z-index:10000;display:none;font:600 15px system-ui;color:#fff;background:rgba(255,255,255,.18);border:0;border-radius:20px;padding:8px 14px}
+</style>
+<div id="zb"></div><button id="zx" aria-label="Close">Close</button>
+<script>
+(function(){
+var zb=document.getElementById('zb'),zx=document.getElementById('zx'),im=null,s=1,x=0,y=0,mn=1,P={},d0=0,s0=1,last=0,moved=false;
+function ap(){im.style.transform='translate('+x+'px,'+y+'px) scale('+s+')';}
+function fit(){var W=zb.clientWidth,H=zb.clientHeight,w=im.naturalWidth||W,h=im.naturalHeight||H;mn=Math.min(W/w,H/h,1);im.style.width=w+'px';im.style.height=h+'px';s=mn;x=(W-w*s)/2;y=(H-h*s)/2;ap();}
+function clamp(){var W=zb.clientWidth,H=zb.clientHeight,w=im.naturalWidth*s,h=im.naturalHeight*s;x=w<=W?(W-w)/2:Math.min(0,Math.max(W-w,x));y=h<=H?(H-h)/2:Math.min(0,Math.max(H-h,y));}
+function zoomAt(cx,cy,ns){ns=Math.max(mn,Math.min(ns,mn*8));x=cx-(cx-x)*ns/s;y=cy-(cy-y)*ns/s;s=ns;clamp();ap();}
+function open(src,alt){im=new Image();im.alt=alt||'';im.draggable=false;zb.innerHTML='';zb.appendChild(im);zb.style.display='block';zx.style.display='block';document.body.style.overflow='hidden';im.onload=fit;im.src=src;if(im.complete&&im.naturalWidth)fit();}
+function close(){zb.style.display='none';zx.style.display='none';zb.innerHTML='';document.body.style.overflow='';P={};}
+document.addEventListener('click',function(e){var t=e.target;if(t.tagName==='IMG'&&t.closest('main')&&zb.style.display!=='block'){e.preventDefault();open(t.currentSrc||t.src,t.alt);}});
+zx.addEventListener('click',close);
+document.addEventListener('keydown',function(e){if(e.key==='Escape')close();});
+zb.addEventListener('wheel',function(e){e.preventDefault();zoomAt(e.clientX,e.clientY,s*(e.deltaY<0?1.15:1/1.15));},{passive:false});
+zb.addEventListener('pointerdown',function(e){zb.setPointerCapture(e.pointerId);P[e.pointerId]={x:e.clientX,y:e.clientY};moved=false;var k=Object.keys(P);if(k.length===2){var a=P[k[0]],b=P[k[1]];d0=Math.hypot(a.x-b.x,a.y-b.y);s0=s;}});
+zb.addEventListener('pointermove',function(e){if(!P[e.pointerId])return;var k=Object.keys(P),o=P[e.pointerId];if(k.length===1){x+=e.clientX-o.x;y+=e.clientY-o.y;if(Math.abs(e.clientX-o.x)+Math.abs(e.clientY-o.y)>2)moved=true;P[e.pointerId]={x:e.clientX,y:e.clientY};clamp();ap();}else if(k.length===2){P[e.pointerId]={x:e.clientX,y:e.clientY};var a=P[k[0]],b=P[k[1]];moved=true;zoomAt((a.x+b.x)/2,(a.y+b.y)/2,s0*Math.hypot(a.x-b.x,a.y-b.y)/d0);}});
+function up(e){if(!P[e.pointerId])return;var wasOne=Object.keys(P).length===1;delete P[e.pointerId];if(wasOne&&!moved){var n=Date.now();if(n-last<300){zoomAt(e.clientX,e.clientY,s>mn*1.5?mn:mn*3);last=0;}else last=n;}}
+zb.addEventListener('pointerup',up);zb.addEventListener('pointercancel',function(e){delete P[e.pointerId];});
+})();
+</script>
+<script>
+(function(){
+var h=document.documentElement;
+if(!/(^|\s)k(\s|$)/.test(h.className))return;
+try{
+var main=document.querySelector('main');if(!main)return;
+var G=32,W=0,PH=0,pg=0,np=1,fs=1.25,KEY='kpg:'+location.pathname,tm=null;
+function ls(k,v){try{if(v===undefined)return localStorage.getItem(k);localStorage.setItem(k,v);}catch(e){}return null;}
+var s0=parseFloat(ls('kfs'));if(s0>0.8&&s0<2.6)fs=s0;
+var kpn=main.querySelector('#kpn'),dP=kpn?kpn.getAttribute('data-prev'):'',dN=kpn?kpn.getAttribute('data-next'):'',lP=kpn?kpn.getAttribute('data-pl'):'',lN=kpn?kpn.getAttribute('data-nl'):'';
+var kp=document.createElement('div');kp.id='kp';
+while(main.firstChild)kp.appendChild(main.firstChild);
+main.appendChild(kp);
+var f=document.createElement('div');f.id='kf';
+// One bar at the top, so the whole screen below it is for reading: the site's own links (Index, Contents) first, then the page controls
+var nav='',tl=document.querySelectorAll('.top a.btn');
+for(var t=0;t<tl.length;t++){if(tl[t].id==='kt'||tl[t].getAttribute('aria-label'))continue;nav+='<a href="'+tl[t].getAttribute('href')+'">'+(tl[t].textContent||'').replace(/^\s*\u2630\s*/,'')+'</a>';}
+f.innerHTML=nav+'<button id="kfm" type="button">A&minus;</button><button id="kfp" type="button">A+</button><button id="kpv" type="button">&lsaquo; Back</button><span id="kn">1 / 1</span><button id="knx" type="button">Next &rsaquo;</button><a href="?kindle=0">Exit</a>';
+main.parentNode.insertBefore(f,main);
+h.className+=' kp';
+var kn=document.getElementById('kn'),bp=document.getElementById('kpv'),bn=document.getElementById('knx');
+function lay(keep){
+  var fr=np>1?pg/(np-1):0;
+  document.body.style.height=window.innerHeight+'px';
+  document.body.style.fontSize=fs+'em';
+  var cs=getComputedStyle(main);
+  W=Math.floor(main.clientWidth-parseFloat(cs.paddingLeft)-parseFloat(cs.paddingRight));
+  PH=Math.floor(main.clientHeight-parseFloat(cs.paddingTop)-parseFloat(cs.paddingBottom));
+  if(W<100||PH<100)return;
+  kp.style.width=W+'px';kp.style.height=PH+'px';
+  kp.style.webkitColumnWidth=W+'px';kp.style.columnWidth=W+'px';
+  kp.style.webkitColumnGap=G+'px';kp.style.columnGap=G+'px';
+  var im=kp.getElementsByTagName('img');
+  for(var i=0;i<im.length;i++)im[i].style.maxHeight=(PH-12)+'px';
+  var r0=kp.getBoundingClientRect().left,le=kp.lastElementChild,rt=le?le.getBoundingClientRect().right-r0:0;
+  var w=Math.max(kp.scrollWidth,rt);
+  np=Math.max(1,Math.ceil((w+G-4)/(W+G)));
+  pg=keep===false?pg:Math.round(fr*(np-1));
+  pg=Math.max(0,Math.min(np-1,pg));
+}
+function show(){
+  var tx='translateX('+(-pg*(W+G))+'px)';
+  kp.style.webkitTransform=tx;kp.style.transform=tx;
+  kn.textContent=(pg+1)+' / '+np;
+  bp.disabled=pg<=0&&!dP;bn.disabled=pg>=np-1&&!dN;
+  bp.innerHTML=(pg<=0&&dP)?'&lsaquo; Previous '+lP:'&lsaquo; Back';
+  bn.innerHTML=(pg>=np-1&&dN)?'Next '+lN+' &rsaquo;':'Next &rsaquo;';
+  main.scrollLeft=0;main.scrollTop=0;window.scrollTo(0,0);
+  ls(KEY,np>1?String(pg/(np-1)):'0');
+}
+function go(n){pg=Math.max(0,Math.min(np-1,n));show();}
+// At the last page Next goes on to the next chapter (or the next book); at the first page Back goes to the end of the previous one
+function leave(href,toEnd){try{var u=document.createElement('a');u.href=href;ls('kpg:'+u.pathname,toEnd?'1':'0');}catch(e){}location.href=href;}
+function nextP(){if(pg<np-1)go(pg+1);else if(dN)leave(dN,false);}
+function prevP(){if(pg>0)go(pg-1);else if(dP)leave(dP,true);}
+function sched(){clearTimeout(tm);tm=setTimeout(function(){lay(true);show();},60);}
+function toId(id){
+  var el=id&&document.getElementById(id);if(!el)return false;
+  var d=el.getBoundingClientRect().left-kp.getBoundingClientRect().left;
+  go(Math.floor((d+2)/(W+G)));return true;
+}
+function closest(n,sel){
+  var m=Element.prototype.matches||Element.prototype.webkitMatchesSelector||Element.prototype.msMatchesSelector;
+  while(n&&n.nodeType===1){if(m.call(n,sel))return n;n=n.parentNode;}
+  return null;
+}
+lay(false);
+var hid=location.hash?decodeURIComponent(location.hash.slice(1)):'';
+if(!(hid&&toId(hid))){
+  var sv=parseFloat(ls(KEY));
+  if(sv>=0&&sv<=1)pg=Math.round(sv*(np-1));
+  show();
+}
+document.addEventListener('click',function(e){
+  var n=e.target,a=closest(n,'a[href^="#"]');
+  if(a&&closest(a,'#kp')){e.preventDefault();toId(decodeURIComponent(a.getAttribute('href').slice(1)));return;}
+  if(closest(n,'a,button,summary,input,#kf,#zb,#zx,.top')||n.tagName==='IMG')return;
+  if(e.clientX/window.innerWidth<0.3)prevP();else nextP();
+});
+bp.addEventListener('click',prevP);
+bn.addEventListener('click',nextP);
+document.getElementById('kfm').addEventListener('click',function(){fs=Math.max(0.9,Math.round((fs-0.1)*10)/10);ls('kfs',String(fs));lay(true);show();});
+document.getElementById('kfp').addEventListener('click',function(){fs=Math.min(2.4,Math.round((fs+0.1)*10)/10);ls('kfs',String(fs));lay(true);show();});
+document.addEventListener('keydown',function(e){
+  var k=e.key;
+  if(k==='ArrowRight'||k==='PageDown'||k===' ')nextP();
+  else if(k==='ArrowLeft'||k==='PageUp')prevP();
+});
+main.addEventListener('scroll',function(){main.scrollLeft=0;main.scrollTop=0;});
+window.addEventListener('resize',sched);window.addEventListener('orientationchange',sched);window.addEventListener('load',sched);
+document.addEventListener('toggle',sched,true);
+kp.addEventListener('load',function(e){if(e.target&&e.target.tagName==='IMG')sched();},true);
+}catch(err){h.className=h.className.replace(/(^|\s)kp(\s|$)/,' ');}
+})();
+</script></body></html>

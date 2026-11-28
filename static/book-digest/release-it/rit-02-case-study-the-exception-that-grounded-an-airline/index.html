@@ -1,0 +1,607 @@
+<!doctype html>
+<html lang="en-GB"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex,nofollow,noarchive,nosnippet">
+<meta name="referrer" content="no-referrer">
+<title>Release It! 2: Case Study: The Exception That Grounded an Airline</title>
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/book-digest/style.css">
+<script>
+(function(){var d=document.documentElement,q=location.search,m=null;
+try{if(/[?&]kindle=1/.test(q)){localStorage.setItem('kmode','1');document.cookie='kmode=1;path=/book-digest;max-age=31536000';}
+else if(/[?&]kindle=0/.test(q)){localStorage.setItem('kmode','0');document.cookie='kmode=0;path=/book-digest;max-age=31536000';}}catch(e){}
+try{m=localStorage.getItem('kmode');}catch(e){}
+if(m===null){var c=document.cookie.match(/(?:^|; )kmode=(\d)/);if(c)m=c[1];}
+if(/[?&]kindle=1/.test(q))m='1';else if(/[?&]kindle=0/.test(q))m='0';
+if(m==='1'||(m!=='0'&&/Kindle|Silk|KF[A-Z]{2,}|Kobo/i.test(navigator.userAgent)))d.className+=' k';})();
+</script></head><body>
+<div class="top"><a class="btn" href="/book-digest/">&#9776; Index</a><a class="btn" href="/book-digest/release-it/">Contents</a><span class="ttl">Release It</span><span class="sp"></span><a class="btn" href="/book-digest/release-it/rit-01-living-in-production/" aria-label="Previous">&lsaquo; Prev</a><a class="btn" href="/book-digest/release-it/rit-03-stabilize-your-system/" aria-label="Next">Next &rsaquo;</a><a class="btn" id="kt" href="?kindle=1" title="Page-turning view for e-readers">Kindle</a></div>
+<main>
+<h1 id="release-it-2-case-study-the-exception-that-grounded-an-airline">Release It! 2: Case Study: The Exception That Grounded an Airline</h1>
+<p>Source: Michael T. Nygard, <em>Release It!</em>, 2nd edition (Pragmatic Bookshelf, 2018), chapter 2. Previous: <a href="/book-digest/release-it/rit-01-living-in-production/">Release It! 1: Living in Production</a>. Next: <a href="/book-digest/release-it/rit-03-stabilize-your-system/">Release It! 3: Stabilize Your System</a>.</p>
+<div class="callout c-abstract"><div class="callout-title">Takeaways</div><div class="callout-body">
+<ul>
+<li>A planned, routine database failover left stale pooled connections; one uncaught <code>SQLException</code> in cleanup code then hung every check-in kiosk and the IVR system.</li>
+<li>The cause was a resource leak: <code>Statement.close</code> threw, so the connection was never closed, and after forty calls the pool was exhausted.</li>
+<li>Restore service first and collect data by scripts prepared in advance; improvisation in an outage is the enemy.</li>
+<li>Monitoring that hit only a status page said nothing about the real health of the service.</li>
+<li>Bugs cannot all be driven out; the better question is how to stop a bug in one system from affecting everything else.</li>
+</ul>
+</div></div>
+<h2 id="2-0-introduction">2.0 Introduction</h2>
+<ul>
+<li>The incidents that blow up into the biggest issues start with something very small: a tiny programming error starts the snowball rolling downhill.</li>
+<li>This one stranded thousands of passengers and cost the airline hundreds of thousands of dollars.</li>
+<li>All names, places and dates are changed to protect the people and companies involved.</li>
+</ul>
+<h2 id="2-1-the-system-the-core-facilities-cf">2.1 The system: the core facilities (CF)</h2>
+<ul>
+<li>It started with a planned failover on the database cluster that served the core facilities (CF).</li>
+<li>The airline was moving toward a service-oriented architecture to increase reuse, decrease development time and decrease operational costs.
+<ul>
+<li>CF was in its first generation, with a phased, feature-driven rollout.</li>
+</ul>
+</li>
+<li>CF handled flight searches: given a date, time, city, airport code, flight number, or any combination, it found and returned a list of flight details.</li>
+<li>Already moved to CF:
+<ul>
+<li>self-service check-in kiosks</li>
+<li>phone menus (IVR)</li>
+<li>&quot;channel partner&quot; applications, which generate data feeds for big travel-booking sites</li>
+</ul>
+</li>
+<li>Not yet moved: the gate agent and call centre applications (their release to CF was scheduled; &quot;this turned out to be a good thing&quot;).</li>
+</ul>
+<h3 id="built-for-high-availability">Built for high availability</h3>
+<ul>
+<li>
+<p>CF ran on a cluster of J2EE application servers with a redundant Oracle 9i database.</p>
+</li>
+<li>
+<p>Storage: a large external RAID array, twice-daily off-site tape backups, and on-disk replicas in a second chassis guaranteed to be at most five minutes old.</p>
+</li>
+<li>
+<p>Everything was real hardware, no virtualisation.</p>
+</li>
+<li>
+<p>The Oracle database server ran on one cluster node at a time</p>
+<ul>
+<li>Veritas Cluster Server controlled it, assigned the virtual IP address and mounted or unmounted filesystems from the RAID array.</li>
+</ul>
+</li>
+<li>
+<p>Up front, a pair of redundant hardware load balancers directed traffic to one of the application servers.</p>
+<ul>
+<li>Clients such as the check-in kiosk server and the IVR system connected to the front-end virtual IP address.
+<img src="/book-digest/release-it/img/rit-02-cf-architecture.svg" alt="CF architecture" loading="lazy" /></li>
+</ul>
+</li>
+<li>
+<p>Every piece of hardware was redundant: CPUs, drives, network cards, power supplies, network switches, even fans.</p>
+<ul>
+<li>Servers were split across racks in case one rack was damaged or destroyed.</li>
+<li>A second location thirty miles away was ready to take over after a fire, flood, bomb or &quot;attack by Godzilla&quot;.</li>
+</ul>
+</li>
+<li>
+<p>The text calls this a common, good high-availability architecture with none of the usual single points of failure.</p>
+</li>
+</ul>
+<h2 id="2-2-the-change-window">2.2 The change window</h2>
+<ul>
+<li>A local team of engineers dedicated to the account operated the airline's infrastructure and had done most of the work for over three years.</li>
+<li>On the night the problem started they ran a manual database failover from CF database 1 to CF database 2 using Veritas, to do routine maintenance on the first host.
+<ul>
+<li>They had done this dozens of times.</li>
+<li>The author's aside: this was &quot;back in the day&quot; when planned downtime was normal; &quot;that's not the way to operate now&quot;.</li>
+</ul>
+</li>
+<li>What Veritas Cluster Server does in about one minute:
+<ol>
+<li>shut down the Oracle server on database 1</li>
+<li>unmount the filesystems from the RAID array</li>
+<li>remount them on database 2</li>
+<li>start Oracle there</li>
+<li>reassign the virtual IP address to database 2</li>
+</ol>
+</li>
+<li>The application servers could not tell, because they connected only to the virtual IP address.</li>
+<li>Timeline of the change:
+<ul>
+<li>Thursday, around 11 p.m. Pacific time: an engineer and the operations centre start the change.</li>
+<li>Migrate the active database to database 2; update database 1; check it; migrate back to database 1; apply the same change to database 2.</li>
+<li>Site monitoring showed the applications continuously available; no downtime was planned and none occurred.</li>
+<li>About 12:30 a.m.: marked &quot;Completed, Success&quot; and signed off; the engineer went to bed after a 22-hour shift.</li>
+</ul>
+</li>
+<li>&quot;Nothing unusual occurred until two hours later.&quot;</li>
+</ul>
+<h2 id="2-3-the-outage">2.3 The outage</h2>
+<ul>
+<li>About 2:30 a.m. Pacific every check-in kiosk, everywhere in the country, went red on the monitoring console at the same time; minutes later the IVR servers did too.
+<ul>
+<li>2:30 a.m. Pacific is 5:30 a.m. Eastern, prime time for commuter flight check-in on the Eastern seaboard.</li>
+<li>The operations centre opened a Severity 1 case and got the local team on a conference call.</li>
+</ul>
+</li>
+</ul>
+<p><img src="/book-digest/release-it/img/rit-02-night-timeline.svg" alt="Night timeline" loading="lazy" /></p>
+<h3 id="restore-service-first">Restore service first</h3>
+<ul>
+<li>The author's first priority in any incident is to restore service; it takes precedence over investigation.
+<ul>
+<li>Collecting data for a postmortem is good, unless it makes the outage longer.</li>
+<li>&quot;When the fur flies, improvisation is not your friend.&quot;</li>
+</ul>
+</li>
+<li>The team had long ago written scripts to take thread dumps of all the Java applications and snapshots of the databases.
+<ul>
+<li>The text calls this automated data collection the perfect balance: not improvised, does not prolong the outage, aids postmortem analysis.</li>
+<li>Per procedure, the operations centre ran them at once, and tried restarting one kiosk application server.</li>
+</ul>
+</li>
+</ul>
+<h3 id="choosing-what-to-restart">Choosing what to restart</h3>
+<ul>
+<li>
+<p>You can always &quot;reboot the world&quot; (restart every server, layer by layer): almost always effective, but slow.</p>
+</li>
+<li>
+<p>Usually one culprit is locking things up; finding it is like a doctor diagnosing a disease.</p>
+<ul>
+<li>Treating for every known disease is painful, expensive and slow.</li>
+<li>Single symptoms such as a fever tell you nothing by themselves; hundreds of diseases cause fevers, so you need more information from tests or observations.</li>
+</ul>
+</li>
+<li>
+<p>Reasoning in this case:</p>
+<ol>
+<li>Two separate sets of applications (kiosks and IVR) were completely hung at almost the same time, close enough that the gap could be latency in their separate monitoring tools.</li>
+<li>The obvious hypothesis: both depended on a third entity in trouble. The dependency diagram points at CF, the only dependency the kiosks and IVR share.</li>
+<li>CF had a database failover three hours earlier, which made it highly suspect.</li>
+<li>Yet monitoring had reported no trouble with CF: log scraping and URL probing found nothing.
+<img src="/book-digest/release-it/img/rit-02-cf-dependencies.svg" alt="CF dependencies" loading="lazy" /></li>
+</ol>
+</li>
+<li>
+<p>The reason: the monitoring application hit only a status page, so it said little about the real health of the CF application servers (noted as something to fix &quot;through normal channels later&quot;).</p>
+</li>
+</ul>
+<h3 id="the-recovery">The recovery</h3>
+<ol>
+<li>The outage neared the one-hour SLA limit, so the team restarted each CF application server.</li>
+<li>After the first CF restart, the IVR systems began recovering; once all CF servers were restarted IVR was green but the kiosks were still red.</li>
+<li>On a hunch the lead engineer restarted the kiosks' own application servers; kiosks and IVR were all green.</li>
+<li>Total elapsed time: a little more than three hours.</li>
+</ol>
+<h2 id="2-4-consequences">2.4 Consequences</h2>
+<ul>
+<li>Three hours may not sound like much, against legendary outages such as British Airways' global outage of June 2017 (blamed on a power supply failure), but the impact lasted far longer.</li>
+<li>Ripple effects the text lists:
+<ul>
+<li>Airlines do not staff enough gate agents to check everyone in with the old systems; when kiosks go down, off-shift agents are called in.</li>
+<li>Some are over 40 hours for the week, so union-contract overtime (time and a half) applies.</li>
+<li>Even off-shift agents are only human; by the time more staff arrived they could deal only with the backlog, which lasted until nearly 3 p.m.</li>
+<li>Check-in of early-morning flights was so slow that planes could not push back from gates; they would have been half empty.</li>
+<li>Many travellers departed or arrived late. Thursday is a heavy day for &quot;nerd-birds&quot;, commuter flights returning consultants to their home cities.</li>
+<li>Occupied gates forced incoming flights to unoccupied gates, so even checked-in travellers had to rush to a reallocated gate.</li>
+</ul>
+</li>
+<li>Publicity: the delays appeared on Good Morning America (with video of stranded single mothers and babies) and on the Weather Channel's travel advisory.</li>
+<li>The chain to the CEO, as the text tells it:
+<ol>
+<li>The FAA measures on-time arrivals and departures for the airline's annual report card, and also customer complaints sent to the FAA.</li>
+<li>The CEO's compensation is partly based on that report card.</li>
+<li>&quot;You know it's going to be a bad day when you see the CEO stalking around the operations center to find out who cost him his vacation home in St. Thomas.&quot;</li>
+</ol>
+</li>
+</ul>
+<h2 id="2-5-postmortem">2.5 Postmortem</h2>
+<ul>
+<li>At 10:30 a.m
+<ul>
+<li>Pacific, eight hours after the outage began, the account representative (Tom, not his real name) called the author in for a postmortem and asked him to fly there to find out why the database failover caused the outage.</li>
+</ul>
+</li>
+<li>Suspicion condensed on the failover because the failure followed it so closely.
+<ul>
+<li>&quot;Post hoc, ergo propter hoc&quot;, which the text glosses as &quot;you touched it last&quot;, is a good starting point in operations most of the time; not always right, but a place to begin.</li>
+</ul>
+</li>
+</ul>
+<h3 id="the-agenda">The agenda</h3>
+<ol>
+<li>Did the database failover cause the outage? If not, what did?</li>
+<li>Was the cluster configured correctly?</li>
+<li>Did the operations team conduct the maintenance correctly?</li>
+<li>How could the failure have been detected before it became an outage?</li>
+<li>Most importantly, how do we make sure this never happens again?</li>
+</ol>
+<ul>
+<li>His presence also showed the client the response was serious and allayed fears of the local team whitewashing the incident.
+<ul>
+<li>&quot;Managing perception after a major incident can be as important as managing the incident itself.&quot;</li>
+</ul>
+</li>
+</ul>
+<h3 id="a-postmortem-is-a-murder-mystery">A postmortem is a murder mystery</h3>
+<ul>
+<li>You have clues: some reliable (server logs copied from the outage), some unreliable (what people say they saw).
+<ul>
+<li>As with real witnesses, people mix observation with speculation and present hypotheses as facts.</li>
+</ul>
+</li>
+<li>It can be harder than a murder: the body goes away. The servers are back up, so the failing state no longer exists, and the logs or monitoring data may or may not hold traces.</li>
+</ul>
+<h3 id="data-to-collect-his-notes-on-the-flight">Data to collect (his notes on the flight)</h3>
+<ul>
+<li>From the application servers:
+<ul>
+<li>log files</li>
+<li>thread dumps</li>
+<li>configuration files</li>
+</ul>
+</li>
+<li>From the database servers: configuration files for the databases and for the cluster server.</li>
+<li>Compare current configuration files with the nightly backup, which ran before the outage.
+<ul>
+<li>This shows whether anything changed between backup and investigation, in other words whether someone was covering up a mistake.</li>
+</ul>
+</li>
+<li>Arrival: by the hotel his body said after midnight; a briefing with the account executive followed; the day ended around 1 a.m.</li>
+</ul>
+<h2 id="2-6-hunting-for-clues">2.6 Hunting for clues</h2>
+<h3 id="the-cluster-first">The cluster first</h3>
+<ul>
+<li>Next morning, &quot;fortified with quarts of coffee&quot;, the author checked the database cluster and RAID configuration for common cluster problems:
+<ul>
+<li>not enough heartbeats</li>
+<li>heartbeats going through switches that carry production traffic</li>
+<li>servers set to use physical IP addresses instead of the virtual address</li>
+<li>bad dependencies among managed packages</li>
+</ul>
+</li>
+<li>He carried no checklist then; these were problems he had seen more than once or heard about through the grapevine.</li>
+<li>He found nothing wrong: &quot;proven, textbook work&quot;, with scripts that looked taken from Veritas's own training materials.</li>
+</ul>
+<h3 id="the-application-servers">The application servers</h3>
+<ul>
+<li>The local engineers had copied all log files from the kiosk application servers during the outage
+<ul>
+<li>the CF application servers still held logs from the outage, and both sets held thread dumps.</li>
+</ul>
+</li>
+<li>&quot;Armed with a thread dump, the application is an open book, if you know how to read it.&quot; From a dump you can tell:
+<ul>
+<li>what third-party libraries an application uses</li>
+<li>what kind of thread pools it has, and how many threads are in each</li>
+<li>what background processing it uses</li>
+<li>what protocols it uses (from the classes and methods in each thread's stack trace)</li>
+</ul>
+</li>
+</ul>
+<h3 id="getting-thread-dumps">Getting thread dumps</h3>
+<ul>
+<li>Any Java application dumps the state of every thread in the JVM on signal 3 (SIGQUIT) on UNIX, or on Ctrl+Break on Windows.</li>
+<li>Windows: you must be at the console with a Command Prompt running the application, so remote logins push you toward VNC or Remote Desktop.</li>
+<li>UNIX: if the JVM runs directly in a tmux or screen session, type Ctrl-; usually the process is detached, so send the signal with <code>kill</code>.</li>
+<li>Catch: dumps triggered at the console always go to standard out.
+<ul>
+<li>Many canned startup scripts do not capture standard out or send it to <code>/dev/null</code>.</li>
+<li>Log4j and <code>java.util.logging</code> files cannot show thread dumps.</li>
+<li>You may need to experiment with the application server's startup scripts.</li>
+</ul>
+</li>
+<li>If you may connect to the JVM directly, <code>jcmd</code> prints the threads to your terminal; if you can do that, you can probably point <code>jconsole</code> at the JVM and browse the threads in a GUI.</li>
+</ul>
+<pre class="hl"><code><span class="gp">$ </span><span class="nb">kill</span><span class="w"> </span>-3<span class="w"> </span><span class="m">18835</span>
+<span class="gp">$ </span>jcmd<span class="w"> </span><span class="m">18835</span><span class="w"> </span>Thread.print
+</code></pre>
+<h3 id="a-thread-dump-fragment">A thread dump fragment</h3>
+<ul>
+<li>The book's fragment shows two threads named like <code>http-0.0.0.0-8080-ProcessorN</code>.
+<ul>
+<li>Number 25 is runnable (accepting on a socket); number 24 is blocked in <code>Object.wait</code>.</li>
+<li>Classes such as <code>ThreadPool$ControlRunnable</code> show they belong to a thread pool.</li>
+</ul>
+</li>
+</ul>
+<pre class="hl"><code>"http-0.0.0.0-8080-Processor25" daemon prio=1 tid=0x08a593f0 \
+nid=0x57ac runnable [a88f1000..a88f1ccc]
+    at java.net.PlainSocketImpl.socketAccept(Native Method)
+    at java.net.PlainSocketImpl.accept(PlainSocketImpl.java:353)
+    - locked &lt;0xac5d3640&gt; (a java.net.PlainSocketImpl)
+    at java.net.ServerSocket.implAccept(ServerSocket.java:448)
+    at java.net.ServerSocket.accept(ServerSocket.java:419)
+    at org.apache.tomcat.util.net.DefaultServerSocketFactory.\
+    acceptSocket(DefaultServerSocketFactory.java:60)
+    at org.apache.tomcat.util.net.PoolTcpEndpoint.\
+    acceptSocket(PoolTcpEndpoint.java:368)
+    at org.apache.tomcat.util.net.TcpWorkerThread.runIt(PoolTcpEndpoint.java:549)
+    at org.apache.tomcat.util.threads.ThreadPool$ControlRunnable.\
+    run(ThreadPool.java:683)
+    at java.lang.Thread.run(Thread.java:534)
+
+"http-0.0.0.0-8080-Processor24" daemon prio=1 tid=0x08a57c30 \
+nid=0x57ab in Object.wait() [a8972000..a8972ccc]
+    at java.lang.Object.wait(Native Method)
+    - waiting on &lt;0xacede700&gt; (a \
+    org.apache.tomcat.util.threads.ThreadPool$ControlRunnable)
+    at java.lang.Object.wait(Object.java:429)
+    at org.apache.tomcat.util.threads.ThreadPool$ControlRunnable.\
+    run(ThreadPool.java:655)
+    - locked &lt;0xacede700&gt; (a org.apache.tomcat.util.threads.ThreadPool$ControlRunnable)
+    at java.lang.Thread.run(Thread.java:534)
+</code></pre>
+<h3 id="what-the-dumps-showed">What the dumps showed</h3>
+<ul>
+<li>It did not take long to decide the problem was within CF.</li>
+<li>The kiosk servers' dumps matched the observed behaviour exactly: of the forty threads allocated to handle kiosk requests, all forty were blocked inside <code>SocketInputStream.socketRead0</code>, a native method in Java's socket library.
+<ul>
+<li>They were &quot;trying vainly to read a response that would never come&quot;.</li>
+</ul>
+</li>
+<li>All forty had called one class and method: <code>FlightSearch.lookupByCity</code>.</li>
+<li>Surprise: RMI and EJB methods appeared a few frames higher in the stack, though CF had always been described as a &quot;web service&quot;.
+<ul>
+<li>The definition of web service was loose then, but calling a stateless session bean one is &quot;a stretch&quot;.</li>
+</ul>
+</li>
+<li>RMI provides EJB's remote procedure calls; EJB calls ride one of two transports, CORBA (&quot;dead as disco&quot;) or RMI.</li>
+<li>The danger: RMI made cross-machine communication feel like local programming, but its calls cannot be made to time out, so the caller is vulnerable to problems in the remote server.</li>
+</ul>
+<h2 id="2-7-the-smoking-gun">2.7 The smoking gun</h2>
+<h3 id="what-cf-s-thread-dumps-showed">What CF's thread dumps showed</h3>
+<ul>
+<li>The postmortem agreed with the symptoms: CF appeared to have caused both the IVR and the kiosk check-in to hang. The open question was what happened to CF.</li>
+<li>CF's application server used <strong>separate thread pools</strong> for EJB calls and HTTP requests.
+<ul>
+<li>That is why CF kept answering the monitoring application during the outage: the HTTP threads were almost entirely idle.</li>
+<li>The EJB threads were all in use processing <code>FlightSearch.lookupByCity</code>.</li>
+</ul>
+</li>
+<li>Every thread on every application server was blocked at exactly the same line: checking a database connection out of a resource pool.</li>
+<li>The author calls this circumstantial evidence, not a smoking gun, but the earlier database failover made it look like the right track.</li>
+</ul>
+<h3 id="getting-at-the-code">Getting at the code</h3>
+<ul>
+<li>The operations centre had no access to source control: only binaries were deployed to production, &quot;usually a good security precaution&quot;, but inconvenient here.</li>
+<li>The account executive was reluctant to ask for the source, with blame in the air and Operations and Development relations more strained than usual.</li>
+<li>With no legitimate access, the author decompiled the production binaries. &quot;The minute I saw the code for the suspect EJB, I knew I had found the real smoking gun.&quot;</li>
+</ul>
+<pre class="hl"><code><span class="c1">// FlightSearch.java (as printed in the book)</span>
+<span class="kn">package</span><span class="w"> </span><span class="nn">com.example.cf.flightsearch</span><span class="p">;</span>
+<span class="p">.</span><span class="w"> </span><span class="p">.</span><span class="w"> </span><span class="p">.</span>
+<span class="kd">public</span><span class="w"> </span><span class="kd">class</span> <span class="nc">FlightSearch</span><span class="w"> </span><span class="kd">implements</span><span class="w"> </span><span class="n">SessionBean</span><span class="w"> </span><span class="p">{</span>
+
+<span class="w">    </span><span class="kd">private</span><span class="w"> </span><span class="n">MonitoredDataSource</span><span class="w"> </span><span class="n">connectionPool</span><span class="p">;</span>
+
+<span class="w">    </span><span class="kd">public</span><span class="w"> </span><span class="n">List</span><span class="w"> </span><span class="nf">lookupByCity</span><span class="p">(.</span><span class="w"> </span><span class="p">.</span><span class="w"> </span><span class="p">.)</span><span class="w"> </span><span class="kd">throws</span><span class="w"> </span><span class="n">SQLException</span><span class="p">,</span><span class="w"> </span><span class="n">RemoteException</span><span class="w"> </span><span class="p">{</span>
+<span class="w">        </span><span class="n">Connection</span><span class="w"> </span><span class="n">conn</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="kc">null</span><span class="p">;</span>
+<span class="w">        </span><span class="n">Statement</span><span class="w"> </span><span class="n">stmt</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="kc">null</span><span class="p">;</span>
+
+<span class="w">        </span><span class="k">try</span><span class="w"> </span><span class="p">{</span>
+<span class="w">            </span><span class="n">conn</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">connectionPool</span><span class="p">.</span><span class="na">getConnection</span><span class="p">();</span>
+<span class="w">            </span><span class="n">stmt</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">conn</span><span class="p">.</span><span class="na">createStatement</span><span class="p">();</span>
+
+<span class="w">            </span><span class="c1">// Do the lookup logic</span>
+<span class="w">            </span><span class="c1">// return a list of results</span>
+<span class="w">        </span><span class="p">}</span><span class="w"> </span><span class="k">finally</span><span class="w"> </span><span class="p">{</span>
+<span class="w">            </span><span class="k">if</span><span class="w"> </span><span class="p">(</span><span class="n">stmt</span><span class="w"> </span><span class="o">!=</span><span class="w"> </span><span class="kc">null</span><span class="p">)</span><span class="w"> </span><span class="p">{</span>
+<span class="w">                </span><span class="n">stmt</span><span class="p">.</span><span class="na">close</span><span class="p">();</span>
+<span class="w">            </span><span class="p">}</span>
+
+<span class="w">            </span><span class="k">if</span><span class="w"> </span><span class="p">(</span><span class="n">conn</span><span class="w"> </span><span class="o">!=</span><span class="w"> </span><span class="kc">null</span><span class="p">)</span><span class="w"> </span><span class="p">{</span>
+<span class="w">                </span><span class="n">conn</span><span class="p">.</span><span class="na">close</span><span class="p">();</span>
+<span class="w">            </span><span class="p">}</span>
+<span class="w">        </span><span class="p">}</span>
+<span class="w">    </span><span class="p">}</span>
+<span class="p">}</span>
+</code></pre>
+<h3 id="the-flaw">The flaw</h3>
+<ul>
+<li>
+<p>At first glance the method looks well built: <code>try ... finally</code> shows the author's wish to clean up resources, and this very cleanup block &quot;has appeared in some Java books on the market&quot;.</p>
+</li>
+<li>
+<p>The fatal flaw: <code>java.sql.Statement.close</code> can throw a <code>SQLException</code>.</p>
+<ul>
+<li>It &quot;almost never does&quot;; Oracle's driver does only when it hits an <code>IOException</code> trying to close the connection, following a database failover for instance.</li>
+</ul>
+</li>
+<li>
+<p>The chain after the failover:</p>
+<ol>
+<li>A JDBC connection created before the failover is still in the pool.</li>
+<li>The IP address moved from one host to the other, but the state of the TCP connections did not carry over to the second host.</li>
+<li>Any socket write eventually throws an <code>IOException</code> (once the operating system and network driver decide the TCP connection is dead), so every pooled connection is &quot;an accident waiting to happen&quot;.</li>
+<li>Yet the connection still creates statements, because the driver checks only its own internal status (the author says this may be a quirk of certain versions of Oracle's JDBC drivers).</li>
+<li>Executing the statement throws a <code>SQLException</code> on network I/O, and closing it throws too, because the driver tries to tell the database server to release the statement's resources.</li>
+</ol>
+</li>
+<li>
+<p>The driver is willing to create a <code>Statement</code> that cannot be used. Many of the airline's developers called that a bug.
+<img src="/book-digest/release-it/img/rit-02-failure-chain.svg" alt="Failure chain" loading="lazy" /></p>
+</li>
+<li>
+<p>The author's key lesson: the JDBC specification allows <code>Statement.close</code> to throw <code>SQLException</code>, so your code has to handle it.</p>
+</li>
+<li>
+<p>In the offending code, when closing the statement throws, the connection is never closed: a resource leak.</p>
+<ul>
+<li>After forty such calls the pool is exhausted and every later call blocks at <code>connectionPool.getConnection</code>, exactly what the thread dumps showed.</li>
+</ul>
+</li>
+<li>
+<p>The text's conclusion: the whole globe-spanning airline, with its hundreds of aircraft and tens of thousands of employees, was grounded by one programmer's error, a single uncaught <code>SQLException</code>.</p>
+</li>
+</ul>
+<h2 id="2-8-an-ounce-of-prevention">2.8 An ounce of prevention?</h2>
+<ul>
+<li>The natural response to such costs is &quot;this must never happen again&quot;; the author has seen operations managers pound their shoes on a table like Nikita Khrushchev saying it.</li>
+<li>Would a code review have caught the bug? Only if a reviewer knew the internals of Oracle's JDBC driver, or the team spent hours on each method.</li>
+<li>Would more testing have prevented it? Perhaps.
+<ul>
+<li>After the problem was identified, a test in the stress-test environment demonstrated the same error.</li>
+<li>The regular test profile did not exercise the method enough to show it.</li>
+<li>Once you know where to look, it is simple to write a test that finds it.</li>
+</ul>
+</li>
+<li>It is &quot;fantasy&quot; to expect every bug like this to be driven out: &quot;Bugs will happen. They cannot be eliminated, so they must be survived instead.&quot;</li>
+<li>The worst problem here: a bug in one system propagated to all the other affected systems.
+<ul>
+<li>A better question: &quot;How do we prevent bugs in one system from affecting everything else?&quot;</li>
+<li>Every enterprise holds a mesh of interconnected, interdependent systems; they &quot;cannot, must not&quot; let bugs cause a chain of failures.</li>
+</ul>
+</li>
+<li>The book now turns to design patterns that stop this kind of failure spreading.</li>
+</ul>
+<h2 id="summary-points">Summary points</h2>
+<ul>
+<li>The incident began with a routine failover and a one-line cleanup flaw, not with anything exotic.</li>
+<li>Restore service first; collect postmortem data with prepared scripts.</li>
+<li>Status-page monitoring hid the real failure.</li>
+<li>Thread dumps show pools, threads and the exact blocked line.</li>
+<li>Plan to survive bugs, not to eliminate them.</li>
+</ul>
+<details class="callout c-note"><summary>Terms to carry forward</summary><div class="callout-body">
+<ul>
+<li><strong>CF (core facilities)</strong>: the case study's flight-search service.</li>
+<li><strong>Thread dump</strong>: the state of every thread in a JVM, taken with signal 3 (<code>kill -3</code>) or <code>jcmd &lt;pid&gt; Thread.print</code>.</li>
+<li><strong>Resource pool</strong>: a fixed set of reusable resources, here database connections; exhausted when none are returned.</li>
+<li><strong>Post hoc, ergo propter hoc</strong>: &quot;you touched it last&quot;, a starting point for investigation, not proof.</li>
+<li><strong>Smoking gun</strong>: here, the decompiled <code>FlightSearch.lookupByCity</code>.</li>
+</ul>
+</div></details>
+<h2 id="q-a">Q&amp;A</h2>
+<h2 id="source">Source</h2>
+<ul>
+<li>Michael T
+<ul>
+<li>Nygard, <em>Release It!</em>, 2nd edition, Pragmatic Bookshelf, 2018, chapter 2 (ISBN 9781680504552), read through O'Reilly: <a href="https://learning.oreilly.com/library/view/release-it-2nd/9781680504552/" target="_blank" rel="noopener noreferrer">https://learning.oreilly.com/library/view/release-it-2nd/9781680504552/</a></li>
+</ul>
+</li>
+<li>The book states that names, places and dates are changed; sequence of events, failure mode, error propagation and outcome are kept.</li>
+<li>Licence: commercial book, private study notes. No other online sources are given in the chapter.</li>
+</ul>
+<h2 id="related">Related</h2>
+<ul>
+<li><a href="/book-digest/release-it/rit-01-living-in-production/">Release It! 1: Living in Production</a></li>
+<li><a href="/book-digest/release-it/rit-03-stabilize-your-system/">Release It! 3: Stabilize Your System</a></li>
+<li><a href="/book-digest/release-it/">Release It: contents</a></li>
+</ul>
+<nav class="pager"><a href="/book-digest/release-it/rit-01-living-in-production/">&larr; Release It! 1: Living in Production</a><a href="/book-digest/release-it/">Contents</a><a href="/book-digest/release-it/rit-03-stabilize-your-system/">Release It! 3: Stabilize Your System &rarr;</a></nav></main>
+<style>
+main img{cursor:zoom-in}
+#zb{position:fixed;inset:0;background:rgba(0,0,0,.92);z-index:9999;display:none;touch-action:none;overflow:hidden}
+#zb img{position:absolute;left:0;top:0;transform-origin:0 0;max-width:none;background:#fff;border-radius:6px;user-select:none;-webkit-user-drag:none;cursor:grab}
+#zx{position:fixed;top:10px;right:12px;z-index:10000;display:none;font:600 15px system-ui;color:#fff;background:rgba(255,255,255,.18);border:0;border-radius:20px;padding:8px 14px}
+</style>
+<div id="zb"></div><button id="zx" aria-label="Close">Close</button>
+<script>
+(function(){
+var zb=document.getElementById('zb'),zx=document.getElementById('zx'),im=null,s=1,x=0,y=0,mn=1,P={},d0=0,s0=1,last=0,moved=false;
+function ap(){im.style.transform='translate('+x+'px,'+y+'px) scale('+s+')';}
+function fit(){var W=zb.clientWidth,H=zb.clientHeight,w=im.naturalWidth||W,h=im.naturalHeight||H;mn=Math.min(W/w,H/h,1);im.style.width=w+'px';im.style.height=h+'px';s=mn;x=(W-w*s)/2;y=(H-h*s)/2;ap();}
+function clamp(){var W=zb.clientWidth,H=zb.clientHeight,w=im.naturalWidth*s,h=im.naturalHeight*s;x=w<=W?(W-w)/2:Math.min(0,Math.max(W-w,x));y=h<=H?(H-h)/2:Math.min(0,Math.max(H-h,y));}
+function zoomAt(cx,cy,ns){ns=Math.max(mn,Math.min(ns,mn*8));x=cx-(cx-x)*ns/s;y=cy-(cy-y)*ns/s;s=ns;clamp();ap();}
+function open(src,alt){im=new Image();im.alt=alt||'';im.draggable=false;zb.innerHTML='';zb.appendChild(im);zb.style.display='block';zx.style.display='block';document.body.style.overflow='hidden';im.onload=fit;im.src=src;if(im.complete&&im.naturalWidth)fit();}
+function close(){zb.style.display='none';zx.style.display='none';zb.innerHTML='';document.body.style.overflow='';P={};}
+document.addEventListener('click',function(e){var t=e.target;if(t.tagName==='IMG'&&t.closest('main')&&zb.style.display!=='block'){e.preventDefault();open(t.currentSrc||t.src,t.alt);}});
+zx.addEventListener('click',close);
+document.addEventListener('keydown',function(e){if(e.key==='Escape')close();});
+zb.addEventListener('wheel',function(e){e.preventDefault();zoomAt(e.clientX,e.clientY,s*(e.deltaY<0?1.15:1/1.15));},{passive:false});
+zb.addEventListener('pointerdown',function(e){zb.setPointerCapture(e.pointerId);P[e.pointerId]={x:e.clientX,y:e.clientY};moved=false;var k=Object.keys(P);if(k.length===2){var a=P[k[0]],b=P[k[1]];d0=Math.hypot(a.x-b.x,a.y-b.y);s0=s;}});
+zb.addEventListener('pointermove',function(e){if(!P[e.pointerId])return;var k=Object.keys(P),o=P[e.pointerId];if(k.length===1){x+=e.clientX-o.x;y+=e.clientY-o.y;if(Math.abs(e.clientX-o.x)+Math.abs(e.clientY-o.y)>2)moved=true;P[e.pointerId]={x:e.clientX,y:e.clientY};clamp();ap();}else if(k.length===2){P[e.pointerId]={x:e.clientX,y:e.clientY};var a=P[k[0]],b=P[k[1]];moved=true;zoomAt((a.x+b.x)/2,(a.y+b.y)/2,s0*Math.hypot(a.x-b.x,a.y-b.y)/d0);}});
+function up(e){if(!P[e.pointerId])return;var wasOne=Object.keys(P).length===1;delete P[e.pointerId];if(wasOne&&!moved){var n=Date.now();if(n-last<300){zoomAt(e.clientX,e.clientY,s>mn*1.5?mn:mn*3);last=0;}else last=n;}}
+zb.addEventListener('pointerup',up);zb.addEventListener('pointercancel',function(e){delete P[e.pointerId];});
+})();
+</script>
+<script>
+(function(){
+var h=document.documentElement;
+if(!/(^|\s)k(\s|$)/.test(h.className))return;
+try{
+var main=document.querySelector('main');if(!main)return;
+var G=32,W=0,PH=0,pg=0,np=1,fs=1.25,KEY='kpg:'+location.pathname,tm=null;
+function ls(k,v){try{if(v===undefined)return localStorage.getItem(k);localStorage.setItem(k,v);}catch(e){}return null;}
+var s0=parseFloat(ls('kfs'));if(s0>0.8&&s0<2.6)fs=s0;
+var kp=document.createElement('div');kp.id='kp';
+while(main.firstChild)kp.appendChild(main.firstChild);
+main.appendChild(kp);
+var f=document.createElement('div');f.id='kf';
+// One bar at the top, so the whole screen below it is for reading: the site's own links (Index, Contents) first, then the page controls
+var nav='',tl=document.querySelectorAll('.top a.btn');
+for(var t=0;t<tl.length;t++){if(tl[t].id==='kt')continue;nav+='<a href="'+tl[t].getAttribute('href')+'">'+(tl[t].textContent||'').replace(/^\s*\u2630\s*/,'')+'</a>';}
+f.innerHTML=nav+'<button id="kfm" type="button">A&minus;</button><button id="kfp" type="button">A+</button><button id="kpv" type="button">&lsaquo; Back</button><span id="kn">1 / 1</span><button id="knx" type="button">Next &rsaquo;</button><a href="?kindle=0">Exit</a>';
+main.parentNode.insertBefore(f,main);
+h.className+=' kp';
+var kn=document.getElementById('kn'),bp=document.getElementById('kpv'),bn=document.getElementById('knx');
+function lay(keep){
+  var fr=np>1?pg/(np-1):0;
+  document.body.style.height=window.innerHeight+'px';
+  document.body.style.fontSize=fs+'em';
+  var cs=getComputedStyle(main);
+  W=Math.floor(main.clientWidth-parseFloat(cs.paddingLeft)-parseFloat(cs.paddingRight));
+  PH=Math.floor(main.clientHeight-parseFloat(cs.paddingTop)-parseFloat(cs.paddingBottom));
+  if(W<100||PH<100)return;
+  kp.style.width=W+'px';kp.style.height=PH+'px';
+  kp.style.webkitColumnWidth=W+'px';kp.style.columnWidth=W+'px';
+  kp.style.webkitColumnGap=G+'px';kp.style.columnGap=G+'px';
+  var im=kp.getElementsByTagName('img');
+  for(var i=0;i<im.length;i++)im[i].style.maxHeight=(PH-12)+'px';
+  var r0=kp.getBoundingClientRect().left,le=kp.lastElementChild,rt=le?le.getBoundingClientRect().right-r0:0;
+  var w=Math.max(kp.scrollWidth,rt);
+  np=Math.max(1,Math.ceil((w+G-4)/(W+G)));
+  pg=keep===false?pg:Math.round(fr*(np-1));
+  pg=Math.max(0,Math.min(np-1,pg));
+}
+function show(){
+  var tx='translateX('+(-pg*(W+G))+'px)';
+  kp.style.webkitTransform=tx;kp.style.transform=tx;
+  kn.textContent=(pg+1)+' / '+np;
+  bp.disabled=pg<=0;bn.disabled=pg>=np-1;
+  main.scrollLeft=0;main.scrollTop=0;window.scrollTo(0,0);
+  ls(KEY,np>1?String(pg/(np-1)):'0');
+}
+function go(n){pg=Math.max(0,Math.min(np-1,n));show();}
+function sched(){clearTimeout(tm);tm=setTimeout(function(){lay(true);show();},60);}
+function toId(id){
+  var el=id&&document.getElementById(id);if(!el)return false;
+  var d=el.getBoundingClientRect().left-kp.getBoundingClientRect().left;
+  go(Math.floor((d+2)/(W+G)));return true;
+}
+function closest(n,sel){
+  var m=Element.prototype.matches||Element.prototype.webkitMatchesSelector||Element.prototype.msMatchesSelector;
+  while(n&&n.nodeType===1){if(m.call(n,sel))return n;n=n.parentNode;}
+  return null;
+}
+lay(false);
+var hid=location.hash?decodeURIComponent(location.hash.slice(1)):'';
+if(!(hid&&toId(hid))){
+  var sv=parseFloat(ls(KEY));
+  if(sv>=0&&sv<=1)pg=Math.round(sv*(np-1));
+  show();
+}
+document.addEventListener('click',function(e){
+  var n=e.target,a=closest(n,'a[href^="#"]');
+  if(a&&closest(a,'#kp')){e.preventDefault();toId(decodeURIComponent(a.getAttribute('href').slice(1)));return;}
+  if(closest(n,'a,button,summary,input,#kf,#zb,#zx,.top')||n.tagName==='IMG')return;
+  go(pg+(e.clientX/window.innerWidth<0.3?-1:1));
+});
+bp.addEventListener('click',function(){go(pg-1);});
+bn.addEventListener('click',function(){go(pg+1);});
+document.getElementById('kfm').addEventListener('click',function(){fs=Math.max(0.9,Math.round((fs-0.1)*10)/10);ls('kfs',String(fs));lay(true);show();});
+document.getElementById('kfp').addEventListener('click',function(){fs=Math.min(2.4,Math.round((fs+0.1)*10)/10);ls('kfs',String(fs));lay(true);show();});
+document.addEventListener('keydown',function(e){
+  var k=e.key;
+  if(k==='ArrowRight'||k==='PageDown'||k===' ')go(pg+1);
+  else if(k==='ArrowLeft'||k==='PageUp')go(pg-1);
+});
+main.addEventListener('scroll',function(){main.scrollLeft=0;main.scrollTop=0;});
+window.addEventListener('resize',sched);window.addEventListener('orientationchange',sched);window.addEventListener('load',sched);
+document.addEventListener('toggle',sched,true);
+kp.addEventListener('load',function(e){if(e.target&&e.target.tagName==='IMG')sched();},true);
+}catch(err){h.className=h.className.replace(/(^|\s)kp(\s|$)/,' ');}
+})();
+</script></body></html>

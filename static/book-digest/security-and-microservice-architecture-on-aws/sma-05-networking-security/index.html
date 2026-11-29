@@ -1,0 +1,695 @@
+<!doctype html>
+<html lang="en-GB"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex,nofollow,noarchive,nosnippet">
+<meta name="referrer" content="no-referrer">
+<title>Security and Microservice Architecture on AWS 5: Networking Security</title>
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/book-digest/style.css">
+<script>
+(function(){var d=document.documentElement,q=location.search,m=null;
+try{if(/[?&]kindle=1/.test(q)){localStorage.setItem('kmode','1');document.cookie='kmode=1;path=/book-digest;max-age=31536000';}
+else if(/[?&]kindle=0/.test(q)){localStorage.setItem('kmode','0');document.cookie='kmode=0;path=/book-digest;max-age=31536000';}}catch(e){}
+try{m=localStorage.getItem('kmode');}catch(e){}
+if(m===null){var c=document.cookie.match(/(?:^|; )kmode=(\d)/);if(c)m=c[1];}
+if(/[?&]kindle=1/.test(q))m='1';else if(/[?&]kindle=0/.test(q))m='0';
+if(m==='1'||(m!=='0'&&/Kindle|Silk|KF[A-Z]{2,}|Kobo/i.test(navigator.userAgent)))d.className+=' k';})();
+</script></head><body>
+<div class="top"><a class="btn" href="/book-digest/">&#9776; Index</a><a class="btn" href="/book-digest/security-and-microservice-architecture-on-aws/">Contents</a><span class="ttl">Security And Microservice Architecture On Aws</span><span class="sp"></span><a class="btn" href="/book-digest/security-and-microservice-architecture-on-aws/sma-04-security-at-rest/" aria-label="Previous">&lsaquo; Prev</a><a class="btn" href="/book-digest/security-and-microservice-architecture-on-aws/sma-06-public-facing-services/" aria-label="Next">Next &rsaquo;</a><a class="btn" id="kt" href="?kindle=1" title="Page-turning view for e-readers">Kindle</a></div>
+<main>
+<div id="kpn" hidden data-prev="/book-digest/security-and-microservice-architecture-on-aws/sma-04-security-at-rest/" data-pl="chapter" data-next="/book-digest/security-and-microservice-architecture-on-aws/sma-06-public-facing-services/" data-nl="chapter"></div><h1 id="security-and-microservice-architecture-on-aws-5-networking-security">Security and Microservice Architecture on AWS 5: Networking Security</h1>
+<p>Source: Gaurav Raje, <em>Security and Microservice Architecture on AWS</em>, O'Reilly, 2021, chapter 5. Own-words digest, much shorter than the book. Previous: <a href="/book-digest/security-and-microservice-architecture-on-aws/sma-04-security-at-rest/">Security and Microservice Architecture on AWS 4: Security at Rest</a>. Next: <a href="/book-digest/security-and-microservice-architecture-on-aws/sma-06-public-facing-services/">Security and Microservice Architecture on AWS 6: Public-Facing Services</a>.</p>
+<div class="callout c-abstract"><div class="callout-title">Takeaways</div><div class="callout-body">
+<ul>
+<li>Network controls are <strong>blunt</strong>: they see interfaces and ports, not business logic, so they cut risk indirectly by isolating and monitoring, never by protecting data directly.</li>
+<li><strong>Microsegmentation</strong> has two phases: <strong>isolate</strong> services by bounded context (VPCs, subnets), then <strong>connect</strong> only the legitimate cross-context flows.</li>
+<li>Keep most services in <strong>private subnets</strong>; a NAT gateway gives them outbound-only internet access.</li>
+<li>Three ways to connect VPCs: <strong>peering</strong> (mesh, free, not transitive), <strong>Transit Gateway</strong> (hub and spoke, central rules, hourly fee) and <strong>VPC endpoints/PrivateLink</strong> (point to point, per-service).</li>
+<li><strong>Security groups</strong> (stateful, allow only, per interface) enforce service-level rules; <strong>NACLs</strong> (stateless, allow and deny, per subnet) enforce broad invariants.</li>
+</ul>
+</div></div>
+<h2 id="5-1-why-network-controls-and-their-limit">5.1 Why network controls, and their limit</h2>
+<ul>
+<li>A <strong>network control</strong> is any control at the network layer of the OSI model; the book assumes basic networking knowledge (<em>Computer Networks</em> by Tanenbaum and Wetherall, Pearson).</li>
+<li>The network layer sees network interfaces talking, not applications running business logic, so it cannot apply business-aware rules
+<ul>
+<li>The author compares it to an axe: solid, powerful, occasionally blunt and inaccurate.</li>
+</ul>
+</li>
+<li>The book echoes a claim from <em>Enterprise Security Architecture</em> (the text credits John Sherwood et al.; chapter 1 gave Nicholas Sherwood) that network controls give <strong>no direct application or data security</strong>:
+<ul>
+<li>they cannot read data or know what is communicated</li>
+<li>you can see patterns and channels, not content</li>
+<li>yet a well-designed network gives a simpler, more secure architecture and reduces incident impact through isolation and monitoring</li>
+</ul>
+</li>
+<li>Services split into two sets:</li>
+</ul>
+<table>
+<thead>
+<tr>
+<th>Set</th>
+<th>Where</th>
+<th>Notes</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><strong>Edge services</strong></td>
+<td>public zone</td>
+<td>internet-facing; let end users fetch or change aggregates; face threats from everywhere (chapter 6)</td>
+</tr>
+<tr>
+<td><strong>Backend services</strong></td>
+<td>private zone</td>
+<td>talk only to other services or resources; extra shield from public threats (this chapter)</td>
+</tr>
+</tbody>
+</table>
+<ul>
+<li>Some backend services may need controlled outbound internet access (for example to SaaS providers) without being reachable from the internet.</li>
+<li>Keep business logic at the edge minimal and refactor it into the private zone.</li>
+<li><strong>Microsegmentation</strong> is segmentation by business logic at the network layer; too small partitions mean costly cross-segment calls, too wide ones enforce nothing.</li>
+<li>A good DDD is a prerequisite: with high cross-context coupling, cross-context calls swamp the system in cost and complexity.</li>
+</ul>
+<p><img src="/book-digest/security-and-microservice-architecture-on-aws/img/sma-05-zones-and-partitions.svg" alt="Zones and logical partitions" loading="lazy" /></p>
+<h2 id="5-2-monolith-versus-microservice-network-models">5.2 Monolith versus microservice network models</h2>
+<ul>
+<li><strong>Monolith:</strong> services in a <strong>zone of trust</strong> trust one another, possibly without authentication; zones are technical (public services, databases), not business domains.
+<ul>
+<li>The perimeter is the <strong>demilitarised zone (DMZ)</strong>.</li>
+<li>Works when network chatter is minimal, but one compromised system can compromise the network, and trusted insiders abuse their position.</li>
+<li>Do not remove perimeters (regulators often require them); add extra, even redundant, protection inside.</li>
+</ul>
+</li>
+<li><strong>Microservices:</strong> services reach databases and logic over network transport, so every call needs independent access control, in or out of a zone: a <strong>zero trust network</strong>.</li>
+<li>The impasse:
+<ul>
+<li>the SRP says a service does one business task, so extensive network authorisation inside each service is hard to justify</li>
+<li>The ideal is zero trust benefits without the complexity.</li>
+</ul>
+</li>
+<li>In DDD, communication within a domain is more common than across domains, and cross-domain calls follow a defined contract, so divide the network by domain context rather than by technology layer.</li>
+<li>Microsegmentation compartmentalises segments with no business reason to talk
+<ul>
+<li>it is no silver bullet, works best augmenting application security and adds cost and complexity to weigh against the benefit.</li>
+</ul>
+</li>
+</ul>
+<h2 id="5-3-software-defined-partitions">5.3 Software-defined partitions</h2>
+<ul>
+<li>AWS splits the world into <strong>regions</strong> (for regulation) and <strong>availability zones (AZs)</strong> (for high availability), but you may share an AZ with other customers, even competitors, so isolation is logical, through <strong>software defined networking (SDN)</strong>.</li>
+<li>A <strong>route table</strong> abstracts routing between partitions.</li>
+<li><strong>VPC (virtual private cloud):</strong> regional isolation, the <strong>hard partition</strong>. Each VPC belongs to one region and may span AZs.</li>
+<li><strong>Subnet:</strong> an AZ-level grouping by IP range in CIDR notation, a <strong>soft partition</strong>.</li>
+<li>Services in one bounded context share familiarity, so intra-context traffic has lower risk; across contexts, add controls.</li>
+<li>Two phases (Figure 5-3):
+<ol>
+<li><strong>Isolate:</strong> divide services at the network layer by business domain using VPCs or subnets.</li>
+<li><strong>Connect:</strong> identify the legitimate cross-domain flows and link them, with controls on those links.</li>
+</ol>
+</li>
+</ul>
+<h2 id="5-4-subnetting">5.4 Subnetting</h2>
+<ul>
+<li>A subnet lives in <strong>one AZ</strong> and is declared by a CIDR block, for example <code>192.168.0.0/24</code> covers <code>192.168.0.1</code> to <code>192.168.0.254</code> (the first and last IPs are reserved, per the book)
+<ul>
+<li>&quot;subnet calculator&quot; tools help.</li>
+</ul>
+</li>
+<li>Creating a subnet in a VPC needs a CIDR block (Figure 5-4).</li>
+<li>The same AZ name in two accounts may map to different physical locations, so never refer to AZs by name across accounts, especially when designing endpoint services.</li>
+<li>To place a service in an AZ, deploy it in a subnet of that AZ; for high availability use at least two AZs and so two subnets (Figure 5-5).</li>
+</ul>
+<h3 id="routing-in-a-subnet">Routing in a subnet</h3>
+<ul>
+<li>Each subnet is associated with a <strong>route table</strong>, a lookup giving the next hop per packet; it orchestrates cross-partition communication.</li>
+<li>Entries are CIDR blocks or a named <strong>prefix list</strong> (customer-managed, or AWS-managed for a service).</li>
+<li>Apply PoLP at subnet level: decide which services reach the public internet. No internet connectivity means data has no direct way out.</li>
+</ul>
+<h3 id="gateways">Gateways</h3>
+<table>
+<thead>
+<tr>
+<th>Gateway</th>
+<th>Role</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><strong>Internet gateway</strong></td>
+<td>cloud-managed door between your network and the public internet (both directions); for IPv4 also performs NAT for your address space</td>
+</tr>
+<tr>
+<td><strong>NAT gateway</strong></td>
+<td>outgoing internet access for services otherwise disconnected: one-way, stateful, through an internet gateway</td>
+</tr>
+<tr>
+<td><strong>Egress-only internet gateway</strong></td>
+<td>like a NAT gateway for <strong>IPv6</strong> subnets: one-way, stateful</td>
+</tr>
+</tbody>
+</table>
+<h3 id="public-and-private-subnets">Public and private subnets</h3>
+<ul>
+<li><strong>Public subnet:</strong>
+<ul>
+<li>has a route to an internet gateway, so its instances can be routed from the internet</li>
+<li>they may get a public IP on the elastic network interface (ENI) beside a private one.</li>
+<li>Being in a public subnet does not make a service reachable; a route from the internet gateway to the host is needed.</li>
+</ul>
+</li>
+<li><strong>Private subnet:</strong>
+<ul>
+<li>no direct route from an internet gateway, so outsiders must enter through a public subnet</li>
+<li>a compromise can be contained at the network layer as well as the application layer.</li>
+</ul>
+</li>
+<li>With PoLP, put everything in private subnets except what must be reachable; the author calls this possibly the single most helpful step for sensitive data.</li>
+</ul>
+<h3 id="the-subnetworking-problem">The subnetworking problem</h3>
+<ul>
+<li>For every service (Lambda, pod) you must pick a subnet; ask two questions:
+<ul>
+<li>does it need internet access (public or private subnet)?</li>
+<li>which AZ should it run in (availability)?</li>
+</ul>
+</li>
+<li>Example (Figure 5-6): backend Service A already runs in AZ 1B, so deploy it to the private subnet Pv1A1 in AZ 1A.</li>
+</ul>
+<h3 id="internet-access-from-private-subnets">Internet access from private subnets</h3>
+<ul>
+<li>A <strong>NAT gateway</strong> sits in a public subnet and routes outgoing requests from a private subnet through the internet gateway
+<ul>
+<li>requests must start inside, though responses return because the connection is stateful (Figure 5-7).</li>
+</ul>
+</li>
+<li>Risk: a compromised service inside could send sensitive data out; the NAT gateway is a middle ground between full isolation and full connectivity.</li>
+<li>Allow only services that must reach the internet into such a subnet.</li>
+<li>Private services need no public IP
+<ul>
+<li>the NAT gateway can have an <strong>elastic IP</strong>, giving all outbound calls one address for <strong>whitelisting</strong> (for example PCI required IP whitelisting for SaaS providers).</li>
+</ul>
+</li>
+<li>A NAT gateway is fully managed, so availability and bandwidth are AWS's job under the SRM.</li>
+</ul>
+<p><img src="/book-digest/security-and-microservice-architecture-on-aws/img/sma-05-subnets.svg" alt="Public and private subnets" loading="lazy" /></p>
+<h2 id="5-5-virtual-private-cloud-vpc">5.5 Virtual private cloud (VPC)</h2>
+<ul>
+<li>A VPC is a complete logical isolation of networks: a small private portion of the cloud with its own internal and external IPs, mimicking a data-centre network on scalable infrastructure.</li>
+<li>Putting each service in its own VPC delegates isolation of bounded contexts to AWS.</li>
+<li>Amazon VPC is PCI DSS validated for processing, storing and transmitting credit card data (as stated).</li>
+<li><strong>Routing in a VPC</strong> is entirely private: traffic between services in one VPC never reaches the public internet.
+<ul>
+<li>A new VPC has a <strong>main route table</strong> governing all subnets not explicitly associated with another.</li>
+<li>Routes may point to the same subnet, another subnet or outside the VPC; gateways accept traffic from the VPC and forward it.</li>
+</ul>
+</li>
+</ul>
+<h3 id="microsegmentation-at-the-network-layer">Microsegmentation at the network layer</h3>
+<ul>
+<li>One option segments by environment:
+<ul>
+<li>production, staging and QA each get a VPC (Figure 5-8), like the historic separation of physical servers</li>
+<li>This is segmentation, <strong>not microsegmentation</strong>, as it ignores business domains.</li>
+</ul>
+</li>
+<li>In microsegmentation each bounded context gets its own VPC (Figure 5-9); multiple services of one domain share a partition.</li>
+<li>Cloud removes the physical overhead, so finer segmentation is cheaper, and you can put preventive controls at the network layer that would be hard inside one partition.</li>
+<li>Cost: cross-VPC traffic is charged, and bad domain design with high coupling worsens it.</li>
+</ul>
+<p><img src="/book-digest/security-and-microservice-architecture-on-aws/img/sma-05-microsegmentation.svg" alt="Environment versus domain VPCs" loading="lazy" /></p>
+<h2 id="5-6-cross-vpc-communication">5.6 Cross-VPC communication</h2>
+<table>
+<thead>
+<tr>
+<th>Strategy</th>
+<th>Topology</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>VPC peering</td>
+<td>mesh</td>
+</tr>
+<tr>
+<td>Transit Gateway</td>
+<td>star (hub and spoke)</td>
+</tr>
+<tr>
+<td>PrivateLink and VPC endpoints</td>
+<td>point to point</td>
+</tr>
+</tbody>
+</table>
+<h3 id="vpc-peering">VPC peering</h3>
+<ul>
+<li>Connect two VPCs directly; traffic then routes privately as if in one network, controlled by each VPC's route tables.</li>
+<li>Peering works only with <strong>no overlapping IPs or CIDR blocks</strong>, between your own VPCs, with another account's VPC or with another region's VPC.</li>
+<li>One VPC initiates, the other must accept (Figure 5-10).</li>
+<li>It is <strong>not transitive</strong>: A peered with B and B with C does not connect A to C.</li>
+<li>Routing example:
+<ul>
+<li>Service A in VPC A and Service B in VPC B</li>
+<li>create the peering, then in Route Table A send traffic for VPC B's addresses to the peering connection</li>
+<li>once in VPC B, normal routing delivers to Service B (Figure 5-11). Traffic in one VPC is unchanged.</li>
+</ul>
+</li>
+<li>Peering delivers the <strong>connect</strong> phase
+<ul>
+<li>knowing you can connect lets you be more aggressive in the isolate phase. Figure 5-12 shows peered environments, with the domains linked through a PCX customer-PCX marketing connection.</li>
+</ul>
+</li>
+<li>Hurdles:
+<ul>
+<li>IP spaces must be planned so VPCs do not overlap; a very wide VPC is hard to pair</li>
+<li>no transitive peering means many connections: 5 VPCs fully connected need 10, 100 need 4,950, complicating route tables</li>
+</ul>
+</li>
+<li>Cost: no setup or hourly cost; data transferred is charged, more between regions. Complexity grows with the number of connections.</li>
+</ul>
+<p><img src="/book-digest/security-and-microservice-architecture-on-aws/img/sma-05-peering.svg" alt="VPC peering" loading="lazy" /></p>
+<h3 id="aws-transit-gateway">AWS Transit Gateway</h3>
+<ul>
+<li>A fully managed, highly available gateway that attaches to many VPCs and keeps its <strong>own route table</strong>; traffic to an attached VPC's address goes to that attachment.</li>
+<li>Service A to Service B: VPC A's route table sends traffic to the gateway, whose table forwards it to VPC B (Figure 5-13).</li>
+<li>One central router makes adding security rules easier. It is hub and spoke: the gateway is the hub, VPC attachments the spokes (Figure 5-14).</li>
+<li>It scales: five domain VPCs need one gateway; a sixth VPC just attaches.</li>
+<li>All who-may-talk rules live on the gateway.</li>
+<li>Notes:
+<ul>
+<li>one gateway is enough; more do not add speed or availability</li>
+<li><strong>extra hop</strong> adds delay for time-sensitive apps</li>
+<li>overlapping CIDRs are not supported (a new overlapping VPC's routes are not propagated)</li>
+<li>VPCs on a Transit Gateway cannot reference security groups in other spokes</li>
+</ul>
+</li>
+<li>Cost: a fixed hourly fee whether or not traffic flows, plus a fee per attachment, plus a per-data fee, so economies differ from peering. Complexity is lower because rules are centralised.</li>
+</ul>
+<p><img src="/book-digest/security-and-microservice-architecture-on-aws/img/sma-05-transit-gateway.svg" alt="Transit Gateway" loading="lazy" /></p>
+<h3 id="vpc-endpoints">VPC endpoints</h3>
+<ul>
+<li>Used for a clear service provider and service consumer pattern: the consumer uses a service hosted in another VPC.</li>
+<li>Two forms:
+<ul>
+<li><strong>gateway</strong> form, for supported services (DynamoDB, S3), added to route tables via AWS-managed prefix lists</li>
+<li><strong>ENI</strong> form, an interface in your VPC added to route tables by IP or sometimes DNS name</li>
+</ul>
+</li>
+<li>Once added you treat the provider as local: attach <strong>security groups</strong>, route to it as normal.</li>
+<li>Under the SRM, AWS guarantees secure, encrypted delivery from the endpoint to the provider (even another account's VPC) without exposing packets to the public internet.</li>
+<li>An endpoint cannot initiate connections into your VPC, so adding it to a private network barely changes your security posture.</li>
+</ul>
+<p><strong>Gateway VPC endpoints</strong></p>
+<ul>
+<li>Created for AWS-managed services; as of writing only <strong>DynamoDB and S3</strong> support them.</li>
+<li>Problem solved:
+<ul>
+<li>S3 and DynamoDB offer TLS endpoints, but over the public internet, which makes some organisations uneasy</li>
+<li>without an endpoint a private service would need a NAT route even if only one service needs the external access.</li>
+</ul>
+</li>
+<li>Use the service's prefix from the managed prefix list as a route destination, with the gateway endpoint as next hop; AWS then carries packets privately (Figure 5-15).</li>
+<li>Services keep running in private networks with full connectivity to those managed services.</li>
+</ul>
+<p><strong>Interface VPC endpoints (PrivateLink)</strong></p>
+<ul>
+<li>An ENI is created in your network for the service; add a route whose next hop is this ENI, and AWS carries traffic to the destination. You can add a <strong>security group</strong> to the endpoint.</li>
+<li>Tip: connect ECR to a Kubernetes VPC through an interface endpoint when pods run in private subnets with no internet.</li>
+<li>Figure 5-16:
+<ul>
+<li>a network load balancer (NLB) in the analytics domain is projected into subnets of the marketing VPC as a local ENI</li>
+<li>you send data to the ENI and AWS ships it to the analytics VPC (the console flow is Figure 5-17).</li>
+</ul>
+</li>
+<li><strong>AWS PrivateLink</strong>
+<ul>
+<li>underlies VPC endpoints: secure tunnels without public exposure, giving the illusion of a colocated endpoint</li>
+<li>it works with <strong>Direct Connect or VPN</strong> to expose on-premises apps (chapter 9) and for third-party SaaS providers.</li>
+</ul>
+</li>
+<li>Endpoint services span accounts, one account per bounded context, controllable by <strong>service control policies (SCPs)</strong>:
+<ul>
+<li><strong>provider side:</strong> an endpoint for Lambda, ECS or EKS services behind an NLB, or third-party or on-premises solutions</li>
+<li><strong>consumer side:</strong> add the endpoint to the subnet where it is used, preferably in several AZs for availability, but limit redundant endpoints since each costs a fee</li>
+</ul>
+</li>
+<li>AWS supports <strong>transitive routing</strong> for VPC endpoints (unlike peering) if subnet NACLs and route tables allow.</li>
+<li>Compared with Transit Gateway, endpoints give point-to-point links and finer control over who talks to which service.</li>
+</ul>
+<p><strong>Steps to project endpoints</strong></p>
+<ol>
+<li>List consumer microservices, service providers and managed services needed from inside a VPC (Figure 5-18).</li>
+<li>Create an NLB on top of providers backed by EKS, ECS or EC2 (Lambda works directly with endpoints).</li>
+<li>Create a cross-account endpoint in the consumer VPC linked to the provider's NLB.</li>
+<li>Create interface endpoints for Lambda, managed services or services behind an NLB, in multiple subnets for availability.</li>
+<li>Create gateway endpoints for S3 and DynamoDB.</li>
+<li>Update services and consumer route tables to use the endpoints (Figure 5-19).</li>
+</ol>
+<ul>
+<li>Result: consumers may never need to talk outside their VPC perimeter.</li>
+<li>Cost: charged per endpoint per subnet, with a fixed cost each, plus per-GB data. Complexity is lowest with few services, and perimeter hardening is easier.</li>
+</ul>
+<p><img src="/book-digest/security-and-microservice-architecture-on-aws/img/sma-05-endpoints.svg" alt="Gateway and interface endpoints" loading="lazy" /></p>
+<h3 id="comparison-table-5-1">Comparison (Table 5-1)</h3>
+<table>
+<thead>
+<tr>
+<th>Aspect</th>
+<th>VPC peering</th>
+<th>AWS Transit Gateway</th>
+<th>VPC endpoints / PrivateLink</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><strong>Topology</strong></td>
+<td>mesh of contexts</td>
+<td>hub and spoke with a central router</td>
+<td>point to point between services, not contexts</td>
+</tr>
+<tr>
+<td><strong>Cost</strong></td>
+<td>no connection cost; data transferred is charged</td>
+<td>charged per connection per hour and per traffic</td>
+<td>charged each hour the endpoint is provisioned in each AZ, whatever its association state</td>
+</tr>
+<tr>
+<td><strong>Independence of microservices</strong></td>
+<td>no overlapping IPs, so cross-context coupling and overhead in invariants</td>
+<td>same overlapping-CIDR limit, a cross-context network design invariant</td>
+<td>services exposed independently, so provider and consumer may have overlapping CIDRs</td>
+</tr>
+<tr>
+<td><strong>Latency</strong></td>
+<td>none extra</td>
+<td>an extra hop, slight delay</td>
+<td>none extra</td>
+</tr>
+<tr>
+<td><strong>Use case</strong></td>
+<td>clear rules on which contexts talk</td>
+<td>much transitive routing</td>
+<td>many provider-consumer relationships</td>
+</tr>
+<tr>
+<td><strong>Summary</strong></td>
+<td>free and simple, but without transitivity it grows complex with many cross-context calls</td>
+<td>not free; simplifies star patterns and transitivity, but granular controls may be harder</td>
+<td>external services look like local interfaces, simple to integrate, but projecting every endpoint is not simple in all architectures</td>
+</tr>
+</tbody>
+</table>
+<h2 id="5-7-firewall-equivalents-on-the-cloud">5.7 Firewall equivalents on the cloud</h2>
+<ul>
+<li>A firewall just decides whether a request proceeds or is denied; two kinds:
+<ul>
+<li><strong>default allow:</strong> traffic trusted unless an explicit deny rule blocks it</li>
+<li><strong>default deny:</strong> traffic blocked unless a rule explicitly allows it</li>
+</ul>
+</li>
+<li>On AWS you can run host firewalls such as <strong>iptables</strong> on machines, but cloud-level firewalls are better:
+<ul>
+<li><strong>security groups:</strong> default deny, act on the network interface</li>
+<li><strong>NACLs:</strong> default allow, act on the subnet</li>
+</ul>
+</li>
+</ul>
+<h3 id="security-groups">Security groups</h3>
+<ul>
+<li>A set of simple rules on a network interface, all evaluated together; if any rule applies, the packet passes. They <strong>cannot explicitly deny</strong>.</li>
+<li>They attach to the <strong>ENI</strong>, so moving the ENI to another instance moves its groups; any service with an ENI can have one: Lambdas, load balancers, RDS, EC2, even VPC endpoints.</li>
+<li>A simple rule has source or destination IP, a port and a protocol (TCP or UDP); Figure 5-20 allows only TCP from <code>1.0.0.0/24</code>.</li>
+<li>On EKS you can attach security groups to some pods, or use custom networking so pods use groups different from the node
+<ul>
+<li>allow ports <strong>443 and 10250</strong> as minimum inbound and outbound traffic.</li>
+</ul>
+</li>
+</ul>
+<h3 id="chaining-and-design">Chaining and design</h3>
+<ul>
+<li>A rule can name another <strong>security group</strong> as source, so you never refer to IPs or hostnames (Figure 5-21).</li>
+<li>Since they only allow, they fit microservices well.</li>
+<li>Design steps:
+<ol>
+<li>create a named security group per microservice</li>
+<li>attach it to the containers, instances or Lambdas running that service</li>
+<li>identify the services that must talk to it and on which port</li>
+<li>add a rule allowing those services' groups on that port</li>
+</ol>
+</li>
+<li>Properties:
+<ul>
+<li><strong>stateful:</strong> a request in one direction automatically permits the response</li>
+<li>do not apply to localhost traffic; only when traffic enters or leaves an ENI</li>
+<li>allow only; no explicit deny</li>
+</ul>
+</li>
+<li>For Kubernetes use two groups, one for pods (data plane) and one for the control plane, and keep them compatible with each other.</li>
+</ul>
+<h3 id="network-acls-nacls">Network ACLs (NACLs)</h3>
+<ul>
+<li>Syntax is like security groups, but they sit at the subnet gateway and inspect traffic in either direction, with <strong>ALLOW or DENY</strong>, good for subnet-level invariants.</li>
+<li>Think of security groups as individual rules and least privilege, NACLs as organisational invariants at infrastructure level.</li>
+<li>Inbound and outbound rules are separate
+<ul>
+<li>rules run in ascending <strong>Rule #</strong> order and evaluation stops at the first match, so a wide rule with a low number can shadow later ones (Figure 5-22).</li>
+</ul>
+</li>
+<li>They are checked only for traffic entering or leaving the subnet, both times when traffic goes beyond it (Figure 5-23).</li>
+<li><strong>Stateless:</strong> a response is not allowed automatically; both directions must be specified.</li>
+<li>Traffic within a subnet is not evaluated, so use security groups for intra-subnet rules.</li>
+<li>The author uses security groups as the main firewall and NACLs only as supplementary protection.</li>
+<li>A default VPC has a default NACL that allows everything; each subnet has exactly one NACL, and assigning a new one replaces the old.</li>
+</ul>
+<h3 id="security-groups-versus-nacls-table-5-2">Security groups versus NACLs (Table 5-2)</h3>
+<table>
+<thead>
+<tr>
+<th>Security groups</th>
+<th>NACLs</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>act at the ENI (so instance) level</td>
+<td>act at the subnet level</td>
+</tr>
+<tr>
+<td>stateful</td>
+<td>stateless (requests and responses specified separately)</td>
+</tr>
+<tr>
+<td>allow only</td>
+<td>allow or deny</td>
+</tr>
+<tr>
+<td>all rules evaluated to find an allow</td>
+<td>rules evaluated in Rule # order</td>
+</tr>
+<tr>
+<td>a firewall replacement in the cloud</td>
+<td>subnet-level rules, such as &quot;never let traffic from this subnet reach that subnet&quot;</td>
+</tr>
+</tbody>
+</table>
+<ul>
+<li>Figure 5-24: a request between two instances in different subnets passes security groups and NACLs in sequence; statefulness is the main difference (Figure 5-25).</li>
+<li>Examples:
+<ul>
+<li>&quot;accounting should never talk to marketing&quot; suits a NACL</li>
+<li>&quot;customer balance service must not talk directly to the database&quot; suits a security group</li>
+</ul>
+</li>
+</ul>
+<p><img src="/book-digest/security-and-microservice-architecture-on-aws/img/sma-05-sg-vs-nacl.svg" alt="Security groups versus NACLs" loading="lazy" /></p>
+<h2 id="5-8-containers-and-network-security">5.8 Containers and network security</h2>
+<ul>
+<li><strong>Block the instance metadata service (IMDS):</strong>
+<ul>
+<li>pods run on VMs whose roles differ from those intended for the pods</li>
+<li>If you assign roles to pods with a tool such as kube2iam or Kiam, make sure pod calls cannot reach the node's IMDS.</li>
+<li>IMDS is local, so security groups cannot block it; use <strong>iptables</strong> or local firewalls.</li>
+</ul>
+</li>
+<li><strong>Run pods in a private subnet:</strong> pods rarely need direct internet access; route access through API Gateway or an application load balancer.
+<ul>
+<li>The EKS API server endpoint is public by default (secured by IAM and Kubernetes RBAC); enable <strong>private access</strong> so node-to-API traffic stays in the VPC.</li>
+</ul>
+</li>
+<li><strong>Block internet access for pods unless necessary:</strong> run them in subnets without NAT routers.</li>
+<li><strong>Encrypt traffic between pods:</strong> most container apps use clear-text HTTP behind load balancers that handle TLS, acceptable in a private subnet, but zero trust demand (defence, finance) is growing.
+<ul>
+<li>Options: marketplace solutions such as <strong>Cilium</strong> (slower), or certain <strong>EC2 Nitro</strong> instances that offer AES-encrypted networking between instances in the same VPC.</li>
+</ul>
+</li>
+</ul>
+<h2 id="5-9-lambdas-and-network-security">5.9 Lambdas and network security</h2>
+<ul>
+<li>A Lambda <strong>not</strong> configured for your VPC lives outside your network: it can reach the public internet but nothing inside your VPC
+<ul>
+<li>Useful for utility tasks such as error handling and for clean separation from internal resources.</li>
+</ul>
+</li>
+<li>Internal microservices on Lambda usually need VPC resources, and that access must stay on the private AWS network, so configure the function with your VPC.</li>
+<li>Lambda then creates an <strong>ENI per security group and subnet combination</strong> in the function's VPC configuration, at creation or when VPC settings change.</li>
+<li>Invocation uses a network tunnel and that ENI; functions in the same subnets share ENIs.</li>
+<li>AWS attaches it as a <strong>cross-account ENI (X-ENI)</strong>; ENIs scale independently of concurrent executions.</li>
+<li>Beyond your network AWS handles security under the SRM: only the Lambda service API invokes functions and nobody reaches the execution environment, even if a network is breached (Figure 5-26).</li>
+</ul>
+<p><img src="/book-digest/security-and-microservice-architecture-on-aws/img/sma-05-lambda-eni.svg" alt="Lambda ENIs" loading="lazy" /></p>
+<h2 id="summary-points">Summary points</h2>
+<ul>
+<li>Perimeter security suited monoliths; microservices need service-level network isolation through account and VPC design.</li>
+<li>Isolation is hard when logic needs much asynchronous cross-service traffic.</li>
+<li>Three cross-VPC options plus two firewall tools cover the connect phase and its controls.</li>
+</ul>
+<details class="callout c-note"><summary>Terms to carry forward</summary><div class="callout-body">
+<ul>
+<li><strong>Edge vs backend services</strong>, <strong>public vs private zone</strong>, <strong>microsegmentation</strong></li>
+<li><strong>Region, AZ, VPC (hard partition), subnet (soft partition), CIDR</strong></li>
+<li><strong>Route table</strong>, <strong>prefix list</strong>, <strong>internet gateway</strong>, <strong>NAT gateway</strong>, <strong>egress-only gateway</strong>, <strong>elastic IP</strong></li>
+<li><strong>VPC peering</strong>, <strong>Transit Gateway</strong>, <strong>gateway and interface endpoints</strong>, <strong>PrivateLink</strong>, <strong>NLB</strong></li>
+<li><strong>Security group</strong>, <strong>security group chaining</strong>, <strong>NACL</strong>, <strong>stateful vs stateless</strong></li>
+<li><strong>IMDS blocking</strong>, <strong>X-ENI</strong>, <strong>Cilium</strong>, <strong>Nitro</strong></li>
+</ul>
+</div></details>
+<h2 id="q-a">Q&amp;A</h2>
+<h2 id="source">Source</h2>
+<ul>
+<li>Gaurav Raje, <em>Security and Microservice Architecture on AWS</em> (O'Reilly, 2021), chapter 5.</li>
+<li>The chapter names no URLs
+<ul>
+<li>limits such as gateway endpoint support for only DynamoDB and S3 and the 4,950 connection count (100 VPCs, n(n-1)/2) are as stated at publication (2021)</li>
+<li>current AWS documentation may differ <code>(unverified)</code>.</li>
+</ul>
+</li>
+</ul>
+<h2 id="related">Related</h2>
+<ul>
+<li><a href="/book-digest/security-and-microservice-architecture-on-aws/sma-04-security-at-rest/">Security and Microservice Architecture on AWS 4: Security at Rest</a></li>
+<li><a href="/book-digest/security-and-microservice-architecture-on-aws/sma-06-public-facing-services/">Security and Microservice Architecture on AWS 6: Public-Facing Services</a></li>
+<li><a href="/book-digest/aws-security-pillar/awsp-05-infrastructure-protection/">AWS Security Pillar 5: Infrastructure Protection</a></li>
+</ul>
+<nav class="pager"><a href="/book-digest/security-and-microservice-architecture-on-aws/sma-04-security-at-rest/">&larr; Security and Microservice Architecture on AWS 4: Security at Rest</a><a href="/book-digest/security-and-microservice-architecture-on-aws/">Contents</a><a href="/book-digest/security-and-microservice-architecture-on-aws/sma-06-public-facing-services/">Security and Microservice Architecture on AWS 6: Public-Facing Services &rarr;</a></nav></main>
+<style>
+main img{cursor:zoom-in}
+#zb{position:fixed;inset:0;background:rgba(0,0,0,.92);z-index:9999;display:none;touch-action:none;overflow:hidden}
+#zb img{position:absolute;left:0;top:0;transform-origin:0 0;max-width:none;background:#fff;border-radius:6px;user-select:none;-webkit-user-drag:none;cursor:grab}
+#zx{position:fixed;top:10px;right:12px;z-index:10000;display:none;font:600 15px system-ui;color:#fff;background:rgba(255,255,255,.18);border:0;border-radius:20px;padding:8px 14px}
+</style>
+<div id="zb"></div><button id="zx" aria-label="Close">Close</button>
+<script>
+(function(){
+var zb=document.getElementById('zb'),zx=document.getElementById('zx'),im=null,s=1,x=0,y=0,mn=1,P={},d0=0,s0=1,last=0,moved=false;
+function ap(){im.style.transform='translate('+x+'px,'+y+'px) scale('+s+')';}
+function fit(){var W=zb.clientWidth,H=zb.clientHeight,w=im.naturalWidth||W,h=im.naturalHeight||H;mn=Math.min(W/w,H/h,1);im.style.width=w+'px';im.style.height=h+'px';s=mn;x=(W-w*s)/2;y=(H-h*s)/2;ap();}
+function clamp(){var W=zb.clientWidth,H=zb.clientHeight,w=im.naturalWidth*s,h=im.naturalHeight*s;x=w<=W?(W-w)/2:Math.min(0,Math.max(W-w,x));y=h<=H?(H-h)/2:Math.min(0,Math.max(H-h,y));}
+function zoomAt(cx,cy,ns){ns=Math.max(mn,Math.min(ns,mn*8));x=cx-(cx-x)*ns/s;y=cy-(cy-y)*ns/s;s=ns;clamp();ap();}
+function open(src,alt){im=new Image();im.alt=alt||'';im.draggable=false;zb.innerHTML='';zb.appendChild(im);zb.style.display='block';zx.style.display='block';document.body.style.overflow='hidden';im.onload=fit;im.src=src;if(im.complete&&im.naturalWidth)fit();}
+function close(){zb.style.display='none';zx.style.display='none';zb.innerHTML='';document.body.style.overflow='';P={};}
+document.addEventListener('click',function(e){var t=e.target;if(t.tagName==='IMG'&&t.closest('main')&&zb.style.display!=='block'){e.preventDefault();open(t.currentSrc||t.src,t.alt);}});
+zx.addEventListener('click',close);
+document.addEventListener('keydown',function(e){if(e.key==='Escape')close();});
+zb.addEventListener('wheel',function(e){e.preventDefault();zoomAt(e.clientX,e.clientY,s*(e.deltaY<0?1.15:1/1.15));},{passive:false});
+zb.addEventListener('pointerdown',function(e){zb.setPointerCapture(e.pointerId);P[e.pointerId]={x:e.clientX,y:e.clientY};moved=false;var k=Object.keys(P);if(k.length===2){var a=P[k[0]],b=P[k[1]];d0=Math.hypot(a.x-b.x,a.y-b.y);s0=s;}});
+zb.addEventListener('pointermove',function(e){if(!P[e.pointerId])return;var k=Object.keys(P),o=P[e.pointerId];if(k.length===1){x+=e.clientX-o.x;y+=e.clientY-o.y;if(Math.abs(e.clientX-o.x)+Math.abs(e.clientY-o.y)>2)moved=true;P[e.pointerId]={x:e.clientX,y:e.clientY};clamp();ap();}else if(k.length===2){P[e.pointerId]={x:e.clientX,y:e.clientY};var a=P[k[0]],b=P[k[1]];moved=true;zoomAt((a.x+b.x)/2,(a.y+b.y)/2,s0*Math.hypot(a.x-b.x,a.y-b.y)/d0);}});
+function up(e){if(!P[e.pointerId])return;var wasOne=Object.keys(P).length===1;delete P[e.pointerId];if(wasOne&&!moved){var n=Date.now();if(n-last<300){zoomAt(e.clientX,e.clientY,s>mn*1.5?mn:mn*3);last=0;}else last=n;}}
+zb.addEventListener('pointerup',up);zb.addEventListener('pointercancel',function(e){delete P[e.pointerId];});
+})();
+</script>
+<script>
+(function(){
+var h=document.documentElement;
+if(!/(^|\s)k(\s|$)/.test(h.className))return;
+try{
+var main=document.querySelector('main');if(!main)return;
+var G=32,W=0,PH=0,pg=0,np=1,fs=1.25,KEY='kpg:'+location.pathname,tm=null;
+function ls(k,v){try{if(v===undefined)return localStorage.getItem(k);localStorage.setItem(k,v);}catch(e){}return null;}
+var s0=parseFloat(ls('kfs'));if(s0>0.8&&s0<2.6)fs=s0;
+var kpn=main.querySelector('#kpn'),dP=kpn?kpn.getAttribute('data-prev'):'',dN=kpn?kpn.getAttribute('data-next'):'',lP=kpn?kpn.getAttribute('data-pl'):'',lN=kpn?kpn.getAttribute('data-nl'):'';
+var kp=document.createElement('div');kp.id='kp';
+while(main.firstChild)kp.appendChild(main.firstChild);
+main.appendChild(kp);
+var f=document.createElement('div');f.id='kf';
+// One bar at the top, so the whole screen below it is for reading: the site's own links (Index, Contents) first, then the page controls
+var nav='',tl=document.querySelectorAll('.top a.btn');
+for(var t=0;t<tl.length;t++){if(tl[t].id==='kt'||tl[t].getAttribute('aria-label'))continue;nav+='<a href="'+tl[t].getAttribute('href')+'">'+(tl[t].textContent||'').replace(/^\s*\u2630\s*/,'')+'</a>';}
+f.innerHTML=nav+'<button id="kfm" type="button">A&minus;</button><button id="kfp" type="button">A+</button><button id="kpv" type="button">&lsaquo; Back</button><span id="kn">1 / 1</span><button id="knx" type="button">Next &rsaquo;</button><a href="?kindle=0">Exit</a>';
+main.parentNode.insertBefore(f,main);
+h.className+=' kp';
+var kn=document.getElementById('kn'),bp=document.getElementById('kpv'),bn=document.getElementById('knx');
+function lay(keep){
+  var fr=np>1?pg/(np-1):0;
+  document.body.style.height=window.innerHeight+'px';
+  document.body.style.fontSize=fs+'em';
+  var cs=getComputedStyle(main);
+  W=Math.floor(main.clientWidth-parseFloat(cs.paddingLeft)-parseFloat(cs.paddingRight));
+  PH=Math.floor(main.clientHeight-parseFloat(cs.paddingTop)-parseFloat(cs.paddingBottom));
+  if(W<100||PH<100)return;
+  kp.style.width=W+'px';kp.style.height=PH+'px';
+  kp.style.webkitColumnWidth=W+'px';kp.style.columnWidth=W+'px';
+  kp.style.webkitColumnGap=G+'px';kp.style.columnGap=G+'px';
+  var im=kp.getElementsByTagName('img');
+  for(var i=0;i<im.length;i++)im[i].style.maxHeight=(PH-12)+'px';
+  var r0=kp.getBoundingClientRect().left,le=kp.lastElementChild,rt=le?le.getBoundingClientRect().right-r0:0;
+  var w=Math.max(kp.scrollWidth,rt);
+  np=Math.max(1,Math.ceil((w+G-4)/(W+G)));
+  pg=keep===false?pg:Math.round(fr*(np-1));
+  pg=Math.max(0,Math.min(np-1,pg));
+}
+function show(){
+  var tx='translateX('+(-pg*(W+G))+'px)';
+  kp.style.webkitTransform=tx;kp.style.transform=tx;
+  kn.textContent=(pg+1)+' / '+np;
+  bp.disabled=pg<=0&&!dP;bn.disabled=pg>=np-1&&!dN;
+  bp.innerHTML=(pg<=0&&dP)?'&lsaquo; Previous '+lP:'&lsaquo; Back';
+  bn.innerHTML=(pg>=np-1&&dN)?'Next '+lN+' &rsaquo;':'Next &rsaquo;';
+  main.scrollLeft=0;main.scrollTop=0;window.scrollTo(0,0);
+  ls(KEY,np>1?String(pg/(np-1)):'0');
+}
+function go(n){pg=Math.max(0,Math.min(np-1,n));show();}
+// At the last page Next goes on to the next chapter (or the next book); at the first page Back goes to the end of the previous one
+function leave(href,toEnd){try{var u=document.createElement('a');u.href=href;ls('kpg:'+u.pathname,toEnd?'1':'0');}catch(e){}location.href=href;}
+function nextP(){if(pg<np-1)go(pg+1);else if(dN)leave(dN,false);}
+function prevP(){if(pg>0)go(pg-1);else if(dP)leave(dP,true);}
+function sched(){clearTimeout(tm);tm=setTimeout(function(){lay(true);show();},60);}
+function toId(id){
+  var el=id&&document.getElementById(id);if(!el)return false;
+  var d=el.getBoundingClientRect().left-kp.getBoundingClientRect().left;
+  go(Math.floor((d+2)/(W+G)));return true;
+}
+function closest(n,sel){
+  var m=Element.prototype.matches||Element.prototype.webkitMatchesSelector||Element.prototype.msMatchesSelector;
+  while(n&&n.nodeType===1){if(m.call(n,sel))return n;n=n.parentNode;}
+  return null;
+}
+lay(false);
+var hid=location.hash?decodeURIComponent(location.hash.slice(1)):'';
+if(!(hid&&toId(hid))){
+  var sv=parseFloat(ls(KEY));
+  if(sv>=0&&sv<=1)pg=Math.round(sv*(np-1));
+  show();
+}
+document.addEventListener('click',function(e){
+  var n=e.target,a=closest(n,'a[href^="#"]');
+  if(a&&closest(a,'#kp')){e.preventDefault();toId(decodeURIComponent(a.getAttribute('href').slice(1)));return;}
+  if(closest(n,'a,button,summary,input,#kf,#zb,#zx,.top')||n.tagName==='IMG')return;
+  if(e.clientX/window.innerWidth<0.3)prevP();else nextP();
+});
+bp.addEventListener('click',prevP);
+bn.addEventListener('click',nextP);
+document.getElementById('kfm').addEventListener('click',function(){fs=Math.max(0.9,Math.round((fs-0.1)*10)/10);ls('kfs',String(fs));lay(true);show();});
+document.getElementById('kfp').addEventListener('click',function(){fs=Math.min(2.4,Math.round((fs+0.1)*10)/10);ls('kfs',String(fs));lay(true);show();});
+document.addEventListener('keydown',function(e){
+  var k=e.key;
+  if(k==='ArrowRight'||k==='PageDown'||k===' ')nextP();
+  else if(k==='ArrowLeft'||k==='PageUp')prevP();
+});
+main.addEventListener('scroll',function(){main.scrollLeft=0;main.scrollTop=0;});
+window.addEventListener('resize',sched);window.addEventListener('orientationchange',sched);window.addEventListener('load',sched);
+document.addEventListener('toggle',sched,true);
+kp.addEventListener('load',function(e){if(e.target&&e.target.tagName==='IMG')sched();},true);
+}catch(err){h.className=h.className.replace(/(^|\s)kp(\s|$)/,' ');}
+})();
+</script></body></html>

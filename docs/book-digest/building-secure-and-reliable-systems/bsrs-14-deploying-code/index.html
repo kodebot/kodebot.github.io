@@ -1,0 +1,637 @@
+<!doctype html>
+<html lang="en-GB"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex,nofollow,noarchive,nosnippet">
+<meta name="referrer" content="no-referrer">
+<title>Building Secure and Reliable Systems, 14: Deploying Code</title>
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/book-digest/style.css">
+<script>
+(function(){var d=document.documentElement,q=location.search,m=null;
+try{if(/[?&]kindle=1/.test(q)){localStorage.setItem('kmode','1');document.cookie='kmode=1;path=/book-digest;max-age=31536000';}
+else if(/[?&]kindle=0/.test(q)){localStorage.setItem('kmode','0');document.cookie='kmode=0;path=/book-digest;max-age=31536000';}}catch(e){}
+try{m=localStorage.getItem('kmode');}catch(e){}
+if(m===null){var c=document.cookie.match(/(?:^|; )kmode=(\d)/);if(c)m=c[1];}
+if(/[?&]kindle=1/.test(q))m='1';else if(/[?&]kindle=0/.test(q))m='0';
+if(m==='1'||(m!=='0'&&/Kindle|Silk|KF[A-Z]{2,}|Kobo/i.test(navigator.userAgent)))d.className+=' k';})();
+</script></head><body>
+<div class="top"><a class="btn" href="/book-digest/">&#9776; Index</a><a class="btn" href="/book-digest/building-secure-and-reliable-systems/">Contents</a><span class="ttl">Building Secure And Reliable Systems</span><span class="sp"></span><a class="btn" href="/book-digest/building-secure-and-reliable-systems/bsrs-13-testing-code/" aria-label="Previous">&lsaquo; Prev</a><a class="btn" href="/book-digest/building-secure-and-reliable-systems/bsrs-15-investigating-systems/" aria-label="Next">Next &rsaquo;</a><a class="btn" id="kt" href="?kindle=1" title="Page-turning view for e-readers">Kindle</a></div>
+<main>
+<div id="kpn" hidden data-prev="/book-digest/building-secure-and-reliable-systems/bsrs-13-testing-code/" data-pl="chapter" data-next="/book-digest/building-secure-and-reliable-systems/bsrs-15-investigating-systems/" data-nl="chapter"></div><h1 id="building-secure-and-reliable-systems-14-deploying-code">Building Secure and Reliable Systems, 14: Deploying Code</h1>
+<p>Source: Jeremiah Spradlin and Mark Lodato, with Sergey Simakov and Roxana Loza, chapter 14 of <em>Building Secure and Reliable Systems</em> (O'Reilly Media, 2020; read in Google's free online edition). Own-words digest, much shorter than the book. Previous: <a href="/book-digest/building-secure-and-reliable-systems/bsrs-13-testing-code/">Building Secure and Reliable Systems, 13: Testing Code</a>. Next: <a href="/book-digest/building-secure-and-reliable-systems/bsrs-15-investigating-systems/">Building Secure and Reliable Systems, 15: Investigating Systems</a>.</p>
+<div class="callout c-abstract"><div class="callout-title">Takeaways</div><div class="callout-body">
+<ul>
+<li>The question: is the code running in production the code you think it is? Controls on source, build and test are worthless if someone can deploy around them.</li>
+<li>Four baseline practices: <strong>mandatory code review</strong>, <strong>automation</strong>, <strong>verify artifacts and not only people</strong>, <strong>configuration as code</strong>.</li>
+<li><strong>Binary provenance</strong> records how an artifact was built; <strong>deployment policies</strong> check it at a <strong>choke point</strong>.</li>
+<li>A <strong>verifiable build</strong> makes that provenance trustworthy: privilege separation between an orchestrator holding the signing key and a worker running untrusted build steps, with hermetic inputs.</li>
+<li>Roll out gradually, give actionable errors, keep provenance and policy unambiguous, and provide an audited breakglass.</li>
+</ul>
+</div></div>
+<h2 id="14-1-concepts-and-terminology">14.1 Concepts and terminology</h2>
+<p><img src="/book-digest/building-secure-and-reliable-systems/img/bsrs-14-supply-chain.svg" alt="The software supply chain and the bypasses to block" loading="lazy" /></p>
+<ul>
+<li>The <strong>software supply chain</strong> is writing, building, testing and deploying: version control, continuous integration (CI) and continuous delivery (CD).</li>
+<li>The chapter considers insiders and attackers impersonating them, whether well-meaning or malicious, as one threat.</li>
+</ul>
+<table>
+<thead>
+<tr>
+<th>Term</th>
+<th>Broad definition</th>
+<th>Examples</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Artifact</td>
+<td>any piece of data</td>
+<td>a file, package, Git commit, VM image</td>
+</tr>
+<tr>
+<td>Build</td>
+<td>any transformation of input artifacts to output artifacts</td>
+<td>compile binaries; build a Docker image from them</td>
+</tr>
+<tr>
+<td>Test</td>
+<td>a build whose output is a result such as pass or fail</td>
+<td>run the image in a development environment</td>
+</tr>
+<tr>
+<td>Deployment</td>
+<td>any assignment of an artifact to an environment</td>
+<td>see below</td>
+</tr>
+</tbody>
+</table>
+<p>Kinds of deployment:</p>
+<ul>
+<li>pushing code: telling a server to run a new binary, updating a Kubernetes Deployment's image, booting a machine</li>
+<li>updating configuration: a SQL schema change, a changed command-line flag</li>
+<li>publishing for others: a <code>deb</code> package to a repository, an image to a registry, an APK to the Play Store</li>
+</ul>
+<p><img src="/book-digest/building-secure-and-reliable-systems/img/bsrs-14-container-pipeline.svg" alt="A typical container-based deployment" loading="lazy" /></p>
+<h2 id="14-2-threat-model">14.2 Threat model</h2>
+<p>Adversaries considered:</p>
+<ul>
+<li>
+<p>benign insiders who make mistakes</p>
+</li>
+<li>
+<p>malicious insiders seeking more access than their role allows</p>
+</li>
+<li>
+<p>external attackers who compromise an insider's machine or account</p>
+</li>
+<li>
+<p>Think like an attacker, list the ways the chain can be subverted, map each threat to existing mitigations and their limits</p>
+<ul>
+<li>Unmitigated threats are the work list</li>
+<li>The threats and answers are in the two tables below.</li>
+</ul>
+</li>
+</ul>
+<h2 id="14-3-best-practices">14.3 Best practices</h2>
+<h3 id="require-code-reviews">Require code reviews</h3>
+<ul>
+<li>Review is <strong>multi-party authorisation</strong>: nobody can submit alone. It also shares knowledge and reduces mistakes.</li>
+<li>It must be mandatory (an adversary would opt out) and thorough (or it is rubber-stamping).</li>
+<li>GitHub, GitLab and Bitbucket can require approvals; Gerrit or Phabricator work with a repository that accepts pushes only from them.</li>
+<li>It is one layer, beside testing and safe-by-design code.</li>
+</ul>
+<h3 id="rely-on-automation">Rely on automation</h3>
+<ul>
+<li>Automation is consistent and repeatable, removes toil, and on a locked-down system resists subversion
+<ul>
+<li>A binary built by hand on a workstation may come from the wrong version or be swapped by an attacker.</li>
+</ul>
+</li>
+</ul>
+<p>Minimum steps:</p>
+<ol>
+<li>Move every build, test and deployment step to automated systems; at least script them.</li>
+<li>Require peer review for all changes to the supply chain's configuration.</li>
+<li>Lock the system down against tampering by administrators or users: find every path to an unreviewed change, such as SSH to the build machine, and close it.</li>
+</ol>
+<h3 id="verify-artifacts-not-just-people">Verify artifacts, not just people</h3>
+<ul>
+<li>Checking who deploys is not enough; that person may err or be malicious. The environment should verify <strong>what</strong> is deployed, requiring proof that each automated step happened.</li>
+<li>Example: on Google Kubernetes Engine, Binary Authorization accepts by default only images signed by the CI/CD system, and breakglass use shows in the audit log.</li>
+<li>Limitation: this assumes the CI/CD system and its keys are themselves configured correctly.</li>
+</ul>
+<h3 id="treat-configuration-as-code">Treat configuration as code</h3>
+<ul>
+<li>Configuration matters as much as code: a production frontend pointed at a test backend is a serious problem.</li>
+<li>Check it in, review it, test it. Example: Kubernetes YAML in version control, with deployment restricted to reviewed YAML.</li>
+<li>This is less widespread than code review. Engineers who would never build production from a modified checkout may push an unreviewed configuration change.</li>
+<li>It needs culture and tooling: easy diffs, and an audited manual override for emergencies.</li>
+</ul>
+<p>Secrets:</p>
+<ul>
+<li>Never check secrets into version control or embed them in source.</li>
+<li>Keep them in a secret manager, or encrypt them with a key management system.</li>
+<li>Give access to services only, when needed; humans get separate credentials.</li>
+</ul>
+<h3 id="securing-against-the-threat-model">Securing against the threat model</h3>
+<table>
+<thead>
+<tr>
+<th>Threat</th>
+<th>Mitigation</th>
+<th>Limitation</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>A change accidentally introduces a vulnerability</td>
+<td>code review plus automated testing</td>
+<td>reduces, does not remove</td>
+</tr>
+<tr>
+<td>A malicious change adds a backdoor</td>
+<td>code review raises cost and chance of detection</td>
+<td>collusion, or several compromised accounts</td>
+</tr>
+<tr>
+<td>A build from locally modified, unreviewed code</td>
+<td>CI/CD always pulls from the correct repository</td>
+<td></td>
+</tr>
+<tr>
+<td>A harmful configuration, such as debug features in production</td>
+<td>review configuration like code</td>
+<td>not all configuration can be code</td>
+</tr>
+<tr>
+<td>A modified binary deployed to steal credentials</td>
+<td>production requires proof the CI/CD system built it</td>
+<td>breakglass misuse; logging and audit help</td>
+</tr>
+<tr>
+<td>ACLs of a cloud bucket changed to exfiltrate data</td>
+<td>treat ACLs as configuration; only the deployment process may change them</td>
+<td>collusion</td>
+</tr>
+<tr>
+<td>The signing key is stolen</td>
+<td>key in a key management system, CI/CD access only, rotation</td>
+<td></td>
+</tr>
+</tbody>
+</table>
+<p>Trusting third-party code:</p>
+<ul>
+<li>With full trust in the maintainers and their process, import it like first-party code.</li>
+<li>With less, review before building, perhaps keeping an internal copy and reviewing upstream patches.</li>
+<li>Always monitor dependencies for vulnerability reports and patch quickly.</li>
+</ul>
+<h2 id="14-4-advanced-mitigation-strategies">14.4 Advanced mitigation strategies</h2>
+<ul>
+<li>These are not yet industry standard and may need custom infrastructure. They suit large or security-sensitive organisations.</li>
+</ul>
+<h3 id="binary-provenance">Binary provenance</h3>
+<ul>
+<li>Every build should emit a record of exactly how the artifact was built. In an incident you can then go from a deployed binary to its source changes without reverse engineering.</li>
+</ul>
+<table>
+<thead>
+<tr>
+<th>Field</th>
+<th>Content</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Authenticity (required)</td>
+<td>usually a signature over the other fields, saying which system produced it</td>
+</tr>
+<tr>
+<td>Outputs (required)</td>
+<td>the artifacts covered, by cryptographic hash</td>
+</tr>
+<tr>
+<td>Inputs: sources</td>
+<td>the main inputs, such as a Git commit in a named repository</td>
+</tr>
+<tr>
+<td>Inputs: dependencies</td>
+<td>libraries, tools, compilers not fixed by the sources</td>
+</tr>
+<tr>
+<td>Command</td>
+<td>how the build was started, ideally structured</td>
+</tr>
+<tr>
+<td>Environment</td>
+<td>anything else needed to reproduce it</td>
+</tr>
+<tr>
+<td>Input metadata</td>
+<td>such as the commit timestamp</td>
+</tr>
+<tr>
+<td>Debug info</td>
+<td>such as the build machine</td>
+</tr>
+<tr>
+<td>Versioning</td>
+<td>build time and format version</td>
+</tr>
+</tbody>
+</table>
+<ul>
+<li>List inputs by identifier (a URI) and version (a hash).</li>
+<li>Anything the build system does not check and the sources do not fix must be verified downstream
+<ul>
+<li>If the requester can pass compiler flags, a verifier must validate them: one define flag can change behaviour.</li>
+</ul>
+</li>
+<li>Examples: Debian's <code>deb-buildinfo</code> format; JSON Web Tokens for encoding and signing.</li>
+<li><strong>Code signing</strong>
+<ul>
+<li>is worth only what the signature represents and how well the key is kept</li>
+<li>&quot;Any valid Authenticode signature&quot; can be bought or stolen for hundreds to thousands of dollars</li>
+<li>List accepted signers, lock down keys and harden the signing environment.</li>
+</ul>
+</li>
+</ul>
+<h3 id="provenance-based-deployment-policies">Provenance-based deployment policies</h3>
+<ul>
+<li>Each environment has an explicit policy; it is matched against the provenance of artifacts deployed there.</li>
+<li>Benefits over plain signatures: fewer implicit assumptions, a clear contract per step, and one signing key per build step instead of one per environment.</li>
+<li>Example:
+<ul>
+<li>each microservice may be built only from its own repository. With signing alone that needs a key per repository</li>
+<li>with provenance, one key, and each service's policy names its repository.</li>
+</ul>
+</li>
+</ul>
+<p>Example rules:</p>
+<ul>
+<li>source was submitted and peer reviewed</li>
+<li>source came from a specific repository and build target</li>
+<li>built by the official pipeline</li>
+<li>tests passed</li>
+<li>the binary is allowed in this environment (no test binaries in production)</li>
+<li>the build is recent enough</li>
+<li>a recent scan found no known vulnerabilities</li>
+</ul>
+<p><img src="/book-digest/building-secure-and-reliable-systems/img/bsrs-14-policy-check.svg" alt="Three checks before a deployment is admitted" loading="lazy" /></p>
+<p>A policy engine does three things:</p>
+<ol>
+<li>Verify the provenance is authentic (signed by the expected key).</li>
+<li>Verify it applies to this artifact (hash matches).</li>
+<li>Verify it meets every rule.</li>
+</ol>
+<p>For the rule &quot;image must be built from one named repository&quot;, the token's payload might look like this (illustrative values):</p>
+<pre class="hl"><code><span class="p">{</span>
+<span class="w">  </span><span class="nt">"sub"</span><span class="p">:</span><span class="w"> </span><span class="s2">"ni:///sha-256;&lt;artifact hash&gt;"</span><span class="p">,</span>
+<span class="w">  </span><span class="nt">"input"</span><span class="p">:</span><span class="w"> </span><span class="p">{</span>
+<span class="w">    </span><span class="nt">"source_uri"</span><span class="p">:</span><span class="w"> </span><span class="s2">"https://github.com/mysql/mysql-server"</span>
+<span class="w">  </span><span class="p">}</span>
+<span class="p">}</span>
+</code></pre>
+<ul>
+<li>The in-toto framework is one standard for such policies.</li>
+</ul>
+<h3 id="verifiable-builds">Verifiable builds</h3>
+<ul>
+<li>A build is <strong>verifiable</strong> if its provenance is trustworthy, judged against your threat model.</li>
+</ul>
+<p>Possible requirements:</p>
+<ul>
+<li>one compromised workstation cannot affect provenance or outputs</li>
+<li>tampering is detectable</li>
+<li>one build cannot affect another</li>
+<li>provenance cannot contain false information</li>
+<li>non-administrators cannot define build steps that break these rules</li>
+<li>source snapshots are kept for a set number of months</li>
+<li>builds are reproducible</li>
+</ul>
+<table>
+<thead>
+<tr>
+<th>Architecture</th>
+<th>How the verifier gains trust</th>
+<th>Notes</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Trusted build service</td>
+<td>the service signs provenance with a key only it holds</td>
+<td>build once; no reproducibility needed; Google's internal model</td>
+</tr>
+<tr>
+<td>Rebuild it yourself</td>
+<td>reproduce the build and compare bit for bit</td>
+<td>builds take minutes or hours, decisions need milliseconds</td>
+</tr>
+<tr>
+<td>Rebuilding service</td>
+<td>a quorum of independent rebuilders attest</td>
+<td>used by projects such as Debian where a central authority is unwanted</td>
+</tr>
+</tbody>
+</table>
+<table>
+<thead>
+<tr>
+<th>Property</th>
+<th>Meaning</th>
+<th>Benefit</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Hermetic</td>
+<td>all inputs, including compilers and tools, are fixed up front by version or hash</td>
+<td>input analysis (vulnerabilities, licences), integrity of imports, safe cherry-picks</td>
+</tr>
+<tr>
+<td>Reproducible</td>
+<td>same commands on same inputs give bit-identical output</td>
+<td>verification by rebuilding, detects non-hermeticity, better caching</td>
+</tr>
+<tr>
+<td>Verifiable</td>
+<td>provenance can be determined in a trustworthy way</td>
+<td>ideally also hermetic and reproducible</td>
+</tr>
+</tbody>
+</table>
+<ul>
+<li>Bazel in sandboxed mode and npm with <code>package-lock.json</code> are hermetic examples.</li>
+</ul>
+<p>Implementing them:</p>
+<p><img src="/book-digest/building-secure-and-reliable-systems/img/bsrs-14-verifiable-build.svg" alt="A build service hardened against untrusted inputs" loading="lazy" /></p>
+<ul>
+<li>A basic CI/CD service takes a request, fetches inputs, builds and stores output. Adding signed provenance is easy and may suffice for a small organisation.</li>
+<li><strong>Untrusted inputs</strong>: user-defined build steps are remote code execution by design. A malicious step could steal the signing key, falsify provenance, or affect other builds.</li>
+<li>Fix by <strong>privilege separation</strong>: a trusted orchestrator sets up state, starts the build and signs provenance; user steps run in a sandbox or separate machine with no key.</li>
+<li><strong>Unauthenticated inputs</strong>: a dependency fetched without TLS can be altered in transit. Use hermetic builds, with only the orchestrator fetching declared inputs.</li>
+</ul>
+<h3 id="deployment-choke-points">Deployment choke points</h3>
+<p><img src="/book-digest/building-secure-and-reliable-systems/img/bsrs-14-choke-point.svg" alt="Policy decisions at a choke point" loading="lazy" /></p>
+<ul>
+<li>A <strong>choke point</strong> is where every deployment request must pass. A decision made elsewhere can be bypassed.</li>
+<li>In Kubernetes the control plane is the choke point, provided worker nodes accept requests only from it. The Admission Controller webhook makes the decision there.</li>
+<li>Alternatively a proxy in front decides, provided the admission point accepts requests only from the proxy.</li>
+</ul>
+<h3 id="post-deployment-verification">Post-deployment verification</h3>
+<p>Still needed with enforcement, because:</p>
+<ul>
+<li>
+<p>policies change and existing deployments must be re-evaluated</p>
+</li>
+<li>
+<p>the decision service may have been down and failed open</p>
+</li>
+<li>
+<p>someone may have used breakglass</p>
+</li>
+<li>
+<p>users want to test a policy change, or run in dry-run mode</p>
+</li>
+<li>
+<p>investigators need the record</p>
+</li>
+<li>
+<p>Log enough state to re-evaluate the policy later. For Borg that meant joining three logs: jobs, allocations and packages.</p>
+</li>
+</ul>
+<h2 id="14-5-practical-advice">14.5 Practical advice</h2>
+<table>
+<thead>
+<tr>
+<th>Advice</th>
+<th>Reason</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>One step at a time</td>
+<td>a bug in a control can hurt productivity or cause an outage</td>
+</tr>
+<tr>
+<td>Actionable error messages</td>
+<td>&quot;does not meet policy&quot; leaves users stuck; say what differed and how to fix it. A flexible early policy language was dropped because it prevented this</td>
+</tr>
+<tr>
+<td>Unambiguous provenance</td>
+<td>carry provenance with the artifact, not in a database</td>
+</tr>
+<tr>
+<td>Unambiguous policies</td>
+<td>exactly one policy per deployment; global rules as a meta-policy over the individual ones</td>
+</tr>
+<tr>
+<td>A deployment breakglass</td>
+<td>emergencies happen; every use raises an alarm and is audited, and uses stay rare</td>
+</tr>
+</tbody>
+</table>
+<ul>
+<li>Google's system first stored provenance in a database keyed by artifact hash
+<ul>
+<li>The empty file had millions of records, so a failed check could only say none of 497,129 records passed, and lookups exceeded the 100 ms target by orders of magnitude</li>
+<li>Asynchronous uploads also failed silently.</li>
+</ul>
+</li>
+</ul>
+<h3 id="the-remaining-threats">The remaining threats</h3>
+<table>
+<thead>
+<tr>
+<th>Threat</th>
+<th>Advanced mitigation</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>An old version with a known vulnerability is deployed</td>
+<td>policy requires a vulnerability scan within the last N days</td>
+</tr>
+<tr>
+<td>CI is misconfigured to build from any repository</td>
+<td>provenance records the source; policy requires an approved repository</td>
+</tr>
+<tr>
+<td>A custom build script steals the signing key</td>
+<td>privilege separation: the part running scripts has no key</td>
+</tr>
+<tr>
+<td>The CD system is tricked into using a backdoored compiler</td>
+<td>hermetic builds: the toolchain is named in source and peer reviewed</td>
+</tr>
+</tbody>
+</table>
+<h2 id="summary-points">Summary points</h2>
+<ul>
+<li>Review and automation prevent mistakes and raise attack costs.</li>
+<li>Configuration as code extends them to configuration.</li>
+<li>Artifact-based controls with provenance and verifiable builds resist sophisticated adversaries and scale.</li>
+</ul>
+<details class="callout c-note"><summary>Terms to carry forward</summary><div class="callout-body">
+<ul>
+<li><strong>Software supply chain</strong>: the path from source to running system.</li>
+<li><strong>Artifact, build, test, deployment</strong>: the chapter's broad building blocks.</li>
+<li><strong>Multi-party authorisation</strong>: no single person can make the change.</li>
+<li><strong>Configuration as code</strong>: versioned, reviewed, tested configuration.</li>
+<li><strong>Binary provenance</strong>: a signed record of an artifact's inputs and build.</li>
+<li><strong>Deployment policy</strong>: the properties an environment requires of artifacts.</li>
+<li><strong>Verifiable, hermetic, reproducible build</strong>: trustworthy provenance; fixed inputs; bit-identical output.</li>
+<li><strong>Orchestrator and worker</strong>: the trusted and untrusted halves of a build service.</li>
+<li><strong>Choke point</strong>: where all deployment requests pass.</li>
+<li><strong>Admission controller</strong>: Kubernetes's hook for accepting or rejecting requests.</li>
+<li><strong>Breakglass</strong>: an audited emergency bypass.</li>
+</ul>
+</div></details>
+<h2 id="q-a">Q&amp;A</h2>
+<h2 id="source">Source</h2>
+<ul>
+<li>Jeremiah Spradlin, Mark Lodato, with Sergey Simakov and Roxana Loza, &quot;Deploying Code&quot;, chapter 14 of <em>Building Secure and Reliable Systems</em> (O'Reilly Media, 2020)
+<ul>
+<li><a href="https://google.github.io/building-secure-and-reliable-systems/raw/ch14.html" target="_blank" rel="noopener noreferrer">https://google.github.io/building-secure-and-reliable-systems/raw/ch14.html</a></li>
+</ul>
+</li>
+<li>References the chapter gives:
+<ul>
+<li>Sadowski and others, &quot;Modern Code Review: A Case Study at Google&quot;, 2018, doi:10.1145/3183519.3183525</li>
+<li>Verma and others, &quot;Large-Scale Cluster Management at Google with Borg&quot;, 2015, doi:10.1145/2741948.2741964</li>
+<li>Reproducible Builds project: <a href="https://reproducible-builds.org" target="_blank" rel="noopener noreferrer">https://reproducible-builds.org</a></li>
+<li>in-toto: <a href="https://in-toto.io" target="_blank" rel="noopener noreferrer">https://in-toto.io</a></li>
+</ul>
+</li>
+<li>Diagrams redraw Figures 14-1 to 14-8, several combined into one.</li>
+</ul>
+<h2 id="related">Related</h2>
+<ul>
+<li><a href="/book-digest/building-secure-and-reliable-systems/bsrs-13-testing-code/">Building Secure and Reliable Systems, 13: Testing Code</a></li>
+<li><a href="/book-digest/building-secure-and-reliable-systems/bsrs-15-investigating-systems/">Building Secure and Reliable Systems, 15: Investigating Systems</a></li>
+<li><a href="/book-digest/building-secure-and-reliable-systems/bsrs-09-design-for-recovery/">Building Secure and Reliable Systems, 9: Design for Recovery</a></li>
+<li><a href="/book-digest/building-secure-and-reliable-systems/bsrs-05-design-for-least-privilege/">Building Secure and Reliable Systems, 5: Design for Least Privilege</a></li>
+</ul>
+<nav class="pager"><a href="/book-digest/building-secure-and-reliable-systems/bsrs-13-testing-code/">&larr; Building Secure and Reliable Systems, 13: Testing Code</a><a href="/book-digest/building-secure-and-reliable-systems/">Contents</a><a href="/book-digest/building-secure-and-reliable-systems/bsrs-15-investigating-systems/">Building Secure and Reliable Systems, 15: Investigating Systems &rarr;</a></nav></main>
+<style>
+main img{cursor:zoom-in}
+#zb{position:fixed;inset:0;background:rgba(0,0,0,.92);z-index:9999;display:none;touch-action:none;overflow:hidden}
+#zb img{position:absolute;left:0;top:0;transform-origin:0 0;max-width:none;background:#fff;border-radius:6px;user-select:none;-webkit-user-drag:none;cursor:grab}
+#zx{position:fixed;top:10px;right:12px;z-index:10000;display:none;font:600 15px system-ui;color:#fff;background:rgba(255,255,255,.18);border:0;border-radius:20px;padding:8px 14px}
+</style>
+<div id="zb"></div><button id="zx" aria-label="Close">Close</button>
+<script>
+(function(){
+var zb=document.getElementById('zb'),zx=document.getElementById('zx'),im=null,s=1,x=0,y=0,mn=1,P={},d0=0,s0=1,last=0,moved=false;
+function ap(){im.style.transform='translate('+x+'px,'+y+'px) scale('+s+')';}
+function fit(){var W=zb.clientWidth,H=zb.clientHeight,w=im.naturalWidth||W,h=im.naturalHeight||H;mn=Math.min(W/w,H/h,1);im.style.width=w+'px';im.style.height=h+'px';s=mn;x=(W-w*s)/2;y=(H-h*s)/2;ap();}
+function clamp(){var W=zb.clientWidth,H=zb.clientHeight,w=im.naturalWidth*s,h=im.naturalHeight*s;x=w<=W?(W-w)/2:Math.min(0,Math.max(W-w,x));y=h<=H?(H-h)/2:Math.min(0,Math.max(H-h,y));}
+function zoomAt(cx,cy,ns){ns=Math.max(mn,Math.min(ns,mn*8));x=cx-(cx-x)*ns/s;y=cy-(cy-y)*ns/s;s=ns;clamp();ap();}
+function open(src,alt){im=new Image();im.alt=alt||'';im.draggable=false;zb.innerHTML='';zb.appendChild(im);zb.style.display='block';zx.style.display='block';document.body.style.overflow='hidden';im.onload=fit;im.src=src;if(im.complete&&im.naturalWidth)fit();}
+function close(){zb.style.display='none';zx.style.display='none';zb.innerHTML='';document.body.style.overflow='';P={};}
+document.addEventListener('click',function(e){var t=e.target;if(t.tagName==='IMG'&&t.closest('main')&&zb.style.display!=='block'){e.preventDefault();open(t.currentSrc||t.src,t.alt);}});
+zx.addEventListener('click',close);
+document.addEventListener('keydown',function(e){if(e.key==='Escape')close();});
+zb.addEventListener('wheel',function(e){e.preventDefault();zoomAt(e.clientX,e.clientY,s*(e.deltaY<0?1.15:1/1.15));},{passive:false});
+zb.addEventListener('pointerdown',function(e){zb.setPointerCapture(e.pointerId);P[e.pointerId]={x:e.clientX,y:e.clientY};moved=false;var k=Object.keys(P);if(k.length===2){var a=P[k[0]],b=P[k[1]];d0=Math.hypot(a.x-b.x,a.y-b.y);s0=s;}});
+zb.addEventListener('pointermove',function(e){if(!P[e.pointerId])return;var k=Object.keys(P),o=P[e.pointerId];if(k.length===1){x+=e.clientX-o.x;y+=e.clientY-o.y;if(Math.abs(e.clientX-o.x)+Math.abs(e.clientY-o.y)>2)moved=true;P[e.pointerId]={x:e.clientX,y:e.clientY};clamp();ap();}else if(k.length===2){P[e.pointerId]={x:e.clientX,y:e.clientY};var a=P[k[0]],b=P[k[1]];moved=true;zoomAt((a.x+b.x)/2,(a.y+b.y)/2,s0*Math.hypot(a.x-b.x,a.y-b.y)/d0);}});
+function up(e){if(!P[e.pointerId])return;var wasOne=Object.keys(P).length===1;delete P[e.pointerId];if(wasOne&&!moved){var n=Date.now();if(n-last<300){zoomAt(e.clientX,e.clientY,s>mn*1.5?mn:mn*3);last=0;}else last=n;}}
+zb.addEventListener('pointerup',up);zb.addEventListener('pointercancel',function(e){delete P[e.pointerId];});
+})();
+</script>
+<script>
+(function(){
+var h=document.documentElement;
+if(!/(^|\s)k(\s|$)/.test(h.className))return;
+try{
+var main=document.querySelector('main');if(!main)return;
+var G=32,W=0,PH=0,pg=0,np=1,fs=1.25,KEY='kpg:'+location.pathname,tm=null;
+function ls(k,v){try{if(v===undefined)return localStorage.getItem(k);localStorage.setItem(k,v);}catch(e){}return null;}
+var s0=parseFloat(ls('kfs'));if(s0>0.8&&s0<2.6)fs=s0;
+var kpn=main.querySelector('#kpn'),dP=kpn?kpn.getAttribute('data-prev'):'',dN=kpn?kpn.getAttribute('data-next'):'',lP=kpn?kpn.getAttribute('data-pl'):'',lN=kpn?kpn.getAttribute('data-nl'):'';
+var kp=document.createElement('div');kp.id='kp';
+while(main.firstChild)kp.appendChild(main.firstChild);
+main.appendChild(kp);
+var f=document.createElement('div');f.id='kf';
+// One bar at the top, so the whole screen below it is for reading: the site's own links (Index, Contents) first, then the page controls
+var nav='',tl=document.querySelectorAll('.top a.btn');
+for(var t=0;t<tl.length;t++){if(tl[t].id==='kt'||tl[t].getAttribute('aria-label'))continue;nav+='<a href="'+tl[t].getAttribute('href')+'">'+(tl[t].textContent||'').replace(/^\s*\u2630\s*/,'')+'</a>';}
+f.innerHTML=nav+'<button id="kfm" type="button">A&minus;</button><button id="kfp" type="button">A+</button><button id="kpv" type="button">&lsaquo; Back</button><span id="kn">1 / 1</span><button id="knx" type="button">Next &rsaquo;</button><a href="?kindle=0">Exit</a>';
+main.parentNode.insertBefore(f,main);
+h.className+=' kp';
+var kn=document.getElementById('kn'),bp=document.getElementById('kpv'),bn=document.getElementById('knx');
+function lay(keep){
+  var fr=np>1?pg/(np-1):0;
+  document.body.style.height=window.innerHeight+'px';
+  document.body.style.fontSize=fs+'em';
+  var cs=getComputedStyle(main);
+  W=Math.floor(main.clientWidth-parseFloat(cs.paddingLeft)-parseFloat(cs.paddingRight));
+  PH=Math.floor(main.clientHeight-parseFloat(cs.paddingTop)-parseFloat(cs.paddingBottom));
+  if(W<100||PH<100)return;
+  kp.style.width=W+'px';kp.style.height=PH+'px';
+  kp.style.webkitColumnWidth=W+'px';kp.style.columnWidth=W+'px';
+  kp.style.webkitColumnGap=G+'px';kp.style.columnGap=G+'px';
+  var im=kp.getElementsByTagName('img');
+  for(var i=0;i<im.length;i++)im[i].style.maxHeight=(PH-12)+'px';
+  var r0=kp.getBoundingClientRect().left,le=kp.lastElementChild,rt=le?le.getBoundingClientRect().right-r0:0;
+  var w=Math.max(kp.scrollWidth,rt);
+  np=Math.max(1,Math.ceil((w+G-4)/(W+G)));
+  pg=keep===false?pg:Math.round(fr*(np-1));
+  pg=Math.max(0,Math.min(np-1,pg));
+}
+function show(){
+  var tx='translateX('+(-pg*(W+G))+'px)';
+  kp.style.webkitTransform=tx;kp.style.transform=tx;
+  kn.textContent=(pg+1)+' / '+np;
+  bp.disabled=pg<=0&&!dP;bn.disabled=pg>=np-1&&!dN;
+  bp.innerHTML=(pg<=0&&dP)?'&lsaquo; Previous '+lP:'&lsaquo; Back';
+  bn.innerHTML=(pg>=np-1&&dN)?'Next '+lN+' &rsaquo;':'Next &rsaquo;';
+  main.scrollLeft=0;main.scrollTop=0;window.scrollTo(0,0);
+  ls(KEY,np>1?String(pg/(np-1)):'0');
+}
+function go(n){pg=Math.max(0,Math.min(np-1,n));show();}
+// At the last page Next goes on to the next chapter (or the next book); at the first page Back goes to the end of the previous one
+function leave(href,toEnd){try{var u=document.createElement('a');u.href=href;ls('kpg:'+u.pathname,toEnd?'1':'0');}catch(e){}location.href=href;}
+function nextP(){if(pg<np-1)go(pg+1);else if(dN)leave(dN,false);}
+function prevP(){if(pg>0)go(pg-1);else if(dP)leave(dP,true);}
+function sched(){clearTimeout(tm);tm=setTimeout(function(){lay(true);show();},60);}
+function toId(id){
+  var el=id&&document.getElementById(id);if(!el)return false;
+  var d=el.getBoundingClientRect().left-kp.getBoundingClientRect().left;
+  go(Math.floor((d+2)/(W+G)));return true;
+}
+function closest(n,sel){
+  var m=Element.prototype.matches||Element.prototype.webkitMatchesSelector||Element.prototype.msMatchesSelector;
+  while(n&&n.nodeType===1){if(m.call(n,sel))return n;n=n.parentNode;}
+  return null;
+}
+lay(false);
+var hid=location.hash?decodeURIComponent(location.hash.slice(1)):'';
+if(!(hid&&toId(hid))){
+  var sv=parseFloat(ls(KEY));
+  if(sv>=0&&sv<=1)pg=Math.round(sv*(np-1));
+  show();
+}
+document.addEventListener('click',function(e){
+  var n=e.target,a=closest(n,'a[href^="#"]');
+  if(a&&closest(a,'#kp')){e.preventDefault();toId(decodeURIComponent(a.getAttribute('href').slice(1)));return;}
+  if(closest(n,'a,button,summary,input,#kf,#zb,#zx,.top')||n.tagName==='IMG')return;
+  if(e.clientX/window.innerWidth<0.3)prevP();else nextP();
+});
+bp.addEventListener('click',prevP);
+bn.addEventListener('click',nextP);
+document.getElementById('kfm').addEventListener('click',function(){fs=Math.max(0.9,Math.round((fs-0.1)*10)/10);ls('kfs',String(fs));lay(true);show();});
+document.getElementById('kfp').addEventListener('click',function(){fs=Math.min(2.4,Math.round((fs+0.1)*10)/10);ls('kfs',String(fs));lay(true);show();});
+document.addEventListener('keydown',function(e){
+  var k=e.key;
+  if(k==='ArrowRight'||k==='PageDown'||k===' ')nextP();
+  else if(k==='ArrowLeft'||k==='PageUp')prevP();
+});
+main.addEventListener('scroll',function(){main.scrollLeft=0;main.scrollTop=0;});
+window.addEventListener('resize',sched);window.addEventListener('orientationchange',sched);window.addEventListener('load',sched);
+document.addEventListener('toggle',sched,true);
+kp.addEventListener('load',function(e){if(e.target&&e.target.tagName==='IMG')sched();},true);
+}catch(err){h.className=h.className.replace(/(^|\s)kp(\s|$)/,' ');}
+})();
+</script></body></html>

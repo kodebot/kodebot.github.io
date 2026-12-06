@@ -1,0 +1,601 @@
+<!doctype html>
+<html lang="en-GB"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex,nofollow,noarchive,nosnippet">
+<meta name="referrer" content="no-referrer">
+<title>Building Secure and Reliable Systems, 15: Investigating Systems</title>
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/book-digest/style.css">
+<script>
+(function(){var d=document.documentElement,q=location.search,m=null;
+try{if(/[?&]kindle=1/.test(q)){localStorage.setItem('kmode','1');document.cookie='kmode=1;path=/book-digest;max-age=31536000';}
+else if(/[?&]kindle=0/.test(q)){localStorage.setItem('kmode','0');document.cookie='kmode=0;path=/book-digest;max-age=31536000';}}catch(e){}
+try{m=localStorage.getItem('kmode');}catch(e){}
+if(m===null){var c=document.cookie.match(/(?:^|; )kmode=(\d)/);if(c)m=c[1];}
+if(/[?&]kindle=1/.test(q))m='1';else if(/[?&]kindle=0/.test(q))m='0';
+if(m==='1'||(m!=='0'&&/Kindle|Silk|KF[A-Z]{2,}|Kobo/i.test(navigator.userAgent)))d.className+=' k';})();
+</script></head><body>
+<div class="top"><a class="btn" href="/book-digest/">&#9776; Index</a><a class="btn" href="/book-digest/building-secure-and-reliable-systems/">Contents</a><span class="ttl">Building Secure And Reliable Systems</span><span class="sp"></span><a class="btn" href="/book-digest/building-secure-and-reliable-systems/bsrs-14-deploying-code/" aria-label="Previous">&lsaquo; Prev</a><a class="btn" href="/book-digest/building-secure-and-reliable-systems/bsrs-16-disaster-planning/" aria-label="Next">Next &rsaquo;</a><a class="btn" id="kt" href="?kindle=1" title="Page-turning view for e-readers">Kindle</a></div>
+<main>
+<div id="kpn" hidden data-prev="/book-digest/building-secure-and-reliable-systems/bsrs-14-deploying-code/" data-pl="chapter" data-next="/book-digest/building-secure-and-reliable-systems/bsrs-16-disaster-planning/" data-nl="chapter"></div><h1 id="building-secure-and-reliable-systems-15-investigating-systems">Building Secure and Reliable Systems, 15: Investigating Systems</h1>
+<p>Source: Pete Nuttall, Matt Linton and David Seidman, with Vera Haas, Julie Saracino and Amaya Booker, chapter 15 of <em>Building Secure and Reliable Systems</em> (O'Reilly Media, 2020; read in Google's free online edition). Own-words digest, much shorter than the book. Previous: <a href="/book-digest/building-secure-and-reliable-systems/bsrs-14-deploying-code/">Building Secure and Reliable Systems, 14: Deploying Code</a>. Next: <a href="/book-digest/building-secure-and-reliable-systems/bsrs-16-disaster-planning/">Building Secure and Reliable Systems, 16: Disaster Planning</a>.</p>
+<div class="callout c-abstract"><div class="callout-title">Takeaways</div><div class="callout-body">
+<ul>
+<li>Debugging is a learnable, systematic skill: know how the system should work, collect data, form a hypothesis, test it.</li>
+<li>At scale rare causes (&quot;zebras&quot;) become routine. Small new systems mostly have common bugs (&quot;horses&quot;).</li>
+<li>When stuck, improve the process: more observability, a break, cleaner code, or deleting the legacy system.</li>
+<li>A <strong>security investigation</strong> differs from debugging: it centres on an adversary, and normal debugging steps can tip them off. Bring in specialists early.</li>
+<li>Logs should be <strong>immutable</strong>, centralised, privacy-aware and <strong>budgeted</strong>, degrading gracefully when storage runs short.</li>
+<li>Debugging access itself must be reliable and secure.</li>
+</ul>
+</div></div>
+<h2 id="15-1-from-debugging-to-investigation">15.1 From debugging to investigation</h2>
+<ul>
+<li>In this chapter &quot;debugger&quot; means the person debugging.</li>
+</ul>
+<h3 id="example-temporary-files">Example: temporary files</h3>
+<p><img src="/book-digest/building-secure-and-reliable-systems/img/bsrs-15-tempfiles.svg" alt="A chain of questions from symptom to root cause" loading="lazy" /></p>
+<table>
+<thead>
+<tr>
+<th>Question</th>
+<th>Finding</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Why is the Spanner database out of storage quota?</td>
+<td>many tiny files accumulating in the Colossus filesystem</td>
+</tr>
+<tr>
+<td>What creates them?</td>
+<td>servers low on memory flush buffered writes as many tiny files instead of a few large ones</td>
+</tr>
+<tr>
+<td>Where is the memory going?</td>
+<td><code>slabtop</code> on a production machine showed the kernel's directory entry (dentry) cache</td>
+</tr>
+<tr>
+<td>Why is that cache so big?</td>
+<td>hypothesis: the server creates and deletes vast numbers of temporary files</td>
+</tr>
+<tr>
+<td>Is the hypothesis right?</td>
+<td>a test program creating and deleting files in a loop filled its container's memory after a few million files</td>
+</tr>
+<tr>
+<td>Is this a kernel bug?</td>
+<td>no: the kernel caches the non-existence of files, and evicts only when the container is nearly full, which constant flushing prevented</td>
+</tr>
+</tbody>
+</table>
+<ul>
+<li>Fix: mark temporary files as not needing to be cached.</li>
+</ul>
+<p>What the story shows:</p>
+<ul>
+<li>existing logs and monitoring were enough</li>
+<li>the cause lay in kernel code the debuggers had never seen, examined with tools they had never used</li>
+<li>the issue had probably existed for years, and no part was broken; everything worked as designed</li>
+<li>the developers were surprised that deleted files could still consume memory</li>
+<li>the first diagnosis (user error) was wrong and was revised from data</li>
+<li>the root cause was confirmed by a test before anything was changed</li>
+</ul>
+<h2 id="15-2-debugging-techniques">15.2 Debugging techniques</h2>
+<p>Two requirements: know how the system is supposed to work, and be systematic.</p>
+<h3 id="distinguish-horses-from-zebras">Distinguish horses from zebras</h3>
+<ul>
+<li>Medical students are told hoofbeats usually mean horses. But as a system grows and common problems are fixed, the rare ones remain. Bryan Cantrill: &quot;Over time, the horses are found
+<ul>
+<li>only the zebras are left.&quot;</li>
+</ul>
+</li>
+<li>Example:
+<ul>
+<li>a chip with a 0.1% yearly chance of an uncorrectable memory error is negligible alone</li>
+<li>Across a hypothetical 25,000 machines and 400,000 chips that is about 400 a year, roughly one a day.</li>
+</ul>
+</li>
+<li>Google hardware engineers traced unusually frequent memory failures, through asset data, to one supplier and a clean-room fault in one factory.</li>
+</ul>
+<p>Zebras the authors met:</p>
+<ul>
+<li>
+<p>two search requests hashing to the same 64-bit cache key</p>
+</li>
+<li>
+<p>a 64-bit integer truncated to 32 bits, failing after 2^32 requests</p>
+</li>
+<li>
+<p>a rebalancing bug that appeared only on hundreds of servers at once</p>
+</li>
+<li>
+<p>a load test left running for a week, slowly degrading a machine</p>
+</li>
+<li>
+<p>dynamic linking time growing faster than linearly, taking minutes at 10,000 shared libraries</p>
+</li>
+<li>
+<p>Expect horses in small, new systems and zebras in old, large, stable ones.</p>
+</li>
+</ul>
+<p>Data corruption and checksums:</p>
+<ul>
+<li>Memory corruption has hardware and software causes. Blaming hardware for every odd bug is dangerous.</li>
+<li>A cyclic redundancy check is cheap and guards against bit flips; a cryptographic hash guards against attackers.</li>
+<li>Scope matters. A checksum over only a stored value passes when a buggy server returns the wrong record. Include the key in the checksum.</li>
+</ul>
+<h3 id="other-techniques">Other techniques</h3>
+<table>
+<thead>
+<tr>
+<th>Technique</th>
+<th>Point</th>
+<th>Example</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Set aside time</td>
+<td>debugging needs hours of uninterrupted, methodical work</td>
+<td>the temporary files case took 5 to 10 hours; the first responder, overloaded with pages, blamed user traffic</td>
+</tr>
+<tr>
+<td>Record observations and expectations</td>
+<td>notes give structure, let others join, and in security cases show who did what</td>
+<td>bugs hide between the mental model and the implementation</td>
+</tr>
+<tr>
+<td>Know what is normal</td>
+<td>filter out expected behaviour; build a baseline</td>
+<td>Chrome resolves three random domains at start-up to detect DNS tampering, which investigators have mistaken for malware</td>
+</tr>
+<tr>
+<td>Reproduce the bug</td>
+<td>outside production you can crash freely and involve more people without exposing data</td>
+<td>not always possible at scale</td>
+</tr>
+<tr>
+<td>Isolate the problem</td>
+<td>shrink to the smallest code showing it</td>
+<td>thread stacks of many sizes were traced to libraries each choosing a size</td>
+</tr>
+<tr>
+<td>Correlation versus causation</td>
+<td>simultaneous events may be unrelated, yet correlations at the start of an outage are useful leads</td>
+<td>a faster new release removed an accidental throttle and overloaded other parts</td>
+</tr>
+<tr>
+<td>Test hypotheses with data</td>
+<td>look before speculating</td>
+<td>a slow web server was logging all input to disk and calling <code>sync</code>, not waiting on backends</td>
+</tr>
+<tr>
+<td>Reread the docs</td>
+<td>the answer may be written down</td>
+<td>a dashboard optimisation had never worked; the documentation said why</td>
+</tr>
+<tr>
+<td>Practise</td>
+<td>skills fade</td>
+<td>disaster recovery tests (DiRT), penetration tests, or one hour with two engineers</td>
+</tr>
+</tbody>
+</table>
+<ul>
+<li>Baseline example: after the YouTube outage caused by a logging library, out-of-memory events across Borg looked high, but two weeks of history showed many occur every day.</li>
+<li>Beware <strong>normalised deviance</strong>: a server losing about 10% of memory to fragmentation was accepted for years. Listen to newcomers, rotate people, use red teams.</li>
+<li><strong>Observability</strong> is being able to tell what the system is doing from its outputs. Tracing tools such as Dapper and Zipkin help.</li>
+</ul>
+<h2 id="15-3-what-to-do-when-you-are-stuck">15.3 What to do when you are stuck</h2>
+<table>
+<thead>
+<tr>
+<th>Approach</th>
+<th>Detail</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Improve observability</td>
+<td>structured logging, instrumentation, tracing, debug endpoints</td>
+</tr>
+<tr>
+<td>Take a break</td>
+<td>distance brings insight; tell the team and note where you stopped</td>
+</tr>
+<tr>
+<td>Clean up code</td>
+<td>raise unit test coverage, use sanitisers, add context to errors, enable compiler warnings</td>
+</tr>
+<tr>
+<td>Delete it</td>
+<td>remove a legacy system instead of hardening it</td>
+</tr>
+<tr>
+<td>Stop when things go wrong</td>
+<td>fail closed so effects stay near causes</td>
+</tr>
+<tr>
+<td>Tighten access, even for non-sensitive systems</td>
+<td>fewer possible sources of a bad change</td>
+</tr>
+</tbody>
+</table>
+<ul>
+<li>Observability examples:
+<ul>
+<li>logging added to a web server showed its unexplained 404s were malware probing</li>
+<li>a wrapper around Bigtable's mutexes exposed queue depth and hold time</li>
+<li>nearly every Google binary embeds a small web server with counters, thread dumps and in-flight RPCs.</li>
+</ul>
+</li>
+<li>Observability does not replace understanding or thinking.</li>
+<li>The truncation bug went unseen because the conversion warning was off, drowned by benign cases. Cleaning the code allowed the warning to be enabled.</li>
+<li>A security researcher reported a flaw in a forgotten, isolated legacy system; the team removed it and replaced the little that was needed.</li>
+<li>Network gear corrupted DNS answers
+<ul>
+<li>The archival service checked it had reached the right machine and failed</li>
+<li>The metrics system did not, and ordered repair of a fifth disk on a machine without five disks.</li>
+</ul>
+</li>
+<li>After an untraceable corrupt database row, roles with write access were cut and human access required a justification.</li>
+</ul>
+<h2 id="15-4-collaborative-debugging">15.4 Collaborative debugging</h2>
+<p><img src="/book-digest/building-secure-and-reliable-systems/img/bsrs-15-collab.svg" alt="Roles in a collaborative debugging session" loading="lazy" /></p>
+<ul>
+<li>Teams debug a live issue together to teach. Newcomers see experts get stuck, which builds psychological safety.</li>
+</ul>
+<p>Rules:</p>
+<ul>
+<li>
+<p>only two laptops open: a <strong>driver</strong> who performs requested actions and a <strong>note taker</strong></p>
+</li>
+<li>
+<p>every action is chosen by the audience</p>
+</li>
+<li>
+<p>nobody knows the answer in advance</p>
+</li>
+<li>
+<p>&quot;Wheel of Misfortune&quot; exercises use a test giver and a test taker, in theory or with an induced fault. They need more set-up.</p>
+</li>
+</ul>
+<h2 id="15-5-how-security-investigations-differ">15.5 How security investigations differ</h2>
+<p><img src="/book-digest/building-secure-and-reliable-systems/img/bsrs-15-debug-vs-security.svg" alt="Debugging against security investigation" loading="lazy" /></p>
+<table>
+<thead>
+<tr>
+<th></th>
+<th>Debugging</th>
+<th>Security investigation</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Who</td>
+<td>every engineer</td>
+<td>trained security and forensic specialists</td>
+</tr>
+<tr>
+<td>Focus</td>
+<td>the code and data: what happened in the system</td>
+<td>the adversary: what has this account done, is the attacker still here, what next</td>
+</tr>
+<tr>
+<td>Changing the system</td>
+<td>add code, remove odd files</td>
+<td>can alert the attacker; one responded by deleting the whole system</td>
+</tr>
+<tr>
+<td>Urgency and others involved</td>
+<td>normal</td>
+<td>higher; legal, regulators, perhaps law enforcement</td>
+</tr>
+</tbody>
+</table>
+<p>Signs that an oddity may be a compromise:</p>
+<ul>
+<li>
+<p>logs or data needed for debugging are missing, truncated or corrupted</p>
+</li>
+<li>
+<p>your hypothesis has shifted from system behaviour to an account's actions</p>
+</li>
+<li>
+<p>behaviour you cannot explain as accident, such as a web server spawning interactive shells</p>
+</li>
+<li>
+<p>files that do not fit their type, such as a 1 GB &quot;gif&quot; with archive headers</p>
+</li>
+<li>
+<p>files hidden, obfuscated or named like system files</p>
+</li>
+<li>
+<p>Most bugs are bugs. Do not wait for proof before escalating to security professionals.</p>
+</li>
+</ul>
+<h2 id="15-6-collect-appropriate-and-useful-logs">15.6 Collect appropriate and useful logs</h2>
+<ul>
+<li>Assume any action that reaches data or systems may one day be investigated.</li>
+</ul>
+<h3 id="design-logging-to-be-immutable">Design logging to be immutable</h3>
+<ul>
+<li>Attackers erase their traces. Write logs remotely to a centralised, hardened log service, so the attacker must compromise that too. Alterations leave their own audit trail.</li>
+<li>Before modern systems, critical servers logged to an attached line printer: a remote attacker could not burn the paper.</li>
+</ul>
+<h3 id="take-privacy-into-consideration">Take privacy into consideration</h3>
+<table>
+<thead>
+<tr>
+<th>Topic</th>
+<th>Question</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Depth of logging</td>
+<td>investigations want everything; privacy discourages keeping sensitive user data. Agree a policy</td>
+</tr>
+<tr>
+<td>Retention</td>
+<td>a 2018 study put average time to discover a compromise at about 200 days; some Google insider investigations used logs several years old</td>
+</tr>
+<tr>
+<td>Access and audit controls</td>
+<td>protect logs like other data</td>
+</tr>
+<tr>
+<td>Anonymisation or pseudonymisation</td>
+<td>follow one user's session without knowing who it is; hard to get right</td>
+</tr>
+<tr>
+<td>Encryption</td>
+<td>asymmetric: anyone can write, a private key reads; daily key pairs limit bulk access</td>
+</tr>
+</tbody>
+</table>
+<h3 id="which-security-logs-to-retain">Which security logs to retain</h3>
+<table>
+<thead>
+<tr>
+<th>Source</th>
+<th>Notes</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Operating system logs</td>
+<td>Windows Event logs, syslog, <code>auditd</code>; nearly free to enable</td>
+</tr>
+<tr>
+<td>Host agents</td>
+<td>intrusion detection or visibility tools such as OSQuery and GRR; always cost performance; kernel agents see more but are less stable</td>
+</tr>
+<tr>
+<td>Application logs</td>
+<td>have developers and security specialists agree on logging writes, ownership changes and account activity</td>
+</tr>
+<tr>
+<td>Cloud logs</td>
+<td>cheap to store and query, but services are many and assets hard to inventory; providers decide which logs exist</td>
+</tr>
+<tr>
+<td>Network logs</td>
+<td>intrusion detection and prevention systems, DNS query logs, web proxy logs</td>
+</tr>
+</tbody>
+</table>
+<ul>
+<li>The authors think antivirus on every endpoint has become less useful as threats grew more sophisticated, and that poorly written antivirus adds risk. Experts disagree.</li>
+<li>Find unknown cloud assets by looking at bills paid to cloud providers.</li>
+<li>Cloud access security brokers sit between users and cloud services to enforce controls and log.</li>
+<li>DNS &quot;sinkholes&quot; resolve known malicious domains falsely and alert on access.</li>
+<li>For proxy logs consider employee privacy and narrow detection to malicious content.</li>
+</ul>
+<h3 id="budget-for-logging">Budget for logging</h3>
+<p><img src="/book-digest/building-secure-and-reliable-systems/img/bsrs-15-log-tiers.svg" alt="Logs that degrade gracefully" loading="lazy" /></p>
+<ul>
+<li>One system held 100 TB of logs that were mostly never used; elsewhere a week of access logs is too little to investigate an intrusion. Plan the budget in advance.</li>
+<li>Degrade gracefully instead of stopping collection:
+<ul>
+<li>write a full log and a summary at collection time, delete full logs first</li>
+<li>Example: packet captures for N days, netflow summaries for a year.</li>
+</ul>
+</li>
+</ul>
+<p>Investment tips:</p>
+<ul>
+<li>favour logs with good signal-to-noise; blocked firewall packets are mostly worthless</li>
+<li>compress</li>
+<li>separate warm storage (recent, indexed) from cold (old, cheap)</li>
+<li>rotate intelligently: oldest first, but keep important types longer</li>
+</ul>
+<h2 id="15-7-robust-secure-debugging-access">15.7 Robust, secure debugging access</h2>
+<ul>
+<li><strong>Reliability</strong>:
+<ul>
+<li>logging can fail, for example on a full disk; failing open keeps the service up but lets an attacker disable logging</li>
+<li>Plan how to repair the security systems themselves</li>
+<li>During a network outage Google's authentication failed closed, and offline emergency credentials, which raise alarms when used, let responders in.</li>
+</ul>
+</li>
+<li><strong>Security</strong>: debugging endpoints, from impersonating a user to raw database access, are open to abuse and must be secured.</li>
+<li>Much debugging needs no user data. Encryption in transit lets more engineers see packet dumps.</li>
+<li>Metadata is sensitive too: the same session visiting a divorce lawyer and a dating site says a lot.</li>
+</ul>
+<h2 id="summary-points">Summary points</h2>
+<ul>
+<li>Systematic technique, not guesswork.</li>
+<li>Security investigations involve different people, tactics and risks.</li>
+<li>Centralised logging serves debugging, investigations and business analysis.</li>
+<li>After each investigation ask what information would have helped, and add it.</li>
+<li>Design for safety: logs and debug access are targets.</li>
+<li>&quot;Chance favours the prepared.&quot;</li>
+</ul>
+<details class="callout c-note"><summary>Terms to carry forward</summary><div class="callout-body">
+<ul>
+<li><strong>Horses and zebras</strong>: common and rare causes.</li>
+<li><strong>Baseline</strong>: recorded normal behaviour for comparison.</li>
+<li><strong>Normalised deviance</strong>: a defect accepted as normal over time.</li>
+<li><strong>Observability</strong>: inferring internal state from outputs.</li>
+<li><strong>Distributed tracing</strong>: following one request across services by a shared ID.</li>
+<li><strong>Checksum scope</strong>: what a checksum actually covers.</li>
+<li><strong>Driver, note taker</strong>: the two hands-on roles in collaborative debugging.</li>
+<li><strong>Wheel of Misfortune</strong>: a staged debugging exercise.</li>
+<li><strong>Immutable logging</strong>: logs that are hard to alter and audited when altered.</li>
+<li><strong>Pseudonymisation</strong>: replacing identity with a consistent token.</li>
+<li><strong>HIDS, NIDS, IPS, CASB</strong>: host and network intrusion detection, intrusion prevention, cloud access security broker.</li>
+<li><strong>DNS sinkhole</strong>: a false answer for a malicious domain.</li>
+<li><strong>Warm and cold storage</strong>: quick and cheap tiers for logs.</li>
+</ul>
+</div></details>
+<h2 id="q-a">Q&amp;A</h2>
+<h2 id="source">Source</h2>
+<ul>
+<li>Pete Nuttall, Matt Linton, David Seidman, with Vera Haas, Julie Saracino and Amaya Booker, &quot;Investigating Systems&quot;, chapter 15 of <em>Building Secure and Reliable Systems</em> (O'Reilly Media, 2020)
+<ul>
+<li><a href="https://google.github.io/building-secure-and-reliable-systems/raw/ch15.html" target="_blank" rel="noopener noreferrer">https://google.github.io/building-secure-and-reliable-systems/raw/ch15.html</a></li>
+</ul>
+</li>
+<li>References the chapter gives:
+<ul>
+<li>Schroeder, Pinheiro and Weber, &quot;DRAM Errors in the Wild&quot;, 2009, doi:10.1145/2492101.1555372</li>
+<li>Fergus Henderson, &quot;Software Engineering at Google&quot;, 2017, arXiv:1702.01715</li>
+<li>Kripa Krishnan, &quot;Weathering the Unexpected&quot;, 2012: <a href="https://queue.acm.org/detail.cfm?id=2371516" target="_blank" rel="noopener noreferrer">https://queue.acm.org/detail.cfm?id=2371516</a></li>
+<li>Brendan Gregg, <em>Systems Performance</em> (Prentice Hall, 2013)</li>
+<li>Maurice Wilkes, <em>Memoirs of a Computer Pioneer</em> (MIT Press, 1985), for the epigraph</li>
+</ul>
+</li>
+<li>The chapter does not name the &quot;2018 study&quot; behind the 200-day figure in its text (unverified).</li>
+<li>Figure 15-1 is a photograph of a line printer and has no redrawn counterpart.</li>
+</ul>
+<h2 id="related">Related</h2>
+<ul>
+<li><a href="/book-digest/building-secure-and-reliable-systems/bsrs-14-deploying-code/">Building Secure and Reliable Systems, 14: Deploying Code</a></li>
+<li><a href="/book-digest/building-secure-and-reliable-systems/bsrs-16-disaster-planning/">Building Secure and Reliable Systems, 16: Disaster Planning</a></li>
+<li><a href="/book-digest/building-secure-and-reliable-systems/bsrs-17-crisis-management/">Building Secure and Reliable Systems, 17: Crisis Management</a></li>
+<li><a href="/book-digest/building-secure-and-reliable-systems/bsrs-06-design-for-understandability/">Building Secure and Reliable Systems, 6: Design for Understandability</a></li>
+</ul>
+<nav class="pager"><a href="/book-digest/building-secure-and-reliable-systems/bsrs-14-deploying-code/">&larr; Building Secure and Reliable Systems, 14: Deploying Code</a><a href="/book-digest/building-secure-and-reliable-systems/">Contents</a><a href="/book-digest/building-secure-and-reliable-systems/bsrs-16-disaster-planning/">Building Secure and Reliable Systems, 16: Disaster Planning &rarr;</a></nav></main>
+<style>
+main img{cursor:zoom-in}
+#zb{position:fixed;inset:0;background:rgba(0,0,0,.92);z-index:9999;display:none;touch-action:none;overflow:hidden}
+#zb img{position:absolute;left:0;top:0;transform-origin:0 0;max-width:none;background:#fff;border-radius:6px;user-select:none;-webkit-user-drag:none;cursor:grab}
+#zx{position:fixed;top:10px;right:12px;z-index:10000;display:none;font:600 15px system-ui;color:#fff;background:rgba(255,255,255,.18);border:0;border-radius:20px;padding:8px 14px}
+</style>
+<div id="zb"></div><button id="zx" aria-label="Close">Close</button>
+<script>
+(function(){
+var zb=document.getElementById('zb'),zx=document.getElementById('zx'),im=null,s=1,x=0,y=0,mn=1,P={},d0=0,s0=1,last=0,moved=false;
+function ap(){im.style.transform='translate('+x+'px,'+y+'px) scale('+s+')';}
+function fit(){var W=zb.clientWidth,H=zb.clientHeight,w=im.naturalWidth||W,h=im.naturalHeight||H;mn=Math.min(W/w,H/h,1);im.style.width=w+'px';im.style.height=h+'px';s=mn;x=(W-w*s)/2;y=(H-h*s)/2;ap();}
+function clamp(){var W=zb.clientWidth,H=zb.clientHeight,w=im.naturalWidth*s,h=im.naturalHeight*s;x=w<=W?(W-w)/2:Math.min(0,Math.max(W-w,x));y=h<=H?(H-h)/2:Math.min(0,Math.max(H-h,y));}
+function zoomAt(cx,cy,ns){ns=Math.max(mn,Math.min(ns,mn*8));x=cx-(cx-x)*ns/s;y=cy-(cy-y)*ns/s;s=ns;clamp();ap();}
+function open(src,alt){im=new Image();im.alt=alt||'';im.draggable=false;zb.innerHTML='';zb.appendChild(im);zb.style.display='block';zx.style.display='block';document.body.style.overflow='hidden';im.onload=fit;im.src=src;if(im.complete&&im.naturalWidth)fit();}
+function close(){zb.style.display='none';zx.style.display='none';zb.innerHTML='';document.body.style.overflow='';P={};}
+document.addEventListener('click',function(e){var t=e.target;if(t.tagName==='IMG'&&t.closest('main')&&zb.style.display!=='block'){e.preventDefault();open(t.currentSrc||t.src,t.alt);}});
+zx.addEventListener('click',close);
+document.addEventListener('keydown',function(e){if(e.key==='Escape')close();});
+zb.addEventListener('wheel',function(e){e.preventDefault();zoomAt(e.clientX,e.clientY,s*(e.deltaY<0?1.15:1/1.15));},{passive:false});
+zb.addEventListener('pointerdown',function(e){zb.setPointerCapture(e.pointerId);P[e.pointerId]={x:e.clientX,y:e.clientY};moved=false;var k=Object.keys(P);if(k.length===2){var a=P[k[0]],b=P[k[1]];d0=Math.hypot(a.x-b.x,a.y-b.y);s0=s;}});
+zb.addEventListener('pointermove',function(e){if(!P[e.pointerId])return;var k=Object.keys(P),o=P[e.pointerId];if(k.length===1){x+=e.clientX-o.x;y+=e.clientY-o.y;if(Math.abs(e.clientX-o.x)+Math.abs(e.clientY-o.y)>2)moved=true;P[e.pointerId]={x:e.clientX,y:e.clientY};clamp();ap();}else if(k.length===2){P[e.pointerId]={x:e.clientX,y:e.clientY};var a=P[k[0]],b=P[k[1]];moved=true;zoomAt((a.x+b.x)/2,(a.y+b.y)/2,s0*Math.hypot(a.x-b.x,a.y-b.y)/d0);}});
+function up(e){if(!P[e.pointerId])return;var wasOne=Object.keys(P).length===1;delete P[e.pointerId];if(wasOne&&!moved){var n=Date.now();if(n-last<300){zoomAt(e.clientX,e.clientY,s>mn*1.5?mn:mn*3);last=0;}else last=n;}}
+zb.addEventListener('pointerup',up);zb.addEventListener('pointercancel',function(e){delete P[e.pointerId];});
+})();
+</script>
+<script>
+(function(){
+var h=document.documentElement;
+if(!/(^|\s)k(\s|$)/.test(h.className))return;
+try{
+var main=document.querySelector('main');if(!main)return;
+var G=32,W=0,PH=0,pg=0,np=1,fs=1.25,KEY='kpg:'+location.pathname,tm=null;
+function ls(k,v){try{if(v===undefined)return localStorage.getItem(k);localStorage.setItem(k,v);}catch(e){}return null;}
+var s0=parseFloat(ls('kfs'));if(s0>0.8&&s0<2.6)fs=s0;
+var kpn=main.querySelector('#kpn'),dP=kpn?kpn.getAttribute('data-prev'):'',dN=kpn?kpn.getAttribute('data-next'):'',lP=kpn?kpn.getAttribute('data-pl'):'',lN=kpn?kpn.getAttribute('data-nl'):'';
+var kp=document.createElement('div');kp.id='kp';
+while(main.firstChild)kp.appendChild(main.firstChild);
+main.appendChild(kp);
+var f=document.createElement('div');f.id='kf';
+// One bar at the top, so the whole screen below it is for reading: the site's own links (Index, Contents) first, then the page controls
+var nav='',tl=document.querySelectorAll('.top a.btn');
+for(var t=0;t<tl.length;t++){if(tl[t].id==='kt'||tl[t].getAttribute('aria-label'))continue;nav+='<a href="'+tl[t].getAttribute('href')+'">'+(tl[t].textContent||'').replace(/^\s*\u2630\s*/,'')+'</a>';}
+f.innerHTML=nav+'<button id="kfm" type="button">A&minus;</button><button id="kfp" type="button">A+</button><button id="kpv" type="button">&lsaquo; Back</button><span id="kn">1 / 1</span><button id="knx" type="button">Next &rsaquo;</button><a href="?kindle=0">Exit</a>';
+main.parentNode.insertBefore(f,main);
+h.className+=' kp';
+var kn=document.getElementById('kn'),bp=document.getElementById('kpv'),bn=document.getElementById('knx');
+function lay(keep){
+  var fr=np>1?pg/(np-1):0;
+  document.body.style.height=window.innerHeight+'px';
+  document.body.style.fontSize=fs+'em';
+  var cs=getComputedStyle(main);
+  W=Math.floor(main.clientWidth-parseFloat(cs.paddingLeft)-parseFloat(cs.paddingRight));
+  PH=Math.floor(main.clientHeight-parseFloat(cs.paddingTop)-parseFloat(cs.paddingBottom));
+  if(W<100||PH<100)return;
+  kp.style.width=W+'px';kp.style.height=PH+'px';
+  kp.style.webkitColumnWidth=W+'px';kp.style.columnWidth=W+'px';
+  kp.style.webkitColumnGap=G+'px';kp.style.columnGap=G+'px';
+  var im=kp.getElementsByTagName('img');
+  for(var i=0;i<im.length;i++)im[i].style.maxHeight=(PH-12)+'px';
+  var r0=kp.getBoundingClientRect().left,le=kp.lastElementChild,rt=le?le.getBoundingClientRect().right-r0:0;
+  var w=Math.max(kp.scrollWidth,rt);
+  np=Math.max(1,Math.ceil((w+G-4)/(W+G)));
+  pg=keep===false?pg:Math.round(fr*(np-1));
+  pg=Math.max(0,Math.min(np-1,pg));
+}
+function show(){
+  var tx='translateX('+(-pg*(W+G))+'px)';
+  kp.style.webkitTransform=tx;kp.style.transform=tx;
+  kn.textContent=(pg+1)+' / '+np;
+  bp.disabled=pg<=0&&!dP;bn.disabled=pg>=np-1&&!dN;
+  bp.innerHTML=(pg<=0&&dP)?'&lsaquo; Previous '+lP:'&lsaquo; Back';
+  bn.innerHTML=(pg>=np-1&&dN)?'Next '+lN+' &rsaquo;':'Next &rsaquo;';
+  main.scrollLeft=0;main.scrollTop=0;window.scrollTo(0,0);
+  ls(KEY,np>1?String(pg/(np-1)):'0');
+}
+function go(n){pg=Math.max(0,Math.min(np-1,n));show();}
+// At the last page Next goes on to the next chapter (or the next book); at the first page Back goes to the end of the previous one
+function leave(href,toEnd){try{var u=document.createElement('a');u.href=href;ls('kpg:'+u.pathname,toEnd?'1':'0');}catch(e){}location.href=href;}
+function nextP(){if(pg<np-1)go(pg+1);else if(dN)leave(dN,false);}
+function prevP(){if(pg>0)go(pg-1);else if(dP)leave(dP,true);}
+function sched(){clearTimeout(tm);tm=setTimeout(function(){lay(true);show();},60);}
+function toId(id){
+  var el=id&&document.getElementById(id);if(!el)return false;
+  var d=el.getBoundingClientRect().left-kp.getBoundingClientRect().left;
+  go(Math.floor((d+2)/(W+G)));return true;
+}
+function closest(n,sel){
+  var m=Element.prototype.matches||Element.prototype.webkitMatchesSelector||Element.prototype.msMatchesSelector;
+  while(n&&n.nodeType===1){if(m.call(n,sel))return n;n=n.parentNode;}
+  return null;
+}
+lay(false);
+var hid=location.hash?decodeURIComponent(location.hash.slice(1)):'';
+if(!(hid&&toId(hid))){
+  var sv=parseFloat(ls(KEY));
+  if(sv>=0&&sv<=1)pg=Math.round(sv*(np-1));
+  show();
+}
+document.addEventListener('click',function(e){
+  var n=e.target,a=closest(n,'a[href^="#"]');
+  if(a&&closest(a,'#kp')){e.preventDefault();toId(decodeURIComponent(a.getAttribute('href').slice(1)));return;}
+  if(closest(n,'a,button,summary,input,#kf,#zb,#zx,.top')||n.tagName==='IMG')return;
+  if(e.clientX/window.innerWidth<0.3)prevP();else nextP();
+});
+bp.addEventListener('click',prevP);
+bn.addEventListener('click',nextP);
+document.getElementById('kfm').addEventListener('click',function(){fs=Math.max(0.9,Math.round((fs-0.1)*10)/10);ls('kfs',String(fs));lay(true);show();});
+document.getElementById('kfp').addEventListener('click',function(){fs=Math.min(2.4,Math.round((fs+0.1)*10)/10);ls('kfs',String(fs));lay(true);show();});
+document.addEventListener('keydown',function(e){
+  var k=e.key;
+  if(k==='ArrowRight'||k==='PageDown'||k===' ')nextP();
+  else if(k==='ArrowLeft'||k==='PageUp')prevP();
+});
+main.addEventListener('scroll',function(){main.scrollLeft=0;main.scrollTop=0;});
+window.addEventListener('resize',sched);window.addEventListener('orientationchange',sched);window.addEventListener('load',sched);
+document.addEventListener('toggle',sched,true);
+kp.addEventListener('load',function(e){if(e.target&&e.target.tagName==='IMG')sched();},true);
+}catch(err){h.className=h.className.replace(/(^|\s)kp(\s|$)/,' ');}
+})();
+</script></body></html>

@@ -1,0 +1,306 @@
+<!doctype html>
+<html lang="en-GB"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex,nofollow,noarchive,nosnippet">
+<meta name="referrer" content="no-referrer">
+<title>API Design Patterns 26: Request Deduplication</title>
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/book-digest/style.css">
+<script>
+(function(){var d=document.documentElement,q=location.search,m=null;
+try{var th=localStorage.getItem('theme');if(th=='dark'||th=='light')d.setAttribute('data-theme',th);}catch(e){}
+try{if(/[?&]kindle=1/.test(q)){localStorage.setItem('kmode','1');document.cookie='kmode=1;path=/book-digest;max-age=31536000';}
+else if(/[?&]kindle=0/.test(q)){localStorage.setItem('kmode','0');document.cookie='kmode=0;path=/book-digest;max-age=31536000';}}catch(e){}
+try{m=localStorage.getItem('kmode');}catch(e){}
+if(m===null){var c=document.cookie.match(/(?:^|; )kmode=(\d)/);if(c)m=c[1];}
+if(/[?&]kindle=1/.test(q))m='1';else if(/[?&]kindle=0/.test(q))m='0';
+if(m==='1'||(m!=='0'&&/Kindle|Silk|KF[A-Z]{2,}|Kobo/i.test(navigator.userAgent))){d.className+=' k';d.setAttribute('data-theme','light');}})();
+</script></head><body>
+<div class="top"><a class="btn" href="/book-digest/">&#9776; Index</a><a class="btn" href="/book-digest/api-design-patterns/">Contents</a><span class="ttl">Api Design Patterns</span><span class="sp"></span><a class="btn" href="/book-digest/api-design-patterns/adp-25-soft-deletion/" aria-label="Previous">&lsaquo; Prev</a><a class="btn" href="/book-digest/api-design-patterns/adp-27-request-validation/" aria-label="Next">Next &rsaquo;</a><button class="btn" id="th" type="button" title="Switch between light and dark theme">Dark</button><a class="btn" id="kt" href="?kindle=1" title="Page-turning view for e-readers">Kindle</a></div>
+<main>
+<div id="kpn" hidden data-prev="/book-digest/api-design-patterns/adp-25-soft-deletion/" data-pl="chapter" data-next="/book-digest/api-design-patterns/adp-27-request-validation/" data-nl="chapter"></div><h1 id="api-design-patterns-26-request-deduplication">API Design Patterns 26: Request Deduplication</h1>
+<p>Source: JJ Geewax, <em>API Design Patterns</em>, Manning, 2021, chapter 26. Own-words digest. Previous: <a href="/book-digest/api-design-patterns/adp-25-soft-deletion/">API Design Patterns 25: Soft Deletion</a>. Next: <a href="/book-digest/api-design-patterns/adp-27-request-validation/">API Design Patterns 27: Request Validation</a>.</p>
+<div class="callout c-abstract"><div class="callout-title">Takeaways</div><div class="callout-body">
+<ul>
+<li>A missing response cannot tell the client whether the request was <strong>lost</strong> or the <strong>response</strong> was lost. Retrying a non-idempotent call may then do the work twice.</li>
+<li>The client sends an optional, <strong>client-chosen</strong>, random <strong><code>requestId</code></strong>. The server caches the response under it and returns the cached copy on a retry.</li>
+<li>Do not derive IDs from a hash of the request: deduplication must be <strong>opt-in</strong>, since identical requests may be meant twice.</li>
+<li>Store a <strong>hash of the request</strong> with the cached response. Same ID with a different body is a collision: return <strong>409 Conflict</strong>.</li>
+<li>Cached responses may look <strong>stale</strong>; that is correct, because a retry should see what the first attempt would have seen. Expire entries after about <strong>five minutes</strong>, renewed on each hit.</li>
+</ul>
+</div></div>
+<h2 id="26-1-motivation">26.1 Motivation</h2>
+<ul>
+<li>Networks are unreliable, more so with wireless links, small devices and long distances.</li>
+<li>For idempotent methods, such as get, a lost response is harmless: just retry. For non-idempotent ones, two cases look identical to the client:
+<ol>
+<li>the <strong>request</strong> never arrived, so a retry is safe</li>
+<li>the request was processed and the <strong>response</strong> was lost, so a retry repeats the work.</li>
+</ol>
+</li>
+</ul>
+<p><img src="/book-digest/api-design-patterns/img/adp-26-lost.svg" alt="Figures 26.1 and 26.2: lost request vs lost response" loading="lazy" /></p>
+<ul>
+<li>The client must assume the worst. The goal: a retry that is safe even for a method that &quot;launches missiles&quot;, whichever case happened.</li>
+</ul>
+<h2 id="26-2-overview">26.2 Overview</h2>
+<ul>
+<li>Give each request that must run <strong>once and only once</strong> a unique ID, so the server can recognise repeats.</li>
+<li>An error like &quot;already handled&quot; prevents duplication but is not useful. A client retrying a create wants the <strong>created resource's ID</strong>.</li>
+<li>So the server <strong>caches the response</strong> under the request ID and replays it on a duplicate (figure 26.3).</li>
+</ul>
+<h2 id="26-3-implementation">26.3 Implementation</h2>
+<h3 id="26-3-1-request-identifier">26.3.1 Request identifier</h3>
+<ul>
+<li>An ID field on <strong>request</strong> interfaces, typically only for non-idempotent methods, as <code>requestId?: string</code> beside <code>resource</code> on <code>CreateChatRoomRequest</code>.</li>
+<li>Unlike permanent resource IDs (chapter 6), it is effectively single-use. It must be <strong>chosen by the client</strong>, because it identifies the client's own outgoing request.</li>
+<li>Clients choose IDs badly, so the API should:
+<ul>
+<li>specify a format and recommend random values (no <code>1</code> or <code>&quot;abcd&quot;</code>), following chapter 6's rules</li>
+<li>reject invalid IDs with <strong>400 Bad Request</strong>.</li>
+</ul>
+</li>
+<li>A <strong>missing</strong> ID is not an error: the request runs normally with no caching.</li>
+</ul>
+<p><strong>Avoiding derived identifiers</strong></p>
+<ul>
+<li>Hashing the request body to detect duplicates looks elegant, but it <strong>implies</strong> intent. Sometimes a client really does want the same request twice.</li>
+<li>Opting out would need junk headers or query parameters, which puts the defaults the wrong way round. Requests should <strong>not</strong> be deduplicated unless the client says so with an explicit ID.</li>
+<li>And because cache entries expire (26.3.5), a hash scheme would really be a rate limit, blocking identical requests only within a time window.</li>
+</ul>
+<h3 id="26-3-2-response-caching">26.3.2 Response caching</h3>
+<p><img src="/book-digest/api-design-patterns/img/adp-26-flow.svg" alt="Figure 26.4 and listing 26.2: the dedup flow" loading="lazy" /></p>
+<ul>
+<li>With an ID: look it up. On a hit, return the cached response. On a miss, run the request, cache the result, then respond.</li>
+<li>The cache can grow large: every non-idempotent call's response is stored, such as a batch create of 100 resources.</li>
+<li>Clever schemes that recompute the response without re-running the request are not worth it
+<ul>
+<li>In the book's view, engineers' time spent debugging complex systems costs far more than extra RAM or a bigger cache cluster.</li>
+</ul>
+</li>
+</ul>
+<h3 id="26-3-3-consistency">26.3.3 Consistency</h3>
+<ul>
+<li>Cached responses can go <strong>stale</strong>. Client A updates a resource, loses the response, and retries with the same ID. Meanwhile client B has also changed the resource, without conflict.</li>
+<li>A gets the cached result showing the resource <strong>as it was right after A's own update</strong>, not its current state.</li>
+</ul>
+<p><img src="/book-digest/api-design-patterns/img/adp-26-stale.svg" alt="Figure 26.5: stale but correct" loading="lazy" /></p>
+<ul>
+<li>This is <strong>correct</strong>. The point is that a retry returns what the first attempt would have returned. Updating the cache as data changes would be more confusing, so <strong>do not</strong> refresh it.</li>
+</ul>
+<h3 id="26-3-4-request-id-collisions">26.3.4 Request ID collisions</h3>
+<ul>
+<li>Poorly chosen IDs collide. Client A creates a chat room with ID <code>abc</code>; client B creates a user with the same ID and gets back A's <strong>ChatRoom</strong>.</li>
+</ul>
+<p><img src="/book-digest/api-design-patterns/img/adp-26-collision.svg" alt="Figure 26.6: collision" loading="lazy" /></p>
+<ul>
+<li>Fix: when caching, store a <strong>fingerprint</strong> of the request too, such as a SHA-256 hash. On a hit, compare: same hash returns the cached response; a different hash returns <strong>409 Conflict</strong>.</li>
+</ul>
+<pre class="hl"><code><span class="c1">// Dedup with a fingerprint check (condensed from listing 26.2)</span>
+<span class="kd">function</span><span class="w"> </span><span class="nx">UpdateChatRoom</span><span class="p">(</span><span class="nx">req</span><span class="o">:</span><span class="w"> </span><span class="kt">UpdateChatRoomRequest</span><span class="p">)</span><span class="o">:</span><span class="w"> </span><span class="nx">ChatRoom</span>
+<span class="p">{</span>
+<span class="w">  </span><span class="k">if</span><span class="w"> </span><span class="p">(</span><span class="nx">req</span><span class="p">.</span><span class="nx">requestId</span><span class="w"> </span><span class="o">===</span><span class="w"> </span><span class="kc">undefined</span><span class="p">)</span>
+<span class="w">  </span><span class="p">{</span>
+<span class="w">    </span><span class="k">return</span><span class="w"> </span><span class="nx">ChatRoom</span><span class="p">.</span><span class="nx">update</span><span class="p">(...);</span>
+<span class="w">  </span><span class="p">}</span>
+<span class="w">  </span><span class="kd">const</span><span class="w"> </span><span class="nx">hash</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nx">sha256</span><span class="p">(</span><span class="nb">JSON</span><span class="p">.</span><span class="nx">stringify</span><span class="p">(</span><span class="nx">req</span><span class="p">));</span>
+<span class="w">  </span><span class="kd">const</span><span class="w"> </span><span class="nx">cached</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nx">cache</span><span class="p">.</span><span class="nx">get</span><span class="p">(</span><span class="nx">req</span><span class="p">.</span><span class="nx">requestId</span><span class="p">);</span>
+<span class="w">  </span><span class="k">if</span><span class="w"> </span><span class="p">(</span><span class="o">!</span><span class="nx">cached</span><span class="p">)</span>
+<span class="w">  </span><span class="p">{</span>
+<span class="w">    </span><span class="kd">const</span><span class="w"> </span><span class="nx">response</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nx">ChatRoom</span><span class="p">.</span><span class="nx">update</span><span class="p">(...);</span>
+<span class="w">    </span><span class="nx">cache</span><span class="p">.</span><span class="nx">set</span><span class="p">(</span><span class="nx">req</span><span class="p">.</span><span class="nx">requestId</span><span class="p">,</span><span class="w"> </span><span class="p">{</span><span class="w"> </span><span class="nx">response</span><span class="p">,</span><span class="w"> </span><span class="nx">hash</span><span class="w"> </span><span class="p">});</span>
+<span class="w">    </span><span class="k">return</span><span class="w"> </span><span class="nx">response</span><span class="p">;</span>
+<span class="w">  </span><span class="p">}</span>
+<span class="w">  </span><span class="k">if</span><span class="w"> </span><span class="p">(</span><span class="nx">hash</span><span class="w"> </span><span class="o">==</span><span class="w"> </span><span class="nx">cached</span><span class="p">.</span><span class="nx">hash</span><span class="p">)</span>
+<span class="w">  </span><span class="p">{</span>
+<span class="w">    </span><span class="k">return</span><span class="w"> </span><span class="nx">cached</span><span class="p">.</span><span class="nx">response</span><span class="p">;</span>
+<span class="w">  </span><span class="p">}</span><span class="w"> </span><span class="k">else</span><span class="w"> </span><span class="p">{</span>
+<span class="w">    </span><span class="k">throw</span><span class="w"> </span><span class="ow">new</span><span class="w"> </span><span class="ne">Error</span><span class="p">(</span><span class="s1">'409 Conflict'</span><span class="p">);</span>
+<span class="w">  </span><span class="p">}</span>
+<span class="p">}</span>
+</code></pre>
+<h3 id="26-3-5-cache-expiration">26.3.5 Cache expiration</h3>
+<ul>
+<li>Storage costs money, so entries must expire. Retries usually come within seconds.</li>
+<li>A good starting point is about <strong>five minutes</strong>, with the timer <strong>reset on each hit</strong>: a hit means a retry, and a later retry deserves the same window.</li>
+<li>Since caches expire by nature, the value is easy to tune later against capacity, traffic and cost.</li>
+</ul>
+<h3 id="26-3-6-final-api-definition">26.3.6 Final API definition</h3>
+<ul>
+<li>The whole pattern is one optional field: <code>requestId?: string</code> on <code>CreateChatRoomRequest</code>, alongside <code>resource</code> (figure 26.7 shows the full sequence).</li>
+</ul>
+<h2 id="26-4-trade-offs">26.4 Trade-offs</h2>
+<ul>
+<li>Safe retries of non-idempotent calls cost method complexity and cache memory.</li>
+<li>Some APIs barely need it; for others it is so critical that <code>requestId</code> may be <strong>required</strong>.</li>
+<li>Add it as needed, starting with the most sensitive methods.</li>
+</ul>
+<h2 id="26-5-exercises">26.5 Exercises</h2>
+<ol>
+<li>Why is a request fingerprint a bad way to decide that a request is a duplicate?</li>
+<li>Why not keep cached responses up to date as resources change?</li>
+<li>What happens if the dedup cache goes down, and how do you guard against it?</li>
+<li>Why check a fingerprint when you already have a request ID? What about ID generation makes it necessary?</li>
+</ol>
+<h2 id="summary-points">Summary points</h2>
+<ul>
+<li>Without a confirmed response, a client cannot know whether a request was processed.</li>
+<li>Client-generated request IDs let the service deduplicate requests.</li>
+<li>Responses can be cached per request ID, with carefully chosen expiry and invalidation.</li>
+<li>Check a request fingerprint as well, so ID collisions do not return the wrong response.</li>
+</ul>
+<details class="callout c-note"><summary>Terms to carry forward</summary><div class="callout-body">
+<ul>
+<li><strong>requestId</strong>: a client-chosen, single-use key for one logical request.</li>
+<li><strong>Response cache</strong>: request ID to response plus request hash.</li>
+<li><strong>Collision</strong>: the same ID with a different body, answered with 409.</li>
+<li><strong>Idempotent</strong>: safe to repeat; get is, create is not.</li>
+</ul>
+</div></details>
+<h2 id="q-a">Q&amp;A</h2>
+<h2 id="source">Source</h2>
+<ul>
+<li>JJ Geewax, <em>API Design Patterns</em> (Manning, 2021), chapter 26
+<ul>
+<li>read at <code>https://learning.oreilly.com/library/view/api-design-patterns/9781617295850/Text/26.htm</code> through the user's O'Reilly login.</li>
+</ul>
+</li>
+<li>Figures 26.1, 26.2, 26.4, 26.5 and 26.6 redrawn; listings summarised in condensed form. No external URLs in the chapter.</li>
+</ul>
+<h2 id="related">Related</h2>
+<ul>
+<li><a href="/book-digest/api-design-patterns/adp-06-resource-identification/">API Design Patterns 6: Resource Identification</a></li>
+<li><a href="/book-digest/api-design-patterns/adp-07-standard-methods/">API Design Patterns 7: Standard Methods</a></li>
+<li><a href="/book-digest/api-design-patterns/adp-23-importing-and-exporting/">API Design Patterns 23: Importing and Exporting</a></li>
+<li><a href="/book-digest/api-design-patterns/adp-29-request-retrial/">API Design Patterns 29: Request Retrial</a></li>
+</ul>
+<nav class="pager"><a href="/book-digest/api-design-patterns/adp-25-soft-deletion/">&larr; API Design Patterns 25: Soft Deletion</a><a href="/book-digest/api-design-patterns/">Contents</a><a href="/book-digest/api-design-patterns/adp-27-request-validation/">API Design Patterns 27: Request Validation &rarr;</a></nav></main>
+<style>
+main img{cursor:zoom-in}
+#zb{position:fixed;inset:0;background:rgba(0,0,0,.92);z-index:9999;display:none;touch-action:none;overflow:hidden}
+#zb img{position:absolute;left:0;top:0;transform-origin:0 0;max-width:none;background:#fff;border-radius:6px;user-select:none;-webkit-user-drag:none;cursor:grab}
+#zx{position:fixed;top:10px;right:12px;z-index:10000;display:none;font:600 15px system-ui;color:#fff;background:rgba(255,255,255,.18);border:0;border-radius:20px;padding:8px 14px}
+</style>
+<div id="zb"></div><button id="zx" aria-label="Close">Close</button>
+<script>
+(function(){
+var zb=document.getElementById('zb'),zx=document.getElementById('zx'),im=null,s=1,x=0,y=0,mn=1,P={},d0=0,s0=1,last=0,moved=false;
+function ap(){im.style.transform='translate('+x+'px,'+y+'px) scale('+s+')';}
+function fit(){var W=zb.clientWidth,H=zb.clientHeight,w=im.naturalWidth||W,h=im.naturalHeight||H;mn=Math.min(W/w,H/h,1);im.style.width=w+'px';im.style.height=h+'px';s=mn;x=(W-w*s)/2;y=(H-h*s)/2;ap();}
+function clamp(){var W=zb.clientWidth,H=zb.clientHeight,w=im.naturalWidth*s,h=im.naturalHeight*s;x=w<=W?(W-w)/2:Math.min(0,Math.max(W-w,x));y=h<=H?(H-h)/2:Math.min(0,Math.max(H-h,y));}
+function zoomAt(cx,cy,ns){ns=Math.max(mn,Math.min(ns,mn*8));x=cx-(cx-x)*ns/s;y=cy-(cy-y)*ns/s;s=ns;clamp();ap();}
+function open(src,alt){im=new Image();im.alt=alt||'';im.draggable=false;zb.innerHTML='';zb.appendChild(im);zb.style.display='block';zx.style.display='block';document.body.style.overflow='hidden';im.onload=fit;im.src=src;if(im.complete&&im.naturalWidth)fit();}
+function close(){zb.style.display='none';zx.style.display='none';zb.innerHTML='';document.body.style.overflow='';P={};}
+document.addEventListener('click',function(e){var t=e.target;if(t.tagName==='IMG'&&t.closest('main')&&zb.style.display!=='block'){e.preventDefault();open(t.currentSrc||t.src,t.alt);}});
+zx.addEventListener('click',close);
+document.addEventListener('keydown',function(e){if(e.key==='Escape')close();});
+zb.addEventListener('wheel',function(e){e.preventDefault();zoomAt(e.clientX,e.clientY,s*(e.deltaY<0?1.15:1/1.15));},{passive:false});
+zb.addEventListener('pointerdown',function(e){zb.setPointerCapture(e.pointerId);P[e.pointerId]={x:e.clientX,y:e.clientY};moved=false;var k=Object.keys(P);if(k.length===2){var a=P[k[0]],b=P[k[1]];d0=Math.hypot(a.x-b.x,a.y-b.y);s0=s;}});
+zb.addEventListener('pointermove',function(e){if(!P[e.pointerId])return;var k=Object.keys(P),o=P[e.pointerId];if(k.length===1){x+=e.clientX-o.x;y+=e.clientY-o.y;if(Math.abs(e.clientX-o.x)+Math.abs(e.clientY-o.y)>2)moved=true;P[e.pointerId]={x:e.clientX,y:e.clientY};clamp();ap();}else if(k.length===2){P[e.pointerId]={x:e.clientX,y:e.clientY};var a=P[k[0]],b=P[k[1]];moved=true;zoomAt((a.x+b.x)/2,(a.y+b.y)/2,s0*Math.hypot(a.x-b.x,a.y-b.y)/d0);}});
+function up(e){if(!P[e.pointerId])return;var wasOne=Object.keys(P).length===1;delete P[e.pointerId];if(wasOne&&!moved){var n=Date.now();if(n-last<300){zoomAt(e.clientX,e.clientY,s>mn*1.5?mn:mn*3);last=0;}else last=n;}}
+zb.addEventListener('pointerup',up);zb.addEventListener('pointercancel',function(e){delete P[e.pointerId];});
+})();
+</script>
+<script>
+(function(){var d=document.documentElement,b=document.getElementById('th');if(!b)return;
+var mq=window.matchMedia?matchMedia('(prefers-color-scheme: dark)'):null;
+function cur(){return d.getAttribute('data-theme')||(mq&&mq.matches?'dark':'light');}
+function lab(){b.textContent=cur()==='dark'?'Light':'Dark';}
+b.addEventListener('click',function(){var n=cur()==='dark'?'light':'dark';d.setAttribute('data-theme',n);try{localStorage.setItem('theme',n);}catch(e){}lab();});
+if(mq&&mq.addEventListener)mq.addEventListener('change',lab);lab();})();
+</script>
+<script>
+(function(){
+var h=document.documentElement;
+if(!/(^|\s)k(\s|$)/.test(h.className))return;
+try{
+var main=document.querySelector('main');if(!main)return;
+var G=32,W=0,PH=0,pg=0,np=1,fs=1.25,KEY='kpg:'+location.pathname,tm=null;
+function ls(k,v){try{if(v===undefined)return localStorage.getItem(k);localStorage.setItem(k,v);}catch(e){}return null;}
+var s0=parseFloat(ls('kfs'));if(s0>0.8&&s0<2.6)fs=s0;
+var kpn=main.querySelector('#kpn'),dP=kpn?kpn.getAttribute('data-prev'):'',dN=kpn?kpn.getAttribute('data-next'):'',lP=kpn?kpn.getAttribute('data-pl'):'',lN=kpn?kpn.getAttribute('data-nl'):'';
+var kp=document.createElement('div');kp.id='kp';
+while(main.firstChild)kp.appendChild(main.firstChild);
+main.appendChild(kp);
+var f=document.createElement('div');f.id='kf';
+// One bar at the top, so the whole screen below it is for reading: the site's own links (Index, Contents) first, then the page controls
+var nav='',tl=document.querySelectorAll('.top a.btn');
+for(var t=0;t<tl.length;t++){if(tl[t].id==='kt'||tl[t].getAttribute('aria-label'))continue;nav+='<a href="'+tl[t].getAttribute('href')+'">'+(tl[t].textContent||'').replace(/^\s*\u2630\s*/,'')+'</a>';}
+f.innerHTML=nav+'<button id="kfm" type="button">A&minus;</button><button id="kfp" type="button">A+</button><button id="kpv" type="button">&lsaquo; Back</button><span id="kn">1 / 1</span><button id="knx" type="button">Next &rsaquo;</button><a href="?kindle=0">Exit</a>';
+main.parentNode.insertBefore(f,main);
+h.className+=' kp';
+var kn=document.getElementById('kn'),bp=document.getElementById('kpv'),bn=document.getElementById('knx');
+function lay(keep){
+  var fr=np>1?pg/(np-1):0;
+  document.body.style.height=window.innerHeight+'px';
+  document.body.style.fontSize=fs+'em';
+  var cs=getComputedStyle(main);
+  W=Math.floor(main.clientWidth-parseFloat(cs.paddingLeft)-parseFloat(cs.paddingRight));
+  PH=Math.floor(main.clientHeight-parseFloat(cs.paddingTop)-parseFloat(cs.paddingBottom));
+  if(W<100||PH<100)return;
+  kp.style.width=W+'px';kp.style.height=PH+'px';
+  kp.style.webkitColumnWidth=W+'px';kp.style.columnWidth=W+'px';
+  kp.style.webkitColumnGap=G+'px';kp.style.columnGap=G+'px';
+  var im=kp.getElementsByTagName('img');
+  for(var i=0;i<im.length;i++)im[i].style.maxHeight=(PH-12)+'px';
+  var r0=kp.getBoundingClientRect().left,le=kp.lastElementChild,rt=le?le.getBoundingClientRect().right-r0:0;
+  var w=Math.max(kp.scrollWidth,rt);
+  np=Math.max(1,Math.ceil((w+G-4)/(W+G)));
+  pg=keep===false?pg:Math.round(fr*(np-1));
+  pg=Math.max(0,Math.min(np-1,pg));
+}
+function show(){
+  var tx='translateX('+(-pg*(W+G))+'px)';
+  kp.style.webkitTransform=tx;kp.style.transform=tx;
+  kn.textContent=(pg+1)+' / '+np;
+  bp.disabled=pg<=0&&!dP;bn.disabled=pg>=np-1&&!dN;
+  bp.innerHTML=(pg<=0&&dP)?'&lsaquo; Previous '+lP:'&lsaquo; Back';
+  bn.innerHTML=(pg>=np-1&&dN)?'Next '+lN+' &rsaquo;':'Next &rsaquo;';
+  main.scrollLeft=0;main.scrollTop=0;window.scrollTo(0,0);
+  ls(KEY,np>1?String(pg/(np-1)):'0');
+}
+function go(n){pg=Math.max(0,Math.min(np-1,n));show();}
+// At the last page Next goes on to the next chapter (or the next book); at the first page Back goes to the end of the previous one
+function leave(href,toEnd){try{var u=document.createElement('a');u.href=href;ls('kpg:'+u.pathname,toEnd?'1':'0');}catch(e){}location.href=href;}
+function nextP(){if(pg<np-1)go(pg+1);else if(dN)leave(dN,false);}
+function prevP(){if(pg>0)go(pg-1);else if(dP)leave(dP,true);}
+function sched(){clearTimeout(tm);tm=setTimeout(function(){lay(true);show();},60);}
+function toId(id){
+  var el=id&&document.getElementById(id);if(!el)return false;
+  var d=el.getBoundingClientRect().left-kp.getBoundingClientRect().left;
+  go(Math.floor((d+2)/(W+G)));return true;
+}
+function closest(n,sel){
+  var m=Element.prototype.matches||Element.prototype.webkitMatchesSelector||Element.prototype.msMatchesSelector;
+  while(n&&n.nodeType===1){if(m.call(n,sel))return n;n=n.parentNode;}
+  return null;
+}
+lay(false);
+var hid=location.hash?decodeURIComponent(location.hash.slice(1)):'';
+if(!(hid&&toId(hid))){
+  var sv=parseFloat(ls(KEY));
+  if(sv>=0&&sv<=1)pg=Math.round(sv*(np-1));
+  show();
+}
+document.addEventListener('click',function(e){
+  var n=e.target,a=closest(n,'a[href^="#"]');
+  if(a&&closest(a,'#kp')){e.preventDefault();toId(decodeURIComponent(a.getAttribute('href').slice(1)));return;}
+  if(closest(n,'a,button,summary,input,#kf,#zb,#zx,.top')||n.tagName==='IMG')return;
+  if(e.clientX/window.innerWidth<0.3)prevP();else nextP();
+});
+bp.addEventListener('click',prevP);
+bn.addEventListener('click',nextP);
+document.getElementById('kfm').addEventListener('click',function(){fs=Math.max(0.9,Math.round((fs-0.1)*10)/10);ls('kfs',String(fs));lay(true);show();});
+document.getElementById('kfp').addEventListener('click',function(){fs=Math.min(2.4,Math.round((fs+0.1)*10)/10);ls('kfs',String(fs));lay(true);show();});
+document.addEventListener('keydown',function(e){
+  var k=e.key;
+  if(k==='ArrowRight'||k==='PageDown'||k===' ')nextP();
+  else if(k==='ArrowLeft'||k==='PageUp')prevP();
+});
+main.addEventListener('scroll',function(){main.scrollLeft=0;main.scrollTop=0;});
+window.addEventListener('resize',sched);window.addEventListener('orientationchange',sched);window.addEventListener('load',sched);
+document.addEventListener('toggle',sched,true);
+kp.addEventListener('load',function(e){if(e.target&&e.target.tagName==='IMG')sched();},true);
+}catch(err){h.className=h.className.replace(/(^|\s)kp(\s|$)/,' ');}
+})();
+</script></body></html>

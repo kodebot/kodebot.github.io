@@ -1,0 +1,356 @@
+<!doctype html>
+<html lang="en-GB"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex,nofollow,noarchive,nosnippet">
+<meta name="referrer" content="no-referrer">
+<title>API Design Patterns 18: Batch Operations</title>
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/book-digest/style.css">
+<script>
+(function(){var d=document.documentElement,q=location.search,m=null;
+try{var th=localStorage.getItem('theme');if(th=='dark'||th=='light')d.setAttribute('data-theme',th);}catch(e){}
+try{if(/[?&]kindle=1/.test(q)){localStorage.setItem('kmode','1');document.cookie='kmode=1;path=/book-digest;max-age=31536000';}
+else if(/[?&]kindle=0/.test(q)){localStorage.setItem('kmode','0');document.cookie='kmode=0;path=/book-digest;max-age=31536000';}}catch(e){}
+try{m=localStorage.getItem('kmode');}catch(e){}
+if(m===null){var c=document.cookie.match(/(?:^|; )kmode=(\d)/);if(c)m=c[1];}
+if(/[?&]kindle=1/.test(q))m='1';else if(/[?&]kindle=0/.test(q))m='0';
+if(m==='1'||(m!=='0'&&/Kindle|Silk|KF[A-Z]{2,}|Kobo/i.test(navigator.userAgent))){d.className+=' k';d.setAttribute('data-theme','light');}})();
+</script></head><body>
+<div class="top"><a class="btn" href="/book-digest/">&#9776; Index</a><a class="btn" href="/book-digest/api-design-patterns/">Contents</a><span class="ttl">Api Design Patterns</span><span class="sp"></span><a class="btn" href="/book-digest/api-design-patterns/adp-17-copy-and-move/" aria-label="Previous">&lsaquo; Prev</a><a class="btn" href="/book-digest/api-design-patterns/adp-19-criteria-based-deletion/" aria-label="Next">Next &rsaquo;</a><button class="btn" id="th" type="button" title="Switch between light and dark theme">Dark</button><a class="btn" id="kt" href="?kindle=1" title="Page-turning view for e-readers">Kindle</a></div>
+<main>
+<div id="kpn" hidden data-prev="/book-digest/api-design-patterns/adp-17-copy-and-move/" data-pl="chapter" data-next="/book-digest/api-design-patterns/adp-19-criteria-based-deletion/" data-nl="chapter"></div><h1 id="api-design-patterns-18-batch-operations">API Design Patterns 18: Batch Operations</h1>
+<p>Source: JJ Geewax, <em>API Design Patterns</em>, Manning, 2021, chapter 18. Own-words digest. Previous: <a href="/book-digest/api-design-patterns/adp-17-copy-and-move/">API Design Patterns 17: Copy and Move</a>. Next: <a href="/book-digest/api-design-patterns/adp-19-criteria-based-deletion/">API Design Patterns 19: Criteria-based Deletion</a>.</p>
+<div class="callout c-abstract"><div class="callout-title">Takeaways</div><div class="callout-body">
+<ul>
+<li>Batch methods give a limited form of <strong>transactions</strong>: <code>BatchGet</code>, <code>BatchCreate</code>, <code>BatchUpdate</code>, <code>BatchDelete</code> (there is no batch list), named <code>Batch&lt;Method&gt;&lt;Resources&gt;</code>.</li>
+<li>They are <strong>fully atomic</strong>: one failing item out of 10,000 fails the whole call, which keeps the response simple (a list of results or one error).</li>
+<li>They <strong>target the collection</strong> (<code>/chatRooms/1/messages:batchUpdate</code>) and return results <strong>in request order</strong>.</li>
+<li>Get and delete take a hoisted list of <code>ids</code>; create and update take a list of <strong>standard requests</strong>, plus an optionally hoisted <code>parent</code> and <code>fieldMask</code>. A hoisted value that conflicts with any item rejects the call.</li>
+<li><code>-</code> as the parent means <strong>across parents</strong>; allow it with care, because it may block sharding by parent later. Batch get uses GET; the others use POST. No pagination: document a maximum size.</li>
+</ul>
+</div></div>
+<h2 id="18-1-motivation">18.1 Motivation</h2>
+<ul>
+<li>Earlier chapters narrowed down to one resource, even one field (chapter 8). The opposite need is to act on <strong>many resources at once</strong>.</li>
+<li>Databases provide <strong>transactions</strong>: begin, operate, commit, with all or nothing. Most web APIs do not offer general transactions, because they are very complex to build.</li>
+<li>Example catch-22:
+<ul>
+<li>a chat-room logging configuration must not be the default until it is enabled, and should not be enabled before it is used</li>
+<li>As two separate calls, there is always a window where only one has happened.</li>
+</ul>
+</li>
+</ul>
+<p><img src="/book-digest/api-design-patterns/img/adp-18-why.svg" alt="Why atomic batches" loading="lazy" /></p>
+<h2 id="18-2-overview">18.2 Overview</h2>
+<ul>
+<li>A full transaction design is excessive
+<ul>
+<li>Instead, batch versions of the standard methods operate atomically on a <strong>batch</strong> of resources, for example <code>POST /{parent=chatRooms/*}/messages:batchDelete</code>.</li>
+</ul>
+</li>
+<li>Questions to settle:
+<ul>
+<li>Which HTTP method should each use?</li>
+<li>How strict should atomicity be, for instance when one requested item has since been deleted?</li>
+<li>Should a batch span several parents?</li>
+</ul>
+</li>
+</ul>
+<h2 id="18-3-implementation">18.3 Implementation</h2>
+<p><img src="/book-digest/api-design-patterns/img/adp-18-methods.svg" alt="The four batch methods" loading="lazy" /></p>
+<h3 id="18-3-1-atomicity">18.3.1 Atomicity</h3>
+<ul>
+<li>Single standard methods are each atomic, but a series of them is not. Batches extend atomicity to a group of resources.</li>
+<li>Even when inconvenient, <strong>any</strong> failure fails the whole request, whether 1 in 5 or 1 in 10,000. Two reasons:
+<ol>
+<li>For writes, all-or-nothing is the whole point.</li>
+<li>Supporting partial success makes the response format intricate. All-or-error keeps the response a plain list of resources.</li>
+</ol>
+</li>
+</ul>
+<h3 id="18-3-2-operation-on-the-collection">18.3.2 Operation on the collection</h3>
+<table>
+<thead>
+<tr>
+<th>Target</th>
+<th>URL</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>parent resource</td>
+<td><code>/chatRooms/*:batchUpdateMessages</code></td>
+</tr>
+<tr>
+<td>collection</td>
+<td><code>/chatRooms/*/messages:batchUpdate</code></td>
+</tr>
+</tbody>
+</table>
+<ul>
+<li>As in chapter 9, for many resources of one type, target the <strong>collection</strong>: URLs end in <code>:batch&lt;Method&gt;</code>.</li>
+</ul>
+<h3 id="18-3-3-ordering-of-results">18.3.3 Ordering of results</h3>
+<ul>
+<li>Results must come back <strong>in the order sent</strong>. This matters most for batch create with server-chosen IDs: <code>results.resources[0]</code> is the first resource you sent.</li>
+<li>Without ordering, matching new IDs means deep-comparing every field except <code>id</code> against what you sent.</li>
+</ul>
+<p><img src="/book-digest/api-design-patterns/img/adp-18-atomic-order.svg" alt="Atomic and ordered" loading="lazy" /></p>
+<h3 id="18-3-4-common-fields">18.3.4 Common fields</h3>
+<ul>
+<li>There are two shapes, and the pattern uses both:
+<ul>
+<li>a <strong>list of standard requests</strong> (<code>requests: GetMessageRequest[]</code>), which suits per-item customisation such as different parents</li>
+<li><strong>hoisted fields</strong> (<code>ids: string[]</code>), which suit simple get and delete.</li>
+</ul>
+</li>
+<li>They can combine: batch update takes a list of update requests <strong>and</strong> hoists <code>parent</code> and maybe <code>fieldMask</code>.</li>
+<li>If a hoisted value conflicts with an item's value (hoisted parent chat room 1, item parent chat room 2), <strong>reject</strong> the request
+<ul>
+<li>Do not treat the item's value as an override: it may be a mistake, and a batch is no place to guess intent</li>
+<li>To vary the value per item, leave the hoisted field blank or use the wildcard.</li>
+</ul>
+</li>
+</ul>
+<h3 id="18-3-5-operating-across-parents">18.3.5 Operating across parents</h3>
+<ul>
+<li>Wrong approach: parallel <code>parents[]</code> and <code>resources[]</code> lists that depend on matching order. This is clumsy and fragile.</li>
+<li>Right approach: the hyphen <strong>wildcard</strong> <code>-</code> as the parent in the URL, with each request carrying its own parent: <code>POST /chatRooms/-/messages:batchCreate</code> with requests for <code>chatRooms/1</code> and <code>chatRooms/2</code>.</li>
+<li>A specific URL parent that conflicts with a request's parent is rejected, as in 18.3.4.</li>
+</ul>
+<p><img src="/book-digest/api-design-patterns/img/adp-18-wildcard.svg" alt="Wildcard parents" loading="lazy" /></p>
+<h3 id="18-3-6-batch-get">18.3.6 Batch Get</h3>
+<ul>
+<li>It is idempotent like get, so it uses <strong>HTTP GET</strong> (<code>.../messages:batchGet</code>). With no body, the IDs go in the query string, as field masks did in chapter 8.</li>
+<li>Requests carry <code>ids</code>, plus <code>parent</code> for non-top-level resources. The response is <code>resources</code> in the order of the IDs.</li>
+<li>Think twice before allowing the <code>-</code> wildcard
+<ul>
+<li>Data may later be <strong>distributed by parent</strong>, which makes cross-parent reads expensive or impossible, and withdrawing the wildcard is a breaking change (chapter 24).</li>
+</ul>
+</li>
+<li>Strictly atomic: one missing or forbidden ID out of 100 fails everything. For a lenient fetch, use list with a filter on IDs (chapter 22).</li>
+<li>For partial retrieval, hoist <strong>one</strong> <code>fieldMask</code> applied to every result, not one mask per item.</li>
+<li>No pagination (chapter 21). Instead, define and document a <strong>maximum batch size</strong>, chosen so responses stay manageable for server and client.</li>
+</ul>
+<h3 id="18-3-7-batch-delete">18.3.7 Batch Delete</h3>
+<ul>
+<li>It uses <strong>POST</strong> (chapter 9's custom-method rule) and returns nothing. Requests carry <code>ids</code> and, below the top level, <code>parent</code>.</li>
+<li>The same parent-matching and wildcard rules as batch get apply.</li>
+<li>If one resource is <strong>already deleted</strong>, the batch fails. Delete is <strong>imperative</strong> (chapter 7): success means this call deleted it, not merely that it is gone.</li>
+</ul>
+<h3 id="18-3-8-batch-create">18.3.8 Batch Create</h3>
+<ul>
+<li>Its input is a list of <strong>standard create requests</strong>, plus an optional hoisted (or wildcard) <code>parent</code>.</li>
+<li>Why full requests:
+<ul>
+<li>a resource's parent is not a field on the resource at creation, but part of the create request, and the server derives the ID from it (<code>chatRooms/1/messages/2</code>)</li>
+<li>Creating across parents without client-chosen IDs therefore needs parent and resource paired.</li>
+</ul>
+</li>
+<li>Ordering matters most here, since new IDs are unknown until the response arrives.</li>
+</ul>
+<pre class="hl"><code><span class="c1">// Batch create request (sketch after listing 18.9)</span>
+<span class="kd">interface</span><span class="w"> </span><span class="nx">BatchCreateMessagesRequest</span>
+<span class="p">{</span>
+<span class="w">  </span><span class="nx">parent</span><span class="o">:</span><span class="w"> </span><span class="kt">string</span><span class="p">;</span><span class="w"> </span><span class="c1">// a chat room, or "-" for many</span>
+<span class="w">  </span><span class="nx">requests</span><span class="o">:</span><span class="w"> </span><span class="kt">CreateMessageRequest</span><span class="p">[];</span>
+<span class="p">}</span>
+</code></pre>
+<h3 id="18-3-9-batch-update">18.3.9 Batch Update</h3>
+<ul>
+<li>Its input is a list of <strong>standard update requests</strong>, because different items may need different field masks.</li>
+<li>A hoisted <code>fieldMask</code> applies to all. Per-item masks must then match it or be blank.</li>
+<li>It uses <strong>POST</strong>, not PATCH, as all custom methods do.</li>
+</ul>
+<h3 id="18-3-10-final-api-definition">18.3.10 Final API definition</h3>
+<ul>
+<li>Listing 18.11 has eight methods: create, get, update and delete in batch form, for both <code>ChatRooms</code> and <code>Messages</code>. Its URLs use lower-case <code>/chatrooms</code>.</li>
+<li>Printing slips:
+<ul>
+<li>The final listing gives <code>parent</code> to <code>BatchUpdateChatRoomsRequest</code> (top-level) and omits it from <code>BatchUpdateMessagesRequest</code>.</li>
+<li>The text of 18.3.8 calls <code>ChatRoom</code> the non-top-level resource where it means <code>Message</code>.</li>
+</ul>
+</li>
+</ul>
+<h2 id="18-4-trade-offs">18.4 Trade-offs</h2>
+<ul>
+<li><strong>Atomicity over convenience</strong>:
+<ul>
+<li>deleting a batch that includes an already-deleted item fails</li>
+<li>That is annoying, but it avoids mixed success-and-failure responses and matches database transaction semantics.</li>
+</ul>
+</li>
+<li><strong>Simplicity over consistency</strong>: get and delete take raw IDs, while create and update take request lists. Using request lists everywhere would add pointless indirection just to pass IDs.</li>
+</ul>
+<h2 id="18-5-exercises">18.5 Exercises</h2>
+<ol>
+<li>Why must batch results be ordered? What breaks if they are not?</li>
+<li>In batch update, what if the request's parent does not match one resource's parent?</li>
+<li>Why must batches be atomic? What would an API allowing partial success look like?</li>
+<li>Why does batch delete use POST, not DELETE?</li>
+</ol>
+<h2 id="summary-points">Summary points</h2>
+<ul>
+<li>Name them <code>Batch&lt;Method&gt;&lt;Resources&gt;()</code> and make them completely atomic.</li>
+<li>Target the collection (<code>POST /chatRooms/1234/messages:batchUpdate</code>), not the parent (<code>:batchUpdateMessages</code>).</li>
+<li>Return results in request order.</li>
+<li>Use the <code>-</code> wildcard for multiple parents, set per request.</li>
+</ul>
+<details class="callout c-note"><summary>Terms to carry forward</summary><div class="callout-body">
+<ul>
+<li><strong>Batch method</strong>: an atomic, multi-resource version of a standard method.</li>
+<li><strong>Hoisting</strong>: lifting a shared field (<code>parent</code>, <code>fieldMask</code>, <code>ids</code>) into the batch request.</li>
+<li><strong>Wildcard parent <code>-</code></strong>: items may belong to different parents.</li>
+<li><strong>Distribution key</strong>: a field (often the parent) used to spread data across storage.</li>
+</ul>
+</div></details>
+<h2 id="q-a">Q&amp;A</h2>
+<h2 id="source">Source</h2>
+<ul>
+<li>JJ Geewax, <em>API Design Patterns</em> (Manning, 2021), chapter 18
+<ul>
+<li>read at <code>https://learning.oreilly.com/library/view/api-design-patterns/9781617295850/Text/18.htm</code> through the user's O'Reilly login.</li>
+</ul>
+</li>
+<li>Table 18.1 and listings summarised in condensed form; diagrams drawn from the text.</li>
+<li>No other online source given in the chapter.</li>
+</ul>
+<h2 id="related">Related</h2>
+<ul>
+<li><a href="/book-digest/api-design-patterns/adp-07-standard-methods/">API Design Patterns 7: Standard Methods</a></li>
+<li><a href="/book-digest/api-design-patterns/adp-08-partial-updates-and-retrievals/">API Design Patterns 8: Partial Updates and Retrievals</a></li>
+<li><a href="/book-digest/api-design-patterns/adp-09-custom-methods/">API Design Patterns 9: Custom Methods</a></li>
+<li><a href="/book-digest/api-design-patterns/adp-19-criteria-based-deletion/">API Design Patterns 19: Criteria-based Deletion</a></li>
+<li><a href="/book-digest/api-design-patterns/adp-21-pagination/">API Design Patterns 21: Pagination</a></li>
+<li><a href="/book-digest/api-design-patterns/adp-22-filtering/">API Design Patterns 22: Filtering</a></li>
+</ul>
+<nav class="pager"><a href="/book-digest/api-design-patterns/adp-17-copy-and-move/">&larr; API Design Patterns 17: Copy and Move</a><a href="/book-digest/api-design-patterns/">Contents</a><a href="/book-digest/api-design-patterns/adp-19-criteria-based-deletion/">API Design Patterns 19: Criteria-based Deletion &rarr;</a></nav></main>
+<style>
+main img{cursor:zoom-in}
+#zb{position:fixed;inset:0;background:rgba(0,0,0,.92);z-index:9999;display:none;touch-action:none;overflow:hidden}
+#zb img{position:absolute;left:0;top:0;transform-origin:0 0;max-width:none;background:#fff;border-radius:6px;user-select:none;-webkit-user-drag:none;cursor:grab}
+#zx{position:fixed;top:10px;right:12px;z-index:10000;display:none;font:600 15px system-ui;color:#fff;background:rgba(255,255,255,.18);border:0;border-radius:20px;padding:8px 14px}
+</style>
+<div id="zb"></div><button id="zx" aria-label="Close">Close</button>
+<script>
+(function(){
+var zb=document.getElementById('zb'),zx=document.getElementById('zx'),im=null,s=1,x=0,y=0,mn=1,P={},d0=0,s0=1,last=0,moved=false;
+function ap(){im.style.transform='translate('+x+'px,'+y+'px) scale('+s+')';}
+function fit(){var W=zb.clientWidth,H=zb.clientHeight,w=im.naturalWidth||W,h=im.naturalHeight||H;mn=Math.min(W/w,H/h,1);im.style.width=w+'px';im.style.height=h+'px';s=mn;x=(W-w*s)/2;y=(H-h*s)/2;ap();}
+function clamp(){var W=zb.clientWidth,H=zb.clientHeight,w=im.naturalWidth*s,h=im.naturalHeight*s;x=w<=W?(W-w)/2:Math.min(0,Math.max(W-w,x));y=h<=H?(H-h)/2:Math.min(0,Math.max(H-h,y));}
+function zoomAt(cx,cy,ns){ns=Math.max(mn,Math.min(ns,mn*8));x=cx-(cx-x)*ns/s;y=cy-(cy-y)*ns/s;s=ns;clamp();ap();}
+function open(src,alt){im=new Image();im.alt=alt||'';im.draggable=false;zb.innerHTML='';zb.appendChild(im);zb.style.display='block';zx.style.display='block';document.body.style.overflow='hidden';im.onload=fit;im.src=src;if(im.complete&&im.naturalWidth)fit();}
+function close(){zb.style.display='none';zx.style.display='none';zb.innerHTML='';document.body.style.overflow='';P={};}
+document.addEventListener('click',function(e){var t=e.target;if(t.tagName==='IMG'&&t.closest('main')&&zb.style.display!=='block'){e.preventDefault();open(t.currentSrc||t.src,t.alt);}});
+zx.addEventListener('click',close);
+document.addEventListener('keydown',function(e){if(e.key==='Escape')close();});
+zb.addEventListener('wheel',function(e){e.preventDefault();zoomAt(e.clientX,e.clientY,s*(e.deltaY<0?1.15:1/1.15));},{passive:false});
+zb.addEventListener('pointerdown',function(e){zb.setPointerCapture(e.pointerId);P[e.pointerId]={x:e.clientX,y:e.clientY};moved=false;var k=Object.keys(P);if(k.length===2){var a=P[k[0]],b=P[k[1]];d0=Math.hypot(a.x-b.x,a.y-b.y);s0=s;}});
+zb.addEventListener('pointermove',function(e){if(!P[e.pointerId])return;var k=Object.keys(P),o=P[e.pointerId];if(k.length===1){x+=e.clientX-o.x;y+=e.clientY-o.y;if(Math.abs(e.clientX-o.x)+Math.abs(e.clientY-o.y)>2)moved=true;P[e.pointerId]={x:e.clientX,y:e.clientY};clamp();ap();}else if(k.length===2){P[e.pointerId]={x:e.clientX,y:e.clientY};var a=P[k[0]],b=P[k[1]];moved=true;zoomAt((a.x+b.x)/2,(a.y+b.y)/2,s0*Math.hypot(a.x-b.x,a.y-b.y)/d0);}});
+function up(e){if(!P[e.pointerId])return;var wasOne=Object.keys(P).length===1;delete P[e.pointerId];if(wasOne&&!moved){var n=Date.now();if(n-last<300){zoomAt(e.clientX,e.clientY,s>mn*1.5?mn:mn*3);last=0;}else last=n;}}
+zb.addEventListener('pointerup',up);zb.addEventListener('pointercancel',function(e){delete P[e.pointerId];});
+})();
+</script>
+<script>
+(function(){var d=document.documentElement,b=document.getElementById('th');if(!b)return;
+var mq=window.matchMedia?matchMedia('(prefers-color-scheme: dark)'):null;
+function cur(){return d.getAttribute('data-theme')||(mq&&mq.matches?'dark':'light');}
+function lab(){b.textContent=cur()==='dark'?'Light':'Dark';}
+b.addEventListener('click',function(){var n=cur()==='dark'?'light':'dark';d.setAttribute('data-theme',n);try{localStorage.setItem('theme',n);}catch(e){}lab();});
+if(mq&&mq.addEventListener)mq.addEventListener('change',lab);lab();})();
+</script>
+<script>
+(function(){
+var h=document.documentElement;
+if(!/(^|\s)k(\s|$)/.test(h.className))return;
+try{
+var main=document.querySelector('main');if(!main)return;
+var G=32,W=0,PH=0,pg=0,np=1,fs=1.25,KEY='kpg:'+location.pathname,tm=null;
+function ls(k,v){try{if(v===undefined)return localStorage.getItem(k);localStorage.setItem(k,v);}catch(e){}return null;}
+var s0=parseFloat(ls('kfs'));if(s0>0.8&&s0<2.6)fs=s0;
+var kpn=main.querySelector('#kpn'),dP=kpn?kpn.getAttribute('data-prev'):'',dN=kpn?kpn.getAttribute('data-next'):'',lP=kpn?kpn.getAttribute('data-pl'):'',lN=kpn?kpn.getAttribute('data-nl'):'';
+var kp=document.createElement('div');kp.id='kp';
+while(main.firstChild)kp.appendChild(main.firstChild);
+main.appendChild(kp);
+var f=document.createElement('div');f.id='kf';
+// One bar at the top, so the whole screen below it is for reading: the site's own links (Index, Contents) first, then the page controls
+var nav='',tl=document.querySelectorAll('.top a.btn');
+for(var t=0;t<tl.length;t++){if(tl[t].id==='kt'||tl[t].getAttribute('aria-label'))continue;nav+='<a href="'+tl[t].getAttribute('href')+'">'+(tl[t].textContent||'').replace(/^\s*\u2630\s*/,'')+'</a>';}
+f.innerHTML=nav+'<button id="kfm" type="button">A&minus;</button><button id="kfp" type="button">A+</button><button id="kpv" type="button">&lsaquo; Back</button><span id="kn">1 / 1</span><button id="knx" type="button">Next &rsaquo;</button><a href="?kindle=0">Exit</a>';
+main.parentNode.insertBefore(f,main);
+h.className+=' kp';
+var kn=document.getElementById('kn'),bp=document.getElementById('kpv'),bn=document.getElementById('knx');
+function lay(keep){
+  var fr=np>1?pg/(np-1):0;
+  document.body.style.height=window.innerHeight+'px';
+  document.body.style.fontSize=fs+'em';
+  var cs=getComputedStyle(main);
+  W=Math.floor(main.clientWidth-parseFloat(cs.paddingLeft)-parseFloat(cs.paddingRight));
+  PH=Math.floor(main.clientHeight-parseFloat(cs.paddingTop)-parseFloat(cs.paddingBottom));
+  if(W<100||PH<100)return;
+  kp.style.width=W+'px';kp.style.height=PH+'px';
+  kp.style.webkitColumnWidth=W+'px';kp.style.columnWidth=W+'px';
+  kp.style.webkitColumnGap=G+'px';kp.style.columnGap=G+'px';
+  var im=kp.getElementsByTagName('img');
+  for(var i=0;i<im.length;i++)im[i].style.maxHeight=(PH-12)+'px';
+  var r0=kp.getBoundingClientRect().left,le=kp.lastElementChild,rt=le?le.getBoundingClientRect().right-r0:0;
+  var w=Math.max(kp.scrollWidth,rt);
+  np=Math.max(1,Math.ceil((w+G-4)/(W+G)));
+  pg=keep===false?pg:Math.round(fr*(np-1));
+  pg=Math.max(0,Math.min(np-1,pg));
+}
+function show(){
+  var tx='translateX('+(-pg*(W+G))+'px)';
+  kp.style.webkitTransform=tx;kp.style.transform=tx;
+  kn.textContent=(pg+1)+' / '+np;
+  bp.disabled=pg<=0&&!dP;bn.disabled=pg>=np-1&&!dN;
+  bp.innerHTML=(pg<=0&&dP)?'&lsaquo; Previous '+lP:'&lsaquo; Back';
+  bn.innerHTML=(pg>=np-1&&dN)?'Next '+lN+' &rsaquo;':'Next &rsaquo;';
+  main.scrollLeft=0;main.scrollTop=0;window.scrollTo(0,0);
+  ls(KEY,np>1?String(pg/(np-1)):'0');
+}
+function go(n){pg=Math.max(0,Math.min(np-1,n));show();}
+// At the last page Next goes on to the next chapter (or the next book); at the first page Back goes to the end of the previous one
+function leave(href,toEnd){try{var u=document.createElement('a');u.href=href;ls('kpg:'+u.pathname,toEnd?'1':'0');}catch(e){}location.href=href;}
+function nextP(){if(pg<np-1)go(pg+1);else if(dN)leave(dN,false);}
+function prevP(){if(pg>0)go(pg-1);else if(dP)leave(dP,true);}
+function sched(){clearTimeout(tm);tm=setTimeout(function(){lay(true);show();},60);}
+function toId(id){
+  var el=id&&document.getElementById(id);if(!el)return false;
+  var d=el.getBoundingClientRect().left-kp.getBoundingClientRect().left;
+  go(Math.floor((d+2)/(W+G)));return true;
+}
+function closest(n,sel){
+  var m=Element.prototype.matches||Element.prototype.webkitMatchesSelector||Element.prototype.msMatchesSelector;
+  while(n&&n.nodeType===1){if(m.call(n,sel))return n;n=n.parentNode;}
+  return null;
+}
+lay(false);
+var hid=location.hash?decodeURIComponent(location.hash.slice(1)):'';
+if(!(hid&&toId(hid))){
+  var sv=parseFloat(ls(KEY));
+  if(sv>=0&&sv<=1)pg=Math.round(sv*(np-1));
+  show();
+}
+document.addEventListener('click',function(e){
+  var n=e.target,a=closest(n,'a[href^="#"]');
+  if(a&&closest(a,'#kp')){e.preventDefault();toId(decodeURIComponent(a.getAttribute('href').slice(1)));return;}
+  if(closest(n,'a,button,summary,input,#kf,#zb,#zx,.top')||n.tagName==='IMG')return;
+  if(e.clientX/window.innerWidth<0.3)prevP();else nextP();
+});
+bp.addEventListener('click',prevP);
+bn.addEventListener('click',nextP);
+document.getElementById('kfm').addEventListener('click',function(){fs=Math.max(0.9,Math.round((fs-0.1)*10)/10);ls('kfs',String(fs));lay(true);show();});
+document.getElementById('kfp').addEventListener('click',function(){fs=Math.min(2.4,Math.round((fs+0.1)*10)/10);ls('kfs',String(fs));lay(true);show();});
+document.addEventListener('keydown',function(e){
+  var k=e.key;
+  if(k==='ArrowRight'||k==='PageDown'||k===' ')nextP();
+  else if(k==='ArrowLeft'||k==='PageUp')prevP();
+});
+main.addEventListener('scroll',function(){main.scrollLeft=0;main.scrollTop=0;});
+window.addEventListener('resize',sched);window.addEventListener('orientationchange',sched);window.addEventListener('load',sched);
+document.addEventListener('toggle',sched,true);
+kp.addEventListener('load',function(e){if(e.target&&e.target.tagName==='IMG')sched();},true);
+}catch(err){h.className=h.className.replace(/(^|\s)kp(\s|$)/,' ');}
+})();
+</script></body></html>

@@ -1,0 +1,352 @@
+<!doctype html>
+<html lang="en-GB"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex,nofollow,noarchive,nosnippet">
+<meta name="referrer" content="no-referrer">
+<title>API Design Patterns 21: Pagination</title>
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/book-digest/style.css">
+<script>
+(function(){var d=document.documentElement,q=location.search,m=null;
+try{var th=localStorage.getItem('theme');if(th=='dark'||th=='light')d.setAttribute('data-theme',th);}catch(e){}
+try{if(/[?&]kindle=1/.test(q)){localStorage.setItem('kmode','1');document.cookie='kmode=1;path=/book-digest;max-age=31536000';}
+else if(/[?&]kindle=0/.test(q)){localStorage.setItem('kmode','0');document.cookie='kmode=0;path=/book-digest;max-age=31536000';}}catch(e){}
+try{m=localStorage.getItem('kmode');}catch(e){}
+if(m===null){var c=document.cookie.match(/(?:^|; )kmode=(\d)/);if(c)m=c[1];}
+if(/[?&]kindle=1/.test(q))m='1';else if(/[?&]kindle=0/.test(q))m='0';
+if(m==='1'||(m!=='0'&&/Kindle|Silk|KF[A-Z]{2,}|Kobo/i.test(navigator.userAgent))){d.className+=' k';d.setAttribute('data-theme','light');}})();
+</script></head><body>
+<div class="top"><a class="btn" href="/book-digest/">&#9776; Index</a><a class="btn" href="/book-digest/api-design-patterns/">Contents</a><span class="ttl">Api Design Patterns</span><span class="sp"></span><a class="btn" href="/book-digest/api-design-patterns/adp-20-anonymous-writes/" aria-label="Previous">&lsaquo; Prev</a><a class="btn" href="/book-digest/api-design-patterns/adp-22-filtering/" aria-label="Next">Next &rsaquo;</a><button class="btn" id="th" type="button" title="Switch between light and dark theme">Dark</button><a class="btn" id="kt" href="?kindle=1" title="Page-turning view for e-readers">Kindle</a></div>
+<main>
+<div id="kpn" hidden data-prev="/book-digest/api-design-patterns/adp-20-anonymous-writes/" data-pl="chapter" data-next="/book-digest/api-design-patterns/adp-22-filtering/" data-nl="chapter"></div><h1 id="api-design-patterns-21-pagination">API Design Patterns 21: Pagination</h1>
+<p>Source: JJ Geewax, <em>API Design Patterns</em>, Manning, 2021, chapter 21. Own-words digest. Previous: <a href="/book-digest/api-design-patterns/adp-20-anonymous-writes/">API Design Patterns 20: Anonymous Writes</a>. Next: <a href="/book-digest/api-design-patterns/adp-22-filtering/">API Design Patterns 22: Filtering</a>.</p>
+<div class="callout c-abstract"><div class="callout-title">Takeaways</div><div class="callout-body">
+<ul>
+<li>Pagination splits big result sets into chunks using three fields: <code>maxPageSize</code> and <code>pageToken</code> on the request, <code>nextPageToken</code> on the response.</li>
+<li><code>maxPageSize</code> is a <strong>maximum</strong>, not an exact count, so the server can stop at a time budget. Its default should be documented and consistent (often 10). Negative values are an error; huge values are allowed and capped.</li>
+<li>Paging ends when <code>nextPageToken</code> is <strong>empty</strong>, not when a page is short or empty.</li>
+<li>Tokens are <strong>opaque</strong>: encrypted, base64 strings, valid for a short documented time (about 60 minutes). Data changes mean pages can <strong>smear</strong>; use a last-seen cursor, not an offset.</li>
+<li>Avoid total counts unless they are truly needed (<code>totalResults</code>). The same token idea pages <strong>inside</strong> one huge resource (<code>:read</code> with <code>maxBytes</code>). Offset/limit is an anti-pattern because it leaks the database's model.</li>
+</ul>
+</div></div>
+<h2 id="21-1-motivation">21.1 Motivation</h2>
+<ul>
+<li>One response cannot reasonably carry, for example, a billion entries totalling 100 GB. Data must be split into manageable parts.</li>
+<li>Where to split? Between records usually works, but a single record can itself be huge (a 100 MB object, a 10 MB database row).</li>
+<li>Some consumers want everything at once (backups, exports), but that does not remove the need for chunked access. The web's familiar answer is <strong>pagination</strong>.</li>
+</ul>
+<h2 id="21-2-overview">21.2 Overview</h2>
+<ul>
+<li>Like flipping pages: ask for one chunk, receive it plus a pointer to the next, and repeat until there is none.</li>
+<li>The pointer is a <strong>cursor</strong>, an opaque page token standing in for page numbers. Very large single resources can be built up over several pages the same way.</li>
+</ul>
+<p><img src="/book-digest/api-design-patterns/img/adp-21-flow.svg" alt="Figures 21.1 and 21.2: paging with tokens" loading="lazy" /></p>
+<h2 id="21-3-implementation">21.3 Implementation</h2>
+<ul>
+<li>The three fields:
+<ul>
+<li><code>pageToken</code>: an opaque value only the server understands, saying where to continue</li>
+<li><code>maxPageSize</code>: the most results the consumer wants in this response</li>
+<li><code>nextPageToken</code>: what to send next time to get more.</li>
+</ul>
+</li>
+<li>In a standard list method, the request gains <code>pageToken</code> and <code>maxPageSize</code>, and the response gains <code>nextPageToken</code> beside <code>results</code>.</li>
+</ul>
+<h3 id="21-3-1-page-size">21.3.1 Page size</h3>
+<ul>
+<li><strong>Maximum, not exact.</strong> Picture 10 billion rows with no secondary index, where 5 matches sit at the start and 6 more lie 5 billion rows later, under a goal of 99% of responses within 200 ms.
+<ul>
+<li>Filling a page of 10 means scanning 5 billion rows, so the latency is unpredictable, and a slow request might mean &quot;broken&quot; or just &quot;big query&quot;.</li>
+<li>Returning the 5 found within about 180 ms, plus a token, keeps latency steady. Defining the contract as &quot;up to N&quot; keeps that option open as data grows.</li>
+</ul>
+</li>
+</ul>
+<p><img src="/book-digest/api-design-patterns/img/adp-21-max-size.svg" alt="Figure 21.3: maximum, not exact" loading="lazy" /></p>
+<ul>
+<li><strong>Default</strong>: depends on item size. About 100 for tiny items, 10 or 25 for items of a few kilobytes; <strong>10</strong> is the general recommendation.
+<ul>
+<li>Requiring the field is acceptable only when no sensible default exists.</li>
+<li>Document the default and keep it the same across the API, because a stray 50 where users expect 10 frustrates them.</li>
+</ul>
+</li>
+<li><strong>Bounds</strong>:
+<ul>
+<li>reject negative sizes as invalid</li>
+<li>A size of 3 billion can simply be accepted, with the server returning what it can, though rejecting sizes above a limit (say 1,000) is also acceptable.</li>
+</ul>
+</li>
+</ul>
+<h3 id="21-3-2-page-tokens">21.3.2 Page tokens</h3>
+<p><img src="/book-digest/api-design-patterns/img/adp-21-tokens.svg" alt="Page token rules" loading="lazy" /></p>
+<ul>
+<li><strong>Termination.</strong> The consumer can stop at any time. The server signals the end with an <strong>empty <code>nextPageToken</code></strong>.
+<ul>
+<li>A short page means nothing under a maximum page size, and <strong>empty results with a token</strong> are valid. In effect the server is saying: &quot;I searched for my time budget and found nothing yet
+<ul>
+<li>continue from here.&quot;</li>
+</ul>
+</li>
+</ul>
+</li>
+<li><strong>Opacity.</strong> The token holds whatever the server needs to resume: a serialised object, or an offset for the database.
+<ul>
+<li>Base64 alone is not opaque: anyone can decode <code>eyJvZmZzZXQiOiAxMH0=</code> back to <code>{&quot;offset&quot;: 10}</code>.</li>
+<li><strong>Encrypt</strong> the contents. If consumers can read the structure, it becomes part of the API, and you lose the freedom to change the implementation behind it.</li>
+</ul>
+</li>
+<li><strong>Format.</strong> A string, because encrypted bytes cannot be a number and raw bytes travel badly in URLs and JSON. The usual form is base64 of the encrypted value, as a UTF-8 string.</li>
+<li><strong>Consistency.</strong> Data changes while you page, and behaviour depends on the store (MySQL behaves differently from others).
+<ul>
+<li>With offsets, two items inserted at the start make the next page repeat earlier results. Filters suffer as items enter or leave the match.</li>
+<li>If the database supports point-in-time snapshots (Google Cloud Spanner, CockroachDB), put the snapshot in the token for strongly consistent paging
+<ul>
+<li>Otherwise, <strong>document</strong> that pages may be a &quot;smear&quot; of changing data.</li>
+</ul>
+</li>
+<li>Either way, use the <strong>last seen result</strong> as the cursor, not a numeric offset.</li>
+</ul>
+</li>
+</ul>
+<p><img src="/book-digest/api-design-patterns/img/adp-21-offset-dup.svg" alt="Figure 21.4: offsets and inserted data" loading="lazy" /></p>
+<ul>
+<li><strong>Lifetime.</strong> Paging is assumed to take seconds or minutes, but what about the next page a day later, or ten years later?
+<ul>
+<li>Expiry is only an inconvenience, because paging is idempotent: start again.</li>
+<li>Still, document a short lifetime. Minutes, at most hours, is typical, and 60 minutes is seen as generous.</li>
+</ul>
+</li>
+</ul>
+<h3 id="21-3-3-total-count">21.3.3 Total count</h3>
+<ul>
+<li>&quot;Results 10 to 20 of 184&quot; is cheap for small counts. For about 4.9 billion, counting is slow, or the number is a guess.</li>
+<li>So omit total counts unless consumers truly need them or the count cannot grow large. If you must include one, use an integer named <code>totalResults</code> on the response.</li>
+</ul>
+<h3 id="21-3-4-paging-inside-resources">21.3.4 Paging inside resources</h3>
+<ul>
+<li>A single resource may be too large for one response. Page through it in chunks, with the token as a cursor, using a custom <code>:read</code> method on, say, an attachment.</li>
+</ul>
+<pre class="hl"><code><span class="c1">// Reading a large resource in chunks (sketch after listing 21.3)</span>
+<span class="kd">interface</span><span class="w"> </span><span class="nx">ReadAttachmentRequest</span>
+<span class="p">{</span>
+<span class="w">  </span><span class="nx">id</span><span class="o">:</span><span class="w"> </span><span class="kt">string</span><span class="p">;</span>
+<span class="w">  </span><span class="nx">pageToken</span><span class="o">:</span><span class="w"> </span><span class="kt">string</span><span class="p">;</span><span class="w"> </span><span class="c1">// empty: first chunk</span>
+<span class="w">  </span><span class="nx">maxBytes</span><span class="o">:</span><span class="w"> </span><span class="kt">number</span><span class="p">;</span><span class="w">  </span><span class="c1">// default e.g. 1,024</span>
+<span class="p">}</span>
+
+<span class="kd">interface</span><span class="w"> </span><span class="nx">ReadAttachmentResponse</span>
+<span class="p">{</span>
+<span class="w">  </span><span class="nx">chunk</span><span class="o">:</span><span class="w"> </span><span class="kt">Attachment</span><span class="p">;</span>
+<span class="w">  </span><span class="nx">fieldMask</span><span class="o">:</span><span class="w"> </span><span class="kt">FieldMask</span><span class="p">;</span><span class="w">  </span><span class="c1">// which fields this chunk adds to</span>
+<span class="w">  </span><span class="nx">nextPageToken</span><span class="o">:</span><span class="w"> </span><span class="kt">string</span><span class="p">;</span><span class="w"> </span><span class="c1">// empty: last chunk</span>
+<span class="p">}</span>
+</code></pre>
+<ul>
+<li>Each chunk is <strong>appended</strong> to what has been built so far. The field mask says which fields this chunk carries data for.</li>
+<li>The read is <strong>strongly consistent</strong>: if the resource changes mid-read, abort.</li>
+</ul>
+<p><img src="/book-digest/api-design-patterns/img/adp-21-inside.svg" alt="Figure 21.7: paging inside a resource" loading="lazy" /></p>
+<h3 id="21-3-5-final-api-definition">21.3.5 Final API definition</h3>
+<ul>
+<li>Listing 21.4 combines a paginated <code>ListChatRooms</code> with the <code>ReadAttachment</code> chunked read.</li>
+</ul>
+<h2 id="21-4-trade-offs">21.4 Trade-offs</h2>
+<h3 id="21-4-1-bi-directional-paging">21.4.1 Bi-directional paging</h3>
+<ul>
+<li>You cannot page backwards. That matters for browsing UIs, rarely for programs.</li>
+<li>A UI can cache fetched results and move freely within the cache, which also sidesteps consistency issues.</li>
+</ul>
+<h3 id="21-4-2-arbitrary-windows">21.4.2 Arbitrary windows</h3>
+<ul>
+<li>You cannot jump to &quot;page 5&quot;, because page numbers do not exist. Use filters and ordering to reach a specific set instead.</li>
+</ul>
+<h2 id="21-5-anti-pattern-offsets-and-limits">21.5 Anti-pattern: Offsets and limits</h2>
+<ul>
+<li>The tempting alternative is to expose SQL's <code>OFFSET</code> and <code>LIMIT</code> directly: <code>?offset=30&amp;limit=10</code> is passed straight to the query
+<ul>
+<li>The next offset is <code>offset + results.length</code>, and a short page means the end.</li>
+</ul>
+</li>
+<li>The problems:
+<ul>
+<li>It <strong>leaks the implementation</strong>:
+<ul>
+<li>the API must support offsets forever, whatever the storage</li>
+<li>In an eventually consistent distributed store, finding a large offset grows ever more expensive.</li>
+</ul>
+</li>
+<li>It has the same <strong>consistency</strong> problem: new rows make previously seen results reappear.</li>
+</ul>
+</li>
+<li>(Figure 21.8's caption misspells &quot;offsets&quot; as &quot;offets&quot;.)</li>
+</ul>
+<h2 id="21-6-exercises">21.6 Exercises</h2>
+<ol>
+<li>Why a maximum page size and not an exact one?</li>
+<li>What if the page size is blank, negative, zero or gigantic?</li>
+<li>How does a user know paging is complete?</li>
+<li>Should page tokens for different resource types expire at different times?</li>
+<li>Why must page tokens be opaque, and how do you enforce it?</li>
+</ol>
+<h2 id="summary-points">Summary points</h2>
+<ul>
+<li>Pagination consumes large collections, or large single resources, in chunks via <code>maxPageSize</code>, <code>pageToken</code> and <code>nextPageToken</code>.</li>
+<li>More pages exist when the response has a <code>nextPageToken</code>; send it as the next <code>pageToken</code>.</li>
+<li>The page size is a maximum, because the server may need to return before a page is full.</li>
+<li>Paging is complete when there is no next page token, not when results are empty.</li>
+</ul>
+<details class="callout c-note"><summary>Terms to carry forward</summary><div class="callout-body">
+<ul>
+<li><strong>Cursor / page token</strong>: an opaque marker of where to resume.</li>
+<li><strong>maxPageSize</strong>: an upper bound on results per page.</li>
+<li><strong>Smear</strong>: pages drawn from data that changed during paging.</li>
+<li><strong>Offset/limit</strong>: the anti-pattern that exposes database paging.</li>
+</ul>
+</div></details>
+<h2 id="q-a">Q&amp;A</h2>
+<h2 id="source">Source</h2>
+<ul>
+<li>JJ Geewax, <em>API Design Patterns</em> (Manning, 2021), chapter 21
+<ul>
+<li>read at <code>https://learning.oreilly.com/library/view/api-design-patterns/9781617295850/Text/21.htm</code> through the user's O'Reilly login.</li>
+</ul>
+</li>
+<li>Figures 21.1 to 21.4 and 21.7 redrawn or summarised; listings summarised in condensed form.</li>
+<li>No other online source given in the chapter.</li>
+</ul>
+<h2 id="related">Related</h2>
+<ul>
+<li><a href="/book-digest/api-design-patterns/adp-07-standard-methods/">API Design Patterns 7: Standard Methods</a></li>
+<li><a href="/book-digest/api-design-patterns/adp-08-partial-updates-and-retrievals/">API Design Patterns 8: Partial Updates and Retrievals</a></li>
+<li><a href="/book-digest/api-design-patterns/adp-18-batch-operations/">API Design Patterns 18: Batch Operations</a></li>
+<li><a href="/book-digest/api-design-patterns/adp-22-filtering/">API Design Patterns 22: Filtering</a></li>
+</ul>
+<nav class="pager"><a href="/book-digest/api-design-patterns/adp-20-anonymous-writes/">&larr; API Design Patterns 20: Anonymous Writes</a><a href="/book-digest/api-design-patterns/">Contents</a><a href="/book-digest/api-design-patterns/adp-22-filtering/">API Design Patterns 22: Filtering &rarr;</a></nav></main>
+<style>
+main img{cursor:zoom-in}
+#zb{position:fixed;inset:0;background:rgba(0,0,0,.92);z-index:9999;display:none;touch-action:none;overflow:hidden}
+#zb img{position:absolute;left:0;top:0;transform-origin:0 0;max-width:none;background:#fff;border-radius:6px;user-select:none;-webkit-user-drag:none;cursor:grab}
+#zx{position:fixed;top:10px;right:12px;z-index:10000;display:none;font:600 15px system-ui;color:#fff;background:rgba(255,255,255,.18);border:0;border-radius:20px;padding:8px 14px}
+</style>
+<div id="zb"></div><button id="zx" aria-label="Close">Close</button>
+<script>
+(function(){
+var zb=document.getElementById('zb'),zx=document.getElementById('zx'),im=null,s=1,x=0,y=0,mn=1,P={},d0=0,s0=1,last=0,moved=false;
+function ap(){im.style.transform='translate('+x+'px,'+y+'px) scale('+s+')';}
+function fit(){var W=zb.clientWidth,H=zb.clientHeight,w=im.naturalWidth||W,h=im.naturalHeight||H;mn=Math.min(W/w,H/h,1);im.style.width=w+'px';im.style.height=h+'px';s=mn;x=(W-w*s)/2;y=(H-h*s)/2;ap();}
+function clamp(){var W=zb.clientWidth,H=zb.clientHeight,w=im.naturalWidth*s,h=im.naturalHeight*s;x=w<=W?(W-w)/2:Math.min(0,Math.max(W-w,x));y=h<=H?(H-h)/2:Math.min(0,Math.max(H-h,y));}
+function zoomAt(cx,cy,ns){ns=Math.max(mn,Math.min(ns,mn*8));x=cx-(cx-x)*ns/s;y=cy-(cy-y)*ns/s;s=ns;clamp();ap();}
+function open(src,alt){im=new Image();im.alt=alt||'';im.draggable=false;zb.innerHTML='';zb.appendChild(im);zb.style.display='block';zx.style.display='block';document.body.style.overflow='hidden';im.onload=fit;im.src=src;if(im.complete&&im.naturalWidth)fit();}
+function close(){zb.style.display='none';zx.style.display='none';zb.innerHTML='';document.body.style.overflow='';P={};}
+document.addEventListener('click',function(e){var t=e.target;if(t.tagName==='IMG'&&t.closest('main')&&zb.style.display!=='block'){e.preventDefault();open(t.currentSrc||t.src,t.alt);}});
+zx.addEventListener('click',close);
+document.addEventListener('keydown',function(e){if(e.key==='Escape')close();});
+zb.addEventListener('wheel',function(e){e.preventDefault();zoomAt(e.clientX,e.clientY,s*(e.deltaY<0?1.15:1/1.15));},{passive:false});
+zb.addEventListener('pointerdown',function(e){zb.setPointerCapture(e.pointerId);P[e.pointerId]={x:e.clientX,y:e.clientY};moved=false;var k=Object.keys(P);if(k.length===2){var a=P[k[0]],b=P[k[1]];d0=Math.hypot(a.x-b.x,a.y-b.y);s0=s;}});
+zb.addEventListener('pointermove',function(e){if(!P[e.pointerId])return;var k=Object.keys(P),o=P[e.pointerId];if(k.length===1){x+=e.clientX-o.x;y+=e.clientY-o.y;if(Math.abs(e.clientX-o.x)+Math.abs(e.clientY-o.y)>2)moved=true;P[e.pointerId]={x:e.clientX,y:e.clientY};clamp();ap();}else if(k.length===2){P[e.pointerId]={x:e.clientX,y:e.clientY};var a=P[k[0]],b=P[k[1]];moved=true;zoomAt((a.x+b.x)/2,(a.y+b.y)/2,s0*Math.hypot(a.x-b.x,a.y-b.y)/d0);}});
+function up(e){if(!P[e.pointerId])return;var wasOne=Object.keys(P).length===1;delete P[e.pointerId];if(wasOne&&!moved){var n=Date.now();if(n-last<300){zoomAt(e.clientX,e.clientY,s>mn*1.5?mn:mn*3);last=0;}else last=n;}}
+zb.addEventListener('pointerup',up);zb.addEventListener('pointercancel',function(e){delete P[e.pointerId];});
+})();
+</script>
+<script>
+(function(){var d=document.documentElement,b=document.getElementById('th');if(!b)return;
+var mq=window.matchMedia?matchMedia('(prefers-color-scheme: dark)'):null;
+function cur(){return d.getAttribute('data-theme')||(mq&&mq.matches?'dark':'light');}
+function lab(){b.textContent=cur()==='dark'?'Light':'Dark';}
+b.addEventListener('click',function(){var n=cur()==='dark'?'light':'dark';d.setAttribute('data-theme',n);try{localStorage.setItem('theme',n);}catch(e){}lab();});
+if(mq&&mq.addEventListener)mq.addEventListener('change',lab);lab();})();
+</script>
+<script>
+(function(){
+var h=document.documentElement;
+if(!/(^|\s)k(\s|$)/.test(h.className))return;
+try{
+var main=document.querySelector('main');if(!main)return;
+var G=32,W=0,PH=0,pg=0,np=1,fs=1.25,KEY='kpg:'+location.pathname,tm=null;
+function ls(k,v){try{if(v===undefined)return localStorage.getItem(k);localStorage.setItem(k,v);}catch(e){}return null;}
+var s0=parseFloat(ls('kfs'));if(s0>0.8&&s0<2.6)fs=s0;
+var kpn=main.querySelector('#kpn'),dP=kpn?kpn.getAttribute('data-prev'):'',dN=kpn?kpn.getAttribute('data-next'):'',lP=kpn?kpn.getAttribute('data-pl'):'',lN=kpn?kpn.getAttribute('data-nl'):'';
+var kp=document.createElement('div');kp.id='kp';
+while(main.firstChild)kp.appendChild(main.firstChild);
+main.appendChild(kp);
+var f=document.createElement('div');f.id='kf';
+// One bar at the top, so the whole screen below it is for reading: the site's own links (Index, Contents) first, then the page controls
+var nav='',tl=document.querySelectorAll('.top a.btn');
+for(var t=0;t<tl.length;t++){if(tl[t].id==='kt'||tl[t].getAttribute('aria-label'))continue;nav+='<a href="'+tl[t].getAttribute('href')+'">'+(tl[t].textContent||'').replace(/^\s*\u2630\s*/,'')+'</a>';}
+f.innerHTML=nav+'<button id="kfm" type="button">A&minus;</button><button id="kfp" type="button">A+</button><button id="kpv" type="button">&lsaquo; Back</button><span id="kn">1 / 1</span><button id="knx" type="button">Next &rsaquo;</button><a href="?kindle=0">Exit</a>';
+main.parentNode.insertBefore(f,main);
+h.className+=' kp';
+var kn=document.getElementById('kn'),bp=document.getElementById('kpv'),bn=document.getElementById('knx');
+function lay(keep){
+  var fr=np>1?pg/(np-1):0;
+  document.body.style.height=window.innerHeight+'px';
+  document.body.style.fontSize=fs+'em';
+  var cs=getComputedStyle(main);
+  W=Math.floor(main.clientWidth-parseFloat(cs.paddingLeft)-parseFloat(cs.paddingRight));
+  PH=Math.floor(main.clientHeight-parseFloat(cs.paddingTop)-parseFloat(cs.paddingBottom));
+  if(W<100||PH<100)return;
+  kp.style.width=W+'px';kp.style.height=PH+'px';
+  kp.style.webkitColumnWidth=W+'px';kp.style.columnWidth=W+'px';
+  kp.style.webkitColumnGap=G+'px';kp.style.columnGap=G+'px';
+  var im=kp.getElementsByTagName('img');
+  for(var i=0;i<im.length;i++)im[i].style.maxHeight=(PH-12)+'px';
+  var r0=kp.getBoundingClientRect().left,le=kp.lastElementChild,rt=le?le.getBoundingClientRect().right-r0:0;
+  var w=Math.max(kp.scrollWidth,rt);
+  np=Math.max(1,Math.ceil((w+G-4)/(W+G)));
+  pg=keep===false?pg:Math.round(fr*(np-1));
+  pg=Math.max(0,Math.min(np-1,pg));
+}
+function show(){
+  var tx='translateX('+(-pg*(W+G))+'px)';
+  kp.style.webkitTransform=tx;kp.style.transform=tx;
+  kn.textContent=(pg+1)+' / '+np;
+  bp.disabled=pg<=0&&!dP;bn.disabled=pg>=np-1&&!dN;
+  bp.innerHTML=(pg<=0&&dP)?'&lsaquo; Previous '+lP:'&lsaquo; Back';
+  bn.innerHTML=(pg>=np-1&&dN)?'Next '+lN+' &rsaquo;':'Next &rsaquo;';
+  main.scrollLeft=0;main.scrollTop=0;window.scrollTo(0,0);
+  ls(KEY,np>1?String(pg/(np-1)):'0');
+}
+function go(n){pg=Math.max(0,Math.min(np-1,n));show();}
+// At the last page Next goes on to the next chapter (or the next book); at the first page Back goes to the end of the previous one
+function leave(href,toEnd){try{var u=document.createElement('a');u.href=href;ls('kpg:'+u.pathname,toEnd?'1':'0');}catch(e){}location.href=href;}
+function nextP(){if(pg<np-1)go(pg+1);else if(dN)leave(dN,false);}
+function prevP(){if(pg>0)go(pg-1);else if(dP)leave(dP,true);}
+function sched(){clearTimeout(tm);tm=setTimeout(function(){lay(true);show();},60);}
+function toId(id){
+  var el=id&&document.getElementById(id);if(!el)return false;
+  var d=el.getBoundingClientRect().left-kp.getBoundingClientRect().left;
+  go(Math.floor((d+2)/(W+G)));return true;
+}
+function closest(n,sel){
+  var m=Element.prototype.matches||Element.prototype.webkitMatchesSelector||Element.prototype.msMatchesSelector;
+  while(n&&n.nodeType===1){if(m.call(n,sel))return n;n=n.parentNode;}
+  return null;
+}
+lay(false);
+var hid=location.hash?decodeURIComponent(location.hash.slice(1)):'';
+if(!(hid&&toId(hid))){
+  var sv=parseFloat(ls(KEY));
+  if(sv>=0&&sv<=1)pg=Math.round(sv*(np-1));
+  show();
+}
+document.addEventListener('click',function(e){
+  var n=e.target,a=closest(n,'a[href^="#"]');
+  if(a&&closest(a,'#kp')){e.preventDefault();toId(decodeURIComponent(a.getAttribute('href').slice(1)));return;}
+  if(closest(n,'a,button,summary,input,#kf,#zb,#zx,.top')||n.tagName==='IMG')return;
+  if(e.clientX/window.innerWidth<0.3)prevP();else nextP();
+});
+bp.addEventListener('click',prevP);
+bn.addEventListener('click',nextP);
+document.getElementById('kfm').addEventListener('click',function(){fs=Math.max(0.9,Math.round((fs-0.1)*10)/10);ls('kfs',String(fs));lay(true);show();});
+document.getElementById('kfp').addEventListener('click',function(){fs=Math.min(2.4,Math.round((fs+0.1)*10)/10);ls('kfs',String(fs));lay(true);show();});
+document.addEventListener('keydown',function(e){
+  var k=e.key;
+  if(k==='ArrowRight'||k==='PageDown'||k===' ')nextP();
+  else if(k==='ArrowLeft'||k==='PageUp')prevP();
+});
+main.addEventListener('scroll',function(){main.scrollLeft=0;main.scrollTop=0;});
+window.addEventListener('resize',sched);window.addEventListener('orientationchange',sched);window.addEventListener('load',sched);
+document.addEventListener('toggle',sched,true);
+kp.addEventListener('load',function(e){if(e.target&&e.target.tagName==='IMG')sched();},true);
+}catch(err){h.className=h.className.replace(/(^|\s)kp(\s|$)/,' ');}
+})();
+</script></body></html>

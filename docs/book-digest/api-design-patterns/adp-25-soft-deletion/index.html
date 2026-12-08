@@ -1,0 +1,368 @@
+<!doctype html>
+<html lang="en-GB"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex,nofollow,noarchive,nosnippet">
+<meta name="referrer" content="no-referrer">
+<title>API Design Patterns 25: Soft Deletion</title>
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/book-digest/style.css">
+<script>
+(function(){var d=document.documentElement,q=location.search,m=null;
+try{var th=localStorage.getItem('theme');if(th=='dark'||th=='light')d.setAttribute('data-theme',th);}catch(e){}
+try{if(/[?&]kindle=1/.test(q)){localStorage.setItem('kmode','1');document.cookie='kmode=1;path=/book-digest;max-age=31536000';}
+else if(/[?&]kindle=0/.test(q)){localStorage.setItem('kmode','0');document.cookie='kmode=0;path=/book-digest;max-age=31536000';}}catch(e){}
+try{m=localStorage.getItem('kmode');}catch(e){}
+if(m===null){var c=document.cookie.match(/(?:^|; )kmode=(\d)/);if(c)m=c[1];}
+if(/[?&]kindle=1/.test(q))m='1';else if(/[?&]kindle=0/.test(q))m='0';
+if(m==='1'||(m!=='0'&&/Kindle|Silk|KF[A-Z]{2,}|Kobo/i.test(navigator.userAgent))){d.className+=' k';d.setAttribute('data-theme','light');}})();
+</script></head><body>
+<div class="top"><a class="btn" href="/book-digest/">&#9776; Index</a><a class="btn" href="/book-digest/api-design-patterns/">Contents</a><span class="ttl">Api Design Patterns</span><span class="sp"></span><a class="btn" href="/book-digest/api-design-patterns/adp-24-versioning-and-compatibility/" aria-label="Previous">&lsaquo; Prev</a><a class="btn" href="/book-digest/api-design-patterns/adp-26-request-deduplication/" aria-label="Next">Next &rsaquo;</a><button class="btn" id="th" type="button" title="Switch between light and dark theme">Dark</button><a class="btn" id="kt" href="?kindle=1" title="Page-turning view for e-readers">Kindle</a></div>
+<main>
+<div id="kpn" hidden data-prev="/book-digest/api-design-patterns/adp-24-versioning-and-compatibility/" data-pl="chapter" data-next="/book-digest/api-design-patterns/adp-26-request-deduplication/" data-nl="chapter"></div><h1 id="api-design-patterns-25-soft-deletion">API Design Patterns 25: Soft Deletion</h1>
+<p>Source: JJ Geewax, <em>API Design Patterns</em>, Manning, 2021, chapter 25. Own-words digest. Previous: <a href="/book-digest/api-design-patterns/adp-24-versioning-and-compatibility/">API Design Patterns 24: Versioning and Compatibility</a>. Next: <a href="/book-digest/api-design-patterns/adp-26-request-deduplication/">API Design Patterns 26: Request Deduplication</a>.</p>
+<div class="callout c-abstract"><div class="callout-title">Takeaways</div><div class="callout-body">
+<ul>
+<li><strong>Soft deletion</strong> is an API recycle bin: delete only <strong>marks</strong> a resource as deleted, so a mistake can be undone.</li>
+<li>Mark it with an output-only <strong><code>deleted</code> Boolean</strong>. A <code>deleted</code> value in an existing state field cannot tell undelete which state to return to.</li>
+<li>Get still returns soft-deleted resources; list hides them unless <code>includeDeleted</code> is true; delete returns the marked resource and fails with <strong>412</strong> if it is already deleted.</li>
+<li>Add custom <strong><code>:undelete</code></strong> (412 if not deleted) and <strong><code>:expunge</code></strong> (permanent, allowed in any state) methods, plus an optional <strong><code>expireTime</code></strong> set at deletion.</li>
+<li>Keep the same referential-integrity rules as hard delete; batch delete inherits soft delete. Adding soft delete to an existing API may be breaking, so a major version bump is acceptable.</li>
+</ul>
+</div></div>
+<h2 id="25-1-motivation">25.1 Motivation</h2>
+<ul>
+<li>Microsoft introduced the Recycle Bin with Windows 95 because people deleted files and then regretted it: a wrong click, the wrong file, or a change of heart.</li>
+<li>APIs see the same mistakes:
+<ul>
+<li>a criteria-based delete with a wrong comparison removes resources that should not have matched</li>
+<li>a script runs by accident, or deletes data later found to be needed.</li>
+</ul>
+</li>
+<li>At scale it is worse: imagine losing a petabyte. The book notes that Google Cloud Storage does not let you delete a whole bucket for this reason (unverified).</li>
+<li>So we want deletions that <strong>hide</strong> data, an equally easy <strong>undelete</strong>, and still a way to delete <strong>permanently</strong>.</li>
+</ul>
+<h2 id="25-2-overview">25.2 Overview</h2>
+<ul>
+<li>Store the deleted status <strong>on the resource</strong>: a <code>deleted</code> Boolean, or a deleted value in an existing state enum.</li>
+<li>Standard delete now sets that marker. A custom <strong>expunge</strong> method removes for good, and a custom <strong>undelete</strong> method restores.</li>
+</ul>
+<p><img src="/book-digest/api-design-patterns/img/adp-25-lifecycle.svg" alt="Figure 25.1: soft deletion life cycle" loading="lazy" /></p>
+<h2 id="25-3-implementation">25.3 Implementation</h2>
+<ul>
+<li>That one extra field causes several changes: delete acts like an update, list skips deleted items, and two custom methods appear.</li>
+<li>It also raises questions: deleting something already deleted, references to deleted resources, and how batch delete behaves.</li>
+</ul>
+<h3 id="25-3-1-deleted-designation">25.3.1 Deleted designation</h3>
+<p><strong>Boolean flag</strong></p>
+<ul>
+<li>Usually best: <code>deleted: boolean</code>, defaulting to <code>false</code>.</li>
+<li>It is <strong>output only</strong>
+<ul>
+<li>An update that sets <code>deleted = true</code> with field mask <code>['deleted']</code> <strong>succeeds</strong> but leaves the resource unchanged</li>
+<li>Only delete (false to true) and undelete (true to false) change it.</li>
+</ul>
+</li>
+</ul>
+<p><strong>State field</strong></p>
+<ul>
+<li>Some resources already have a state machine, for instance chat rooms that wait for admin approval, become active and may later be suspended.</li>
+<li>You could add <strong>deleted</strong> as another state. But on undelete, which state should the resource return to? The book assumes pending approval, as if re-created, which will not fit every case.</li>
+<li>Better: keep the state field for the life cycle and add a separate Boolean for this orthogonal fact.</li>
+</ul>
+<p><img src="/book-digest/api-design-patterns/img/adp-25-state.svg" alt="Figures 25.2 to 25.4: a deleted state vs a flag" loading="lazy" /></p>
+<h3 id="25-3-2-modifying-standard-methods">25.3.2 Modifying standard methods</h3>
+<ul>
+<li><strong>Create and update</strong> do not change, since the flag is output only.</li>
+<li><strong>Get</strong> returns soft-deleted resources as normal, with <strong>no 404</strong>. Asking by ID signals that you want to know the resource's status.</li>
+<li><strong>List</strong> hides soft-deleted resources by default and gains an <code>includeDeleted?: boolean</code> field.</li>
+</ul>
+<pre class="hl"><code><span class="c1">// List request with the recycle-bin switch (sketch after listing 25.3)</span>
+<span class="kd">interface</span><span class="w"> </span><span class="nx">ListChatRoomsRequest</span>
+<span class="p">{</span>
+<span class="w">  </span><span class="nx">pageToken?</span><span class="o">:</span><span class="w"> </span><span class="kt">string</span><span class="p">;</span>
+<span class="w">  </span><span class="nx">maxPageSize?</span><span class="o">:</span><span class="w"> </span><span class="kt">number</span><span class="p">;</span>
+<span class="w">  </span><span class="nx">includeDeleted?</span><span class="o">:</span><span class="w"> </span><span class="kt">boolean</span><span class="p">;</span>
+<span class="w">  </span><span class="nx">filter?</span><span class="o">:</span><span class="w"> </span><span class="kt">string</span><span class="p">;</span>
+<span class="p">}</span>
+</code></pre>
+<ul>
+<li>Why not just use <code>filter</code>?
+<ul>
+<li>Not every list method supports filtering.</li>
+<li>The two are <strong>orthogonal</strong>: <code>includeDeleted</code> <strong>widens</strong> the candidate set before <code>filter</code> <strong>narrows</strong> it.</li>
+</ul>
+</li>
+<li>So to see only the bin, set both: <code>includeDeleted: true</code> and <code>filter: &quot;deleted: true&quot;</code>. It is a little clumsy, but each field keeps one clear purpose.</li>
+</ul>
+<p><img src="/book-digest/api-design-patterns/img/adp-25-list.svg" alt="Listing 25.4: widening then narrowing" loading="lazy" /></p>
+<ul>
+<li><strong>Delete</strong> sets the marker and now <strong>returns the resource</strong> instead of nothing.</li>
+<li>Deleting an already soft-deleted resource returns an <strong>error</strong> such as <strong>412 Precondition Failed</strong>
+<ul>
+<li>Following chapter 7's reasoning, the caller must be able to tell &quot;this request deleted it&quot; (imperative) from &quot;it is deleted&quot; (declarative).</li>
+</ul>
+</li>
+</ul>
+<h3 id="25-3-3-undeleting">25.3.3 Undeleting</h3>
+<ul>
+<li><code>POST /{id=chatRooms/*}:undelete</code> clears the marker and returns the resource, like an update.</li>
+<li>Undeleting a resource that is not deleted is also a <strong>412</strong>, for the same imperative-vs-declarative reason.</li>
+</ul>
+<p><img src="/book-digest/api-design-patterns/img/adp-25-methods.svg" alt="Methods and preconditions" loading="lazy" /></p>
+<h3 id="25-3-4-expunging">25.3.4 Expunging</h3>
+<ul>
+<li>Permanent deletion still needs a home. Two choices, and the book prefers the second:
+<ul>
+<li>a flag on delete, <code>DELETE /chatRooms/1234?expunge=true</code></li>
+<li>a separate custom method, <code>POST /{id=chatRooms/*}:expunge</code>, returning an empty result.</li>
+</ul>
+</li>
+<li>Why not the flag:
+<ul>
+<li>HTTP DELETE usually has no body, so the flag goes in the query string, and a query parameter should not drastically change what a request does
+<ul>
+<li>Otherwise why not one endpoint with <code>?action=create</code>?</li>
+</ul>
+</li>
+<li>Permissions are easier per method than per parameter. Letting someone soft delete but not expunge would need &quot;delete allowed only when the flag is false&quot;.</li>
+</ul>
+</li>
+<li>Expunge should work on <strong>any</strong> resource, deleted or not. Requiring a soft delete first only adds a speed bump: two calls instead of one.</li>
+</ul>
+<h3 id="25-3-5-expiration">25.3.5 Expiration</h3>
+<ul>
+<li>Bins may empty themselves
+<ul>
+<li>Gmail permanently removes messages after 30 days in the trash (per the book; Google's help page confirms the 30 days: <a href="https://support.google.com/mail/answer/7401" target="_blank" rel="noopener noreferrer">https://support.google.com/mail/answer/7401</a>).</li>
+</ul>
+</li>
+<li>Like LROs (chapter 10), give the resource an <strong><code>expireTime</code></strong>:
+<ul>
+<li>delete sets it from the current policy, such as &quot;now + 30 days&quot;</li>
+<li>leaving the deleted state, as on undelete, resets it to null.</li>
+</ul>
+</li>
+<li>Computing it at deletion means a policy change, say 30 to 45 days, affects only newly deleted resources.</li>
+<li>The cleanup rule is simple:
+<ul>
+<li>remove resources that are deleted and whose expiry time has passed</li>
+<li>(The book writes the condition as <code>expireTime &gt;= Date.now()</code>, which reads as &quot;not yet expired&quot;; the intended test is <code>expireTime &lt;= Date.now()</code>.)</li>
+</ul>
+</li>
+</ul>
+<pre class="hl"><code><span class="c1">// Resource with soft-deletion fields (sketch after listing 25.8)</span>
+<span class="kd">interface</span><span class="w"> </span><span class="nx">ChatRoom</span>
+<span class="p">{</span>
+<span class="w">  </span><span class="nx">id</span><span class="o">:</span><span class="w"> </span><span class="kt">string</span><span class="p">;</span>
+<span class="w">  </span><span class="nx">deleted</span><span class="o">:</span><span class="w"> </span><span class="kt">boolean</span><span class="p">;</span><span class="w">   </span><span class="c1">// output only</span>
+<span class="w">  </span><span class="nx">expireTime</span><span class="o">:</span><span class="w"> </span><span class="kt">Date</span><span class="p">;</span><span class="w">   </span><span class="c1">// null unless deleted</span>
+<span class="p">}</span>
+</code></pre>
+<h3 id="25-3-6-referential-integrity">25.3.6 Referential integrity</h3>
+<ul>
+<li>Chapter 13's options still apply: restrict deletion, cascade it, or leave dangling references.</li>
+<li>Keep <strong>whatever rule hard delete used</strong>. If deletion was blocked to protect references, soft deletion is blocked too, even though nothing would technically break yet.</li>
+<li>This makes undoing a mistake less exact in some cases. Rules that change at expunge or expiry time instead would add too much complexity.</li>
+</ul>
+<h3 id="25-3-7-effects-on-other-methods">25.3.7 Effects on other methods</h3>
+<ul>
+<li>When a standard method changes, treat related methods as if they call it. <strong>Batch delete</strong> therefore soft deletes too, and a <strong>batch expunge</strong> can be added if needed.</li>
+<li>(Listing 25.9 mixes names: a <code>chatRooms:batchDelete</code> path on a <code>BatchDeleteMessages</code> method that calls <code>DeleteMessage</code>.)</li>
+</ul>
+<h3 id="25-3-8-adding-soft-delete-across-versions">25.3.8 Adding soft delete across versions</h3>
+<ul>
+<li>Changing delete's behaviour is generally risky. But with, say, a 24-hour expiry on unimportant data, a short delay before real removal may be harmless.</li>
+<li>The judgement turns on the data's purpose and its privacy and security rules. To be safe, assume it may be breaking; a <strong>major version</strong> bump is acceptable (chapter 24).</li>
+</ul>
+<h3 id="25-3-9-final-api-definition">25.3.9 Final API definition</h3>
+<ul>
+<li>Listing 25.10 defines:
+<ul>
+<li>delete returning <code>ChatRoom</code></li>
+<li>list with <code>includeDeleted</code></li>
+<li><code>:expunge</code> returning nothing</li>
+<li><code>ChatRoom</code> with <code>deleted</code> and <code>expireTime</code>.</li>
+</ul>
+</li>
+<li>(The final listing omits the <code>:undelete</code> method defined in 25.3.3.)</li>
+</ul>
+<h2 id="25-4-trade-offs">25.4 Trade-offs</h2>
+<ul>
+<li>It is a balance between letting users remove data for good and protecting them from their own mistakes.</li>
+<li><strong>Regulated data that must be erasable:</strong> make delete do exactly that. Guard against accidents with a separate backup policy that meets the regulations.</li>
+<li><strong>Regulations forbidding deletion:</strong> consider dropping expiry and expunge altogether.</li>
+</ul>
+<h2 id="25-5-exercises">25.5 Exercises</h2>
+<ol>
+<li>When should soft deletion use a Boolean, and when a state field? Can both appear on one resource?</li>
+<li>How does a user list only soft-deleted resources?</li>
+<li>What happens on expunge of a resource that is not soft deleted? And on undelete of it?</li>
+<li>When should soft-deleted resources expire, and how is the deadline shown?</li>
+<li>When might adding soft deletion be backward compatible, and when not?</li>
+</ol>
+<h2 id="summary-points">Summary points</h2>
+<ul>
+<li>Soft deletion marks a resource deleted without removing it from storage.</li>
+<li>Usually a <code>deleted</code> Boolean; sometimes a deleted value in an existing state field.</li>
+<li>Standard methods need small changes; get must not return 404 for soft-deleted resources.</li>
+<li>Undelete restores and expunge removes permanently.</li>
+<li>Referential-integrity rules for hard delete apply equally to soft delete.</li>
+</ul>
+<details class="callout c-note"><summary>Terms to carry forward</summary><div class="callout-body">
+<ul>
+<li><strong>Soft delete</strong>: hide by marking, recoverable.</li>
+<li><strong>Hard delete / expunge</strong>: permanent removal.</li>
+<li><strong>includeDeleted</strong>: list switch that widens results to the bin.</li>
+<li><strong>expireTime</strong>: when a soft-deleted resource is purged automatically.</li>
+</ul>
+</div></details>
+<h2 id="q-a">Q&amp;A</h2>
+<h2 id="source">Source</h2>
+<ul>
+<li>JJ Geewax, <em>API Design Patterns</em> (Manning, 2021), chapter 25
+<ul>
+<li>read at <code>https://learning.oreilly.com/library/view/api-design-patterns/9781617295850/Text/25.htm</code> through the user's O'Reilly login.</li>
+</ul>
+</li>
+<li>Figures 25.1 to 25.4 redrawn; listings summarised in condensed form.</li>
+<li>Gmail Help, &quot;Delete or recover deleted Gmail messages&quot; — <a href="https://support.google.com/mail/answer/7401" target="_blank" rel="noopener noreferrer">https://support.google.com/mail/answer/7401</a></li>
+</ul>
+<h2 id="related">Related</h2>
+<ul>
+<li><a href="/book-digest/api-design-patterns/adp-07-standard-methods/">API Design Patterns 7: Standard Methods</a></li>
+<li><a href="/book-digest/api-design-patterns/adp-10-long-running-operations/">API Design Patterns 10: Long-Running Operations</a></li>
+<li><a href="/book-digest/api-design-patterns/adp-13-cross-references/">API Design Patterns 13: Cross References</a></li>
+<li><a href="/book-digest/api-design-patterns/adp-18-batch-operations/">API Design Patterns 18: Batch Operations</a></li>
+<li><a href="/book-digest/api-design-patterns/adp-19-criteria-based-deletion/">API Design Patterns 19: Criteria-based Deletion</a></li>
+<li><a href="/book-digest/api-design-patterns/adp-24-versioning-and-compatibility/">API Design Patterns 24: Versioning and Compatibility</a></li>
+</ul>
+<nav class="pager"><a href="/book-digest/api-design-patterns/adp-24-versioning-and-compatibility/">&larr; API Design Patterns 24: Versioning and Compatibility</a><a href="/book-digest/api-design-patterns/">Contents</a><a href="/book-digest/api-design-patterns/adp-26-request-deduplication/">API Design Patterns 26: Request Deduplication &rarr;</a></nav></main>
+<style>
+main img{cursor:zoom-in}
+#zb{position:fixed;inset:0;background:rgba(0,0,0,.92);z-index:9999;display:none;touch-action:none;overflow:hidden}
+#zb img{position:absolute;left:0;top:0;transform-origin:0 0;max-width:none;background:#fff;border-radius:6px;user-select:none;-webkit-user-drag:none;cursor:grab}
+#zx{position:fixed;top:10px;right:12px;z-index:10000;display:none;font:600 15px system-ui;color:#fff;background:rgba(255,255,255,.18);border:0;border-radius:20px;padding:8px 14px}
+</style>
+<div id="zb"></div><button id="zx" aria-label="Close">Close</button>
+<script>
+(function(){
+var zb=document.getElementById('zb'),zx=document.getElementById('zx'),im=null,s=1,x=0,y=0,mn=1,P={},d0=0,s0=1,last=0,moved=false;
+function ap(){im.style.transform='translate('+x+'px,'+y+'px) scale('+s+')';}
+function fit(){var W=zb.clientWidth,H=zb.clientHeight,w=im.naturalWidth||W,h=im.naturalHeight||H;mn=Math.min(W/w,H/h,1);im.style.width=w+'px';im.style.height=h+'px';s=mn;x=(W-w*s)/2;y=(H-h*s)/2;ap();}
+function clamp(){var W=zb.clientWidth,H=zb.clientHeight,w=im.naturalWidth*s,h=im.naturalHeight*s;x=w<=W?(W-w)/2:Math.min(0,Math.max(W-w,x));y=h<=H?(H-h)/2:Math.min(0,Math.max(H-h,y));}
+function zoomAt(cx,cy,ns){ns=Math.max(mn,Math.min(ns,mn*8));x=cx-(cx-x)*ns/s;y=cy-(cy-y)*ns/s;s=ns;clamp();ap();}
+function open(src,alt){im=new Image();im.alt=alt||'';im.draggable=false;zb.innerHTML='';zb.appendChild(im);zb.style.display='block';zx.style.display='block';document.body.style.overflow='hidden';im.onload=fit;im.src=src;if(im.complete&&im.naturalWidth)fit();}
+function close(){zb.style.display='none';zx.style.display='none';zb.innerHTML='';document.body.style.overflow='';P={};}
+document.addEventListener('click',function(e){var t=e.target;if(t.tagName==='IMG'&&t.closest('main')&&zb.style.display!=='block'){e.preventDefault();open(t.currentSrc||t.src,t.alt);}});
+zx.addEventListener('click',close);
+document.addEventListener('keydown',function(e){if(e.key==='Escape')close();});
+zb.addEventListener('wheel',function(e){e.preventDefault();zoomAt(e.clientX,e.clientY,s*(e.deltaY<0?1.15:1/1.15));},{passive:false});
+zb.addEventListener('pointerdown',function(e){zb.setPointerCapture(e.pointerId);P[e.pointerId]={x:e.clientX,y:e.clientY};moved=false;var k=Object.keys(P);if(k.length===2){var a=P[k[0]],b=P[k[1]];d0=Math.hypot(a.x-b.x,a.y-b.y);s0=s;}});
+zb.addEventListener('pointermove',function(e){if(!P[e.pointerId])return;var k=Object.keys(P),o=P[e.pointerId];if(k.length===1){x+=e.clientX-o.x;y+=e.clientY-o.y;if(Math.abs(e.clientX-o.x)+Math.abs(e.clientY-o.y)>2)moved=true;P[e.pointerId]={x:e.clientX,y:e.clientY};clamp();ap();}else if(k.length===2){P[e.pointerId]={x:e.clientX,y:e.clientY};var a=P[k[0]],b=P[k[1]];moved=true;zoomAt((a.x+b.x)/2,(a.y+b.y)/2,s0*Math.hypot(a.x-b.x,a.y-b.y)/d0);}});
+function up(e){if(!P[e.pointerId])return;var wasOne=Object.keys(P).length===1;delete P[e.pointerId];if(wasOne&&!moved){var n=Date.now();if(n-last<300){zoomAt(e.clientX,e.clientY,s>mn*1.5?mn:mn*3);last=0;}else last=n;}}
+zb.addEventListener('pointerup',up);zb.addEventListener('pointercancel',function(e){delete P[e.pointerId];});
+})();
+</script>
+<script>
+(function(){var d=document.documentElement,b=document.getElementById('th');if(!b)return;
+var mq=window.matchMedia?matchMedia('(prefers-color-scheme: dark)'):null;
+function cur(){return d.getAttribute('data-theme')||(mq&&mq.matches?'dark':'light');}
+function lab(){b.textContent=cur()==='dark'?'Light':'Dark';}
+b.addEventListener('click',function(){var n=cur()==='dark'?'light':'dark';d.setAttribute('data-theme',n);try{localStorage.setItem('theme',n);}catch(e){}lab();});
+if(mq&&mq.addEventListener)mq.addEventListener('change',lab);lab();})();
+</script>
+<script>
+(function(){
+var h=document.documentElement;
+if(!/(^|\s)k(\s|$)/.test(h.className))return;
+try{
+var main=document.querySelector('main');if(!main)return;
+var G=32,W=0,PH=0,pg=0,np=1,fs=1.25,KEY='kpg:'+location.pathname,tm=null;
+function ls(k,v){try{if(v===undefined)return localStorage.getItem(k);localStorage.setItem(k,v);}catch(e){}return null;}
+var s0=parseFloat(ls('kfs'));if(s0>0.8&&s0<2.6)fs=s0;
+var kpn=main.querySelector('#kpn'),dP=kpn?kpn.getAttribute('data-prev'):'',dN=kpn?kpn.getAttribute('data-next'):'',lP=kpn?kpn.getAttribute('data-pl'):'',lN=kpn?kpn.getAttribute('data-nl'):'';
+var kp=document.createElement('div');kp.id='kp';
+while(main.firstChild)kp.appendChild(main.firstChild);
+main.appendChild(kp);
+var f=document.createElement('div');f.id='kf';
+// One bar at the top, so the whole screen below it is for reading: the site's own links (Index, Contents) first, then the page controls
+var nav='',tl=document.querySelectorAll('.top a.btn');
+for(var t=0;t<tl.length;t++){if(tl[t].id==='kt'||tl[t].getAttribute('aria-label'))continue;nav+='<a href="'+tl[t].getAttribute('href')+'">'+(tl[t].textContent||'').replace(/^\s*\u2630\s*/,'')+'</a>';}
+f.innerHTML=nav+'<button id="kfm" type="button">A&minus;</button><button id="kfp" type="button">A+</button><button id="kpv" type="button">&lsaquo; Back</button><span id="kn">1 / 1</span><button id="knx" type="button">Next &rsaquo;</button><a href="?kindle=0">Exit</a>';
+main.parentNode.insertBefore(f,main);
+h.className+=' kp';
+var kn=document.getElementById('kn'),bp=document.getElementById('kpv'),bn=document.getElementById('knx');
+function lay(keep){
+  var fr=np>1?pg/(np-1):0;
+  document.body.style.height=window.innerHeight+'px';
+  document.body.style.fontSize=fs+'em';
+  var cs=getComputedStyle(main);
+  W=Math.floor(main.clientWidth-parseFloat(cs.paddingLeft)-parseFloat(cs.paddingRight));
+  PH=Math.floor(main.clientHeight-parseFloat(cs.paddingTop)-parseFloat(cs.paddingBottom));
+  if(W<100||PH<100)return;
+  kp.style.width=W+'px';kp.style.height=PH+'px';
+  kp.style.webkitColumnWidth=W+'px';kp.style.columnWidth=W+'px';
+  kp.style.webkitColumnGap=G+'px';kp.style.columnGap=G+'px';
+  var im=kp.getElementsByTagName('img');
+  for(var i=0;i<im.length;i++)im[i].style.maxHeight=(PH-12)+'px';
+  var r0=kp.getBoundingClientRect().left,le=kp.lastElementChild,rt=le?le.getBoundingClientRect().right-r0:0;
+  var w=Math.max(kp.scrollWidth,rt);
+  np=Math.max(1,Math.ceil((w+G-4)/(W+G)));
+  pg=keep===false?pg:Math.round(fr*(np-1));
+  pg=Math.max(0,Math.min(np-1,pg));
+}
+function show(){
+  var tx='translateX('+(-pg*(W+G))+'px)';
+  kp.style.webkitTransform=tx;kp.style.transform=tx;
+  kn.textContent=(pg+1)+' / '+np;
+  bp.disabled=pg<=0&&!dP;bn.disabled=pg>=np-1&&!dN;
+  bp.innerHTML=(pg<=0&&dP)?'&lsaquo; Previous '+lP:'&lsaquo; Back';
+  bn.innerHTML=(pg>=np-1&&dN)?'Next '+lN+' &rsaquo;':'Next &rsaquo;';
+  main.scrollLeft=0;main.scrollTop=0;window.scrollTo(0,0);
+  ls(KEY,np>1?String(pg/(np-1)):'0');
+}
+function go(n){pg=Math.max(0,Math.min(np-1,n));show();}
+// At the last page Next goes on to the next chapter (or the next book); at the first page Back goes to the end of the previous one
+function leave(href,toEnd){try{var u=document.createElement('a');u.href=href;ls('kpg:'+u.pathname,toEnd?'1':'0');}catch(e){}location.href=href;}
+function nextP(){if(pg<np-1)go(pg+1);else if(dN)leave(dN,false);}
+function prevP(){if(pg>0)go(pg-1);else if(dP)leave(dP,true);}
+function sched(){clearTimeout(tm);tm=setTimeout(function(){lay(true);show();},60);}
+function toId(id){
+  var el=id&&document.getElementById(id);if(!el)return false;
+  var d=el.getBoundingClientRect().left-kp.getBoundingClientRect().left;
+  go(Math.floor((d+2)/(W+G)));return true;
+}
+function closest(n,sel){
+  var m=Element.prototype.matches||Element.prototype.webkitMatchesSelector||Element.prototype.msMatchesSelector;
+  while(n&&n.nodeType===1){if(m.call(n,sel))return n;n=n.parentNode;}
+  return null;
+}
+lay(false);
+var hid=location.hash?decodeURIComponent(location.hash.slice(1)):'';
+if(!(hid&&toId(hid))){
+  var sv=parseFloat(ls(KEY));
+  if(sv>=0&&sv<=1)pg=Math.round(sv*(np-1));
+  show();
+}
+document.addEventListener('click',function(e){
+  var n=e.target,a=closest(n,'a[href^="#"]');
+  if(a&&closest(a,'#kp')){e.preventDefault();toId(decodeURIComponent(a.getAttribute('href').slice(1)));return;}
+  if(closest(n,'a,button,summary,input,#kf,#zb,#zx,.top')||n.tagName==='IMG')return;
+  if(e.clientX/window.innerWidth<0.3)prevP();else nextP();
+});
+bp.addEventListener('click',prevP);
+bn.addEventListener('click',nextP);
+document.getElementById('kfm').addEventListener('click',function(){fs=Math.max(0.9,Math.round((fs-0.1)*10)/10);ls('kfs',String(fs));lay(true);show();});
+document.getElementById('kfp').addEventListener('click',function(){fs=Math.min(2.4,Math.round((fs+0.1)*10)/10);ls('kfs',String(fs));lay(true);show();});
+document.addEventListener('keydown',function(e){
+  var k=e.key;
+  if(k==='ArrowRight'||k==='PageDown'||k===' ')nextP();
+  else if(k==='ArrowLeft'||k==='PageUp')prevP();
+});
+main.addEventListener('scroll',function(){main.scrollLeft=0;main.scrollTop=0;});
+window.addEventListener('resize',sched);window.addEventListener('orientationchange',sched);window.addEventListener('load',sched);
+document.addEventListener('toggle',sched,true);
+kp.addEventListener('load',function(e){if(e.target&&e.target.tagName==='IMG')sched();},true);
+}catch(err){h.className=h.className.replace(/(^|\s)kp(\s|$)/,' ');}
+})();
+</script></body></html>

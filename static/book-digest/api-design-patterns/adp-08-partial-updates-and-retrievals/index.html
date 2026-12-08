@@ -1,0 +1,521 @@
+<!doctype html>
+<html lang="en-GB"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex,nofollow,noarchive,nosnippet">
+<meta name="referrer" content="no-referrer">
+<title>API Design Patterns 8: Partial Updates and Retrievals</title>
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/book-digest/style.css">
+<script>
+(function(){var d=document.documentElement,q=location.search,m=null;
+try{var th=localStorage.getItem('theme');if(th=='dark'||th=='light')d.setAttribute('data-theme',th);}catch(e){}
+try{if(/[?&]kindle=1/.test(q)){localStorage.setItem('kmode','1');document.cookie='kmode=1;path=/book-digest;max-age=31536000';}
+else if(/[?&]kindle=0/.test(q)){localStorage.setItem('kmode','0');document.cookie='kmode=0;path=/book-digest;max-age=31536000';}}catch(e){}
+try{m=localStorage.getItem('kmode');}catch(e){}
+if(m===null){var c=document.cookie.match(/(?:^|; )kmode=(\d)/);if(c)m=c[1];}
+if(/[?&]kindle=1/.test(q))m='1';else if(/[?&]kindle=0/.test(q))m='0';
+if(m==='1'||(m!=='0'&&/Kindle|Silk|KF[A-Z]{2,}|Kobo/i.test(navigator.userAgent))){d.className+=' k';d.setAttribute('data-theme','light');}})();
+</script></head><body>
+<div class="top"><a class="btn" href="/book-digest/">&#9776; Index</a><a class="btn" href="/book-digest/api-design-patterns/">Contents</a><span class="ttl">Api Design Patterns</span><span class="sp"></span><a class="btn" href="/book-digest/api-design-patterns/adp-07-standard-methods/" aria-label="Previous">&lsaquo; Prev</a><a class="btn" href="/book-digest/api-design-patterns/adp-09-custom-methods/" aria-label="Next">Next &rsaquo;</a><button class="btn" id="th" type="button" title="Switch between light and dark theme">Dark</button><a class="btn" id="kt" href="?kindle=1" title="Page-turning view for e-readers">Kindle</a></div>
+<main>
+<div id="kpn" hidden data-prev="/book-digest/api-design-patterns/adp-07-standard-methods/" data-pl="chapter" data-next="/book-digest/api-design-patterns/adp-09-custom-methods/" data-nl="chapter"></div><h1 id="api-design-patterns-8-partial-updates-and-retrievals">API Design Patterns 8: Partial Updates and Retrievals</h1>
+<p>Source: JJ Geewax, <em>API Design Patterns</em>, Manning, 2021, chapter 8. Own-words digest. Previous: <a href="/book-digest/api-design-patterns/adp-07-standard-methods/">API Design Patterns 7: Standard Methods</a>. Next: <a href="/book-digest/api-design-patterns/adp-09-custom-methods/">API Design Patterns 9: Custom Methods</a>.</p>
+<div class="callout c-abstract"><div class="callout-title">Takeaways</div><div class="callout-body">
+<ul>
+<li>A <strong>field mask</strong> (a list of field paths) lets clients <strong>retrieve</strong> only some fields (small devices, costly links, long lists) and <strong>update</strong> only some fields (no clobbering other users' or newer fields).</li>
+<li>Send it as a <strong>repeated query parameter</strong> (<code>?fieldMask=a&amp;fieldMask=b</code>), because GET has no body and a PATCH body must be the resource.</li>
+<li>Paths: <code>.</code> separates parts, <code>*</code> means all, map keys are strings, awkward parts are quoted in backticks (<code>`</code> doubled to escape).</li>
+<li><strong>Never address array items by index</strong>; <code>items.*.name</code> may read across items but not update them.</li>
+<li>Defaults: get returns <strong>everything</strong> (<code>*</code> for truly everything); update <strong>infers</strong> the mask from fields present. Unknown fields are treated as <strong>undefined</strong>, not errors.</li>
+</ul>
+</div></div>
+<h2 id="8-1-motivation">8.1 Motivation</h2>
+<ul>
+<li>So far resources were atomic: all or nothing. That blocks two useful things.</li>
+</ul>
+<h3 id="8-1-1-partial-retrieval">8.1.1 Partial retrieval</h3>
+<ul>
+<li>Large resources (hundreds of fields), tiny IoT devices, slow or expensive connections all benefit from controlling how much comes back.</li>
+<li>One extra field is small, but multiplied across a long list over time it becomes large.</li>
+</ul>
+<h3 id="8-1-2-partial-update">8.1.2 Partial update</h3>
+<ul>
+<li><strong>Consistency</strong>: with only replace, you overwrite every field, risking data loss.</li>
+</ul>
+<p><img src="/book-digest/api-design-patterns/img/adp-08-lost-update.svg" alt="Table 8.1: two replaces, one lost update" loading="lazy" /></p>
+<ul>
+<li>
+<p>Two users each fetch chat room 1. User 1 changes the title, user 2 changes the description, and both call replace.</p>
+</li>
+<li>
+<p>Without consistency checks only the last replace counts, and user 1's title is lost, though the two edits touched different fields. With checks, the second replace fails and must retry.</p>
+</li>
+<li>
+<p><strong>API evolution</strong></p>
+<ul>
+<li>(chapter 24): new fields are added in backward-compatible versions</li>
+<li>An old client that does not know <code>description</code> fetches the room (it sees no description), changes the title and replaces it, which wipes the description a newer client had set (listing 8.1).</li>
+</ul>
+</li>
+<li>
+<p>Replace is doing exactly its job (make the resource match the request). Partial updates let consumers state a narrower intent.</p>
+</li>
+</ul>
+<h2 id="8-2-overview">8.2 Overview</h2>
+<ul>
+<li>A <strong>field mask</strong> is a collection of strings naming the fields of interest.</li>
+</ul>
+<p><img src="/book-digest/api-design-patterns/img/adp-08-field-mask-overview.svg" alt="Figures 8.1 to 8.3: field masks for retrieval, update and inference" loading="lazy" /></p>
+<ul>
+<li>Figure 8.1: on retrieval, return only the listed fields.</li>
+<li>Figure 8.2: on update, change only the listed fields (replace changes everything).</li>
+<li>Figure 8.3: if a PATCH has no mask, <strong>infer</strong> it from the attributes present in the JSON body. Harder with dynamic structures, but usually gives the expected result.</li>
+</ul>
+<h2 id="8-3-implementation">8.3 Implementation</h2>
+<h3 id="8-3-1-transport">8.3.1 Transport</h3>
+<ul>
+<li>
+<p>Constraints:</p>
+<ul>
+<li>GET has no body (many servers strip one).</li>
+<li>A PATCH body must be the resource itself; wrapping resource and mask together breaks standard update.</li>
+</ul>
+</li>
+<li>
+<p>Wrapping the resource and the mask together in one PATCH body (listing 8.2) is the wrong way.</p>
+</li>
+<li>
+<p>Options left are <strong>headers</strong> or <strong>query parameters</strong>; query parameters are more accessible (editable in a browser), so use them.</p>
+</li>
+<li>
+<p>Repeated query parameters have no specification, and servers differ:</p>
+</li>
+</ul>
+<table>
+<thead>
+<tr>
+<th>System</th>
+<th>Expected format</th>
+<th>Notes</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>PHP</td>
+<td><code>?fieldMask[]=a&amp;fieldMask[]=b</code></td>
+<td></td>
+</tr>
+<tr>
+<td>Flask (Python)</td>
+<td><code>?fieldMask=a&amp;fieldMask=b</code></td>
+<td><code>request.args.to_dict(flat=False)</code></td>
+</tr>
+<tr>
+<td>Spring (Java)</td>
+<td><code>?fieldMask=a&amp;fieldMask=b</code></td>
+<td>also <code>?fieldMask=a,b</code></td>
+</tr>
+<tr>
+<td>Express (Node.js)</td>
+<td><code>?fieldMask=a&amp;fieldMask=b</code></td>
+<td></td>
+</tr>
+</tbody>
+</table>
+<ul>
+<li>Use the common repeated form <code>?fieldMask=title&amp;fieldMask=description</code>; comma lists cause trouble with maps and nested paths.</li>
+</ul>
+<pre class="hl"><code><span class="c1">// Field masks on get and update requests (sketch after listing 8.3)</span>
+<span class="kr">type</span><span class="w"> </span><span class="nx">FieldMask</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="kt">string</span><span class="p">[];</span>
+
+<span class="kd">interface</span><span class="w"> </span><span class="nx">GetChatRoomRequest</span>
+<span class="p">{</span>
+<span class="w">  </span><span class="nx">id</span><span class="o">:</span><span class="w"> </span><span class="kt">string</span><span class="p">;</span>
+<span class="w">  </span><span class="nx">fieldMask</span><span class="o">:</span><span class="w"> </span><span class="kt">FieldMask</span><span class="p">;</span>
+<span class="p">}</span>
+
+<span class="kd">interface</span><span class="w"> </span><span class="nx">UpdateChatRoomRequest</span>
+<span class="p">{</span>
+<span class="w">  </span><span class="nx">resource</span><span class="o">:</span><span class="w"> </span><span class="kt">ChatRoom</span><span class="p">;</span>
+<span class="w">  </span><span class="nx">fieldMask</span><span class="o">:</span><span class="w"> </span><span class="kt">FieldMask</span><span class="p">;</span>
+<span class="p">}</span>
+</code></pre>
+<h3 id="8-3-2-maps-and-nested-interfaces">8.3.2 Maps and nested interfaces</h3>
+<ul>
+<li>
+<p>Five rules for field paths:</p>
+<ol>
+<li>Separate parts with a dot (<code>.</code>).</li>
+<li>An asterisk (<code>*</code>) means all fields of a nested message.</li>
+<li>Map keys are always strings.</li>
+<li>Quote any part that is not a plain unquoted string literal with backticks (<code>`</code>).</li>
+<li>Escape a literal backtick by doubling it (<code>``</code>).</li>
+</ol>
+</li>
+<li>
+<p>Listing 8.4 adds a nested <code>loggingConfig</code> (with <code>maxSizeMb</code> and <code>maxMessageCount</code>) and a dynamic <code>settings</code> map to <code>ChatRoom</code>.</p>
+</li>
+</ul>
+<p><img src="/book-digest/api-design-patterns/img/adp-08-mask-paths.svg" alt="Table 8.3: field mask paths" loading="lazy" /></p>
+<table>
+<thead>
+<tr>
+<th>Field in the resource</th>
+<th>Field mask entry</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>the whole resource</td>
+<td><code>*</code></td>
+</tr>
+<tr>
+<td><code>id</code>, <code>title</code>, <code>description</code></td>
+<td><code>id</code>, <code>title</code>, <code>description</code></td>
+</tr>
+<tr>
+<td>all of <code>loggingConfig</code></td>
+<td><code>loggingConfig.*</code></td>
+</tr>
+<tr>
+<td><code>loggingConfig.maxSizeMb</code></td>
+<td><code>loggingConfig.maxSizeMb</code></td>
+</tr>
+<tr>
+<td>all of <code>settings</code></td>
+<td><code>settings.*</code></td>
+</tr>
+<tr>
+<td>key <code>&quot;1234&quot;</code></td>
+<td><code>settings.`1234` </code> (could be read as a number)</td>
+</tr>
+<tr>
+<td>key <code>&quot;`hello`&quot;</code></td>
+<td><code>settings.```hello``` </code></td>
+</tr>
+<tr>
+<td>key <code>&quot;*&quot;</code></td>
+<td><code>settings.`*` </code></td>
+</tr>
+<tr>
+<td>key <code>&quot;test.value&quot;</code></td>
+<td><code>settings.`test.value` </code> (the dot is part of the key)</td>
+</tr>
+<tr>
+<td>nested <code>test</code> object</td>
+<td><code>settings.test.*</code>, <code>settings.test.value</code></td>
+</tr>
+</tbody>
+</table>
+<h3 id="8-3-3-repeated-fields">8.3.3 Repeated fields</h3>
+<ul>
+<li>
+<p><strong>Do not</strong> support index addressing (<code>items[0]</code>) in a web API, because it implies:</p>
+<ul>
+<li>the index is a <strong>stable identifier</strong>, when inserts or replacement change it</li>
+<li>a <strong>stable order</strong> must be maintained forever: a burden with little benefit.</li>
+</ul>
+</li>
+<li>
+<p>If you need item addressing, use a <strong>map</strong> (stable local keys) or a <strong>sub-collection</strong> of resources (global IDs).</p>
+</li>
+<li>
+<p>What does work: <code>*</code> as a for-each when <strong>reading</strong>.</p>
+</li>
+<li>
+<p>With <code>administrators: User[]</code> on <code>ChatRoom</code> (listing 8.5):</p>
+</li>
+<li>
+<p><code>administrators.*.name</code> returns each admin's name; <code>administrators</code> returns them all.</p>
+</li>
+<li>
+<p>It <strong>cannot update</strong> items, for the same reason as indexes: which item gets which value is not guaranteed.</p>
+</li>
+<li>
+<p>A PATCH with <code>?fieldMask=administrators.*.name</code> and a body listing new names per position (listing 8.6) is the bad example.</p>
+</li>
+<li>
+<p>Repeated fields are updated by <strong>full replacement</strong> of the field.</p>
+</li>
+</ul>
+<h3 id="8-3-4-default-values">8.3.4 Default values</h3>
+<ul>
+<li>An empty mask means &quot;do the right thing&quot; (chapter 5).</li>
+<li><strong>Get</strong>: default is <strong>all fields</strong>, so a get with partial-retrieval support behaves like one without it.
+<ul>
+<li>Exception:
+<ul>
+<li>fields that would badly hurt the experience (exceptionally large, or minutes to compute) may be left out of the default</li>
+<li>their documentation <strong>must</strong> say so, or users find out by trial and error.</li>
+</ul>
+</li>
+</ul>
+</li>
+<li>To ask for literally everything (including excluded fields and fields newer than your client), use the sentinel <code>&quot;*&quot;</code>; if present, return all fields whatever else is listed.</li>
+<li><strong>Update</strong>: &quot;all fields&quot; would turn update into replace, so infer the mask instead.</li>
+</ul>
+<p><img src="/book-digest/api-design-patterns/img/adp-08-defaults.svg" alt="Defaults and edge cases" loading="lazy" /></p>
+<h3 id="8-3-5-implicit-field-masks">8.3.5 Implicit field masks</h3>
+<ul>
+<li>
+<p>PATCH conventionally means &quot;update with what is in the body&quot;, so walk the body and record the path of every field that has a value (anything not <code>undefined</code>).</p>
+</li>
+<li>
+<p>Listing 8.7's <code>inferFieldMask</code> recurses into nested objects, prefixing each child path with its parent key (<code>loggingConfig.maxSizeMb</code>), and records a leaf whenever its value is not <code>undefined</code>.</p>
+</li>
+<li>
+<p>Probably the main way users benefit from field masks: <code>PATCH /chatRooms/1 { &quot;description&quot;: &quot;New description&quot; }</code> gives <code>[&quot;description&quot;]</code>.</p>
+</li>
+<li>
+<p><strong><code>null</code> is not missing</strong>: <code>{ &quot;description&quot;: null }</code> also gives <code>[&quot;description&quot;]</code> and sets the field to an explicit null.</p>
+</li>
+</ul>
+<h3 id="8-3-6-updating-dynamic-data-structures">8.3.6 Updating dynamic data structures</h3>
+<ul>
+<li>Static fields have two states (value, null); map keys have a third, <strong>absent</strong> (<code>undefined</code> in JavaScript).</li>
+<li>With <code>settings = { &quot;test&quot;: &quot;value&quot; }</code>:
+<ul>
+<li>change it: <code>PATCH /chatRooms/1 { &quot;settings&quot;: { &quot;test&quot;: &quot;new value&quot; } }</code></li>
+<li>set null: <code>PATCH /chatRooms/1 { &quot;settings&quot;: { &quot;test&quot;: null } }</code></li>
+<li>remove the key? JSON has no <code>undefined</code>, and most languages have no &quot;missing&quot; sentinel.</li>
+</ul>
+</li>
+<li>Rejected options:
+<ul>
+<li>a special &quot;undefined&quot; symbol: error-prone, and it clashes with JSON values or breaks the specification</li>
+<li>replacing the whole map: works for one field (with freshness checks), but becomes replace for fully dynamic resources.</li>
+</ul>
+</li>
+<li>The answer: an <strong>explicit mask naming the field, with the field absent from the body</strong>.</li>
+</ul>
+<pre class="hl"><code><span class="nf">PATCH</span> <span class="nn">/chatRooms/1?fieldMask=settings.test</span> <span class="kr">HTTP</span><span class="o">/</span><span class="m">1.1</span>
+<span class="na">Content-Type</span><span class="o">:</span> <span class="l">application/json</span>
+
+<span class="p">{}</span>
+</code></pre>
+<p><img src="/book-digest/api-design-patterns/img/adp-08-dynamic-remove.svg" alt="Removing a map key" loading="lazy" /></p>
+<ul>
+<li>The update assigns <code>resource[&quot;settings&quot;][&quot;test&quot;] = input[&quot;settings&quot;][&quot;test&quot;]</code>, which is <code>undefined</code>, so the key is removed.</li>
+<li>In other languages check for presence and delete explicitly: Python's <code>input.get('settings', {}).get('test')</code> gives <code>None</code>, and setting <code>None</code> is not removing the key.</li>
+</ul>
+<h3 id="8-3-7-invalid-fields">8.3.7 Invalid fields</h3>
+<ul>
+<li>Do not reject masks naming fields that do not exist: fields are added and removed across versions (chapter 24), so a client may name one that existed before.</li>
+<li>Treat every structure as dynamic: a missing field is <code>undefined</code>, both when updating and when retrieving.</li>
+</ul>
+<h3 id="8-3-8-final-api-definition">8.3.8 Final API definition</h3>
+<ul>
+<li>Listing 8.9 combines <code>GetChatRoom</code> (<code>GET /{id=chatRooms/*}</code>) and <code>UpdateChatRoom</code> (<code>PATCH /{resource.id=chatRooms/*}</code>), each request carrying <code>fieldMask: FieldMask</code> where <code>FieldMask = string[]</code>.</li>
+</ul>
+<h2 id="8-4-trade-offs">8.4 Trade-offs</h2>
+<ul>
+<li>The goal is narrow: less unnecessary data and fine-grained modification. Field masks are <strong>not</strong> an SQL-like query tool for resources holding too much data.</li>
+<li>For retrieving related data across resources, <strong>GraphQL</strong> fits far better (joins plus mask-like field selection); not covered in the book.</li>
+</ul>
+<h3 id="8-4-1-universal-support">8.4.1 Universal support</h3>
+<ul>
+<li><strong>Partial update is mandatory</strong> for standard update (otherwise it is replace), even for small resources, because it is about concurrency, not size.</li>
+<li><strong>Partial retrieval is optional</strong>, since not every API has large resources; but if offered, offer it <strong>on every resource</strong>, for consistency.</li>
+</ul>
+<h3 id="8-4-2-alternative-implementations">8.4.2 Alternative implementations</h3>
+<table>
+<thead>
+<tr>
+<th>Option</th>
+<th>How it works</th>
+<th>Caveats</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Field masks (this chapter)</td>
+<td>List the exact fields to read or write</td>
+<td>Simple, precise</td>
+</tr>
+<tr>
+<td>JSON Patch, RFC 6902</td>
+<td>Sequence of operations applied in order (like operational transforms): copy between fields, index into arrays, <code>test</code> to assert an item</td>
+<td>More power and detail</td>
+</tr>
+<tr>
+<td>JSON Merge Patch, RFC 7396</td>
+<td>Implicit mask from the body only</td>
+<td>Cannot tell set-null from remove; recursive for objects but not arrays</td>
+</tr>
+</tbody>
+</table>
+<h2 id="8-5-exercises">8.5 Exercises</h2>
+<ol>
+<li>If a <code>ChatRoom</code> holds many administrators in an array, what is lost? What alternatives exist?</li>
+<li>How do you remove one attribute from a dynamic structure?</li>
+<li>How do you say which fields you want in a partial retrieval?</li>
+<li>How do you retrieve (or update) all fields without listing them?</li>
+<li>What mask updates the key <code>&quot;`hello.world`&quot;</code> in a map called <code>settings</code>?</li>
+</ol>
+<h2 id="summary-points">Summary points</h2>
+<ul>
+<li>Partial retrieval matters for large resources and constrained clients.</li>
+<li>Partial updates allow fine-grained changes without conflicts.</li>
+<li>Field masks address fields, nested fields and map keys.</li>
+<li>No addressing of array items by position.</li>
+<li>Defaults: everything for retrieval; an implicit mask for update.</li>
+<li>Invalid fields are treated as existing with value undefined.</li>
+</ul>
+<details class="callout c-note"><summary>Terms to carry forward</summary><div class="callout-body">
+<ul>
+<li><strong>Field mask</strong>: list of field paths to read or write.</li>
+<li><strong>Implicit field mask</strong>: inferred from which fields a PATCH body contains.</li>
+<li><strong>Sentinel <code>*</code></strong>: all fields, or for-each over a repeated field when reading.</li>
+<li><strong>JSON Patch / JSON Merge Patch</strong>: RFC 6902 operations / RFC 7396 merge documents.</li>
+<li><strong>GraphQL</strong>: a query language for joining and selecting related data.</li>
+</ul>
+</div></details>
+<h2 id="q-a">Q&amp;A</h2>
+<h2 id="source">Source</h2>
+<ul>
+<li>JJ Geewax, <em>API Design Patterns</em> (Manning, 2021), chapter 8
+<ul>
+<li>read at <code>https://learning.oreilly.com/library/view/api-design-patterns/9781617295850/Text/08.htm</code> through the user's O'Reilly login.</li>
+</ul>
+</li>
+<li>Figures 8.1 to 8.3 redrawn; tables and listings summarised in condensed form.</li>
+<li>JSON Patch, RFC 6902 — <a href="https://tools.ietf.org/html/rfc6902" target="_blank" rel="noopener noreferrer">https://tools.ietf.org/html/rfc6902</a></li>
+<li>JSON Merge Patch, RFC 7396 — <a href="https://tools.ietf.org/html/rfc7396" target="_blank" rel="noopener noreferrer">https://tools.ietf.org/html/rfc7396</a></li>
+</ul>
+<h2 id="related">Related</h2>
+<ul>
+<li><a href="/book-digest/api-design-patterns/adp-05-data-types-and-defaults/">API Design Patterns 5: Data Types and Defaults</a></li>
+<li><a href="/book-digest/api-design-patterns/adp-07-standard-methods/">API Design Patterns 7: Standard Methods</a></li>
+<li><a href="/book-digest/api-design-patterns/adp-24-versioning-and-compatibility/">API Design Patterns 24: Versioning and Compatibility</a></li>
+<li><a href="/book-digest/api-design-patterns/adp-28-resource-revisions/">API Design Patterns 28: Resource Revisions</a></li>
+</ul>
+<nav class="pager"><a href="/book-digest/api-design-patterns/adp-07-standard-methods/">&larr; API Design Patterns 7: Standard Methods</a><a href="/book-digest/api-design-patterns/">Contents</a><a href="/book-digest/api-design-patterns/adp-09-custom-methods/">API Design Patterns 9: Custom Methods &rarr;</a></nav></main>
+<style>
+main img{cursor:zoom-in}
+#zb{position:fixed;inset:0;background:rgba(0,0,0,.92);z-index:9999;display:none;touch-action:none;overflow:hidden}
+#zb img{position:absolute;left:0;top:0;transform-origin:0 0;max-width:none;background:#fff;border-radius:6px;user-select:none;-webkit-user-drag:none;cursor:grab}
+#zx{position:fixed;top:10px;right:12px;z-index:10000;display:none;font:600 15px system-ui;color:#fff;background:rgba(255,255,255,.18);border:0;border-radius:20px;padding:8px 14px}
+</style>
+<div id="zb"></div><button id="zx" aria-label="Close">Close</button>
+<script>
+(function(){
+var zb=document.getElementById('zb'),zx=document.getElementById('zx'),im=null,s=1,x=0,y=0,mn=1,P={},d0=0,s0=1,last=0,moved=false;
+function ap(){im.style.transform='translate('+x+'px,'+y+'px) scale('+s+')';}
+function fit(){var W=zb.clientWidth,H=zb.clientHeight,w=im.naturalWidth||W,h=im.naturalHeight||H;mn=Math.min(W/w,H/h,1);im.style.width=w+'px';im.style.height=h+'px';s=mn;x=(W-w*s)/2;y=(H-h*s)/2;ap();}
+function clamp(){var W=zb.clientWidth,H=zb.clientHeight,w=im.naturalWidth*s,h=im.naturalHeight*s;x=w<=W?(W-w)/2:Math.min(0,Math.max(W-w,x));y=h<=H?(H-h)/2:Math.min(0,Math.max(H-h,y));}
+function zoomAt(cx,cy,ns){ns=Math.max(mn,Math.min(ns,mn*8));x=cx-(cx-x)*ns/s;y=cy-(cy-y)*ns/s;s=ns;clamp();ap();}
+function open(src,alt){im=new Image();im.alt=alt||'';im.draggable=false;zb.innerHTML='';zb.appendChild(im);zb.style.display='block';zx.style.display='block';document.body.style.overflow='hidden';im.onload=fit;im.src=src;if(im.complete&&im.naturalWidth)fit();}
+function close(){zb.style.display='none';zx.style.display='none';zb.innerHTML='';document.body.style.overflow='';P={};}
+document.addEventListener('click',function(e){var t=e.target;if(t.tagName==='IMG'&&t.closest('main')&&zb.style.display!=='block'){e.preventDefault();open(t.currentSrc||t.src,t.alt);}});
+zx.addEventListener('click',close);
+document.addEventListener('keydown',function(e){if(e.key==='Escape')close();});
+zb.addEventListener('wheel',function(e){e.preventDefault();zoomAt(e.clientX,e.clientY,s*(e.deltaY<0?1.15:1/1.15));},{passive:false});
+zb.addEventListener('pointerdown',function(e){zb.setPointerCapture(e.pointerId);P[e.pointerId]={x:e.clientX,y:e.clientY};moved=false;var k=Object.keys(P);if(k.length===2){var a=P[k[0]],b=P[k[1]];d0=Math.hypot(a.x-b.x,a.y-b.y);s0=s;}});
+zb.addEventListener('pointermove',function(e){if(!P[e.pointerId])return;var k=Object.keys(P),o=P[e.pointerId];if(k.length===1){x+=e.clientX-o.x;y+=e.clientY-o.y;if(Math.abs(e.clientX-o.x)+Math.abs(e.clientY-o.y)>2)moved=true;P[e.pointerId]={x:e.clientX,y:e.clientY};clamp();ap();}else if(k.length===2){P[e.pointerId]={x:e.clientX,y:e.clientY};var a=P[k[0]],b=P[k[1]];moved=true;zoomAt((a.x+b.x)/2,(a.y+b.y)/2,s0*Math.hypot(a.x-b.x,a.y-b.y)/d0);}});
+function up(e){if(!P[e.pointerId])return;var wasOne=Object.keys(P).length===1;delete P[e.pointerId];if(wasOne&&!moved){var n=Date.now();if(n-last<300){zoomAt(e.clientX,e.clientY,s>mn*1.5?mn:mn*3);last=0;}else last=n;}}
+zb.addEventListener('pointerup',up);zb.addEventListener('pointercancel',function(e){delete P[e.pointerId];});
+})();
+</script>
+<script>
+(function(){var d=document.documentElement,b=document.getElementById('th');if(!b)return;
+var mq=window.matchMedia?matchMedia('(prefers-color-scheme: dark)'):null;
+function cur(){return d.getAttribute('data-theme')||(mq&&mq.matches?'dark':'light');}
+function lab(){b.textContent=cur()==='dark'?'Light':'Dark';}
+b.addEventListener('click',function(){var n=cur()==='dark'?'light':'dark';d.setAttribute('data-theme',n);try{localStorage.setItem('theme',n);}catch(e){}lab();});
+if(mq&&mq.addEventListener)mq.addEventListener('change',lab);lab();})();
+</script>
+<script>
+(function(){
+var h=document.documentElement;
+if(!/(^|\s)k(\s|$)/.test(h.className))return;
+try{
+var main=document.querySelector('main');if(!main)return;
+var G=32,W=0,PH=0,pg=0,np=1,fs=1.25,KEY='kpg:'+location.pathname,tm=null;
+function ls(k,v){try{if(v===undefined)return localStorage.getItem(k);localStorage.setItem(k,v);}catch(e){}return null;}
+var s0=parseFloat(ls('kfs'));if(s0>0.8&&s0<2.6)fs=s0;
+var kpn=main.querySelector('#kpn'),dP=kpn?kpn.getAttribute('data-prev'):'',dN=kpn?kpn.getAttribute('data-next'):'',lP=kpn?kpn.getAttribute('data-pl'):'',lN=kpn?kpn.getAttribute('data-nl'):'';
+var kp=document.createElement('div');kp.id='kp';
+while(main.firstChild)kp.appendChild(main.firstChild);
+main.appendChild(kp);
+var f=document.createElement('div');f.id='kf';
+// One bar at the top, so the whole screen below it is for reading: the site's own links (Index, Contents) first, then the page controls
+var nav='',tl=document.querySelectorAll('.top a.btn');
+for(var t=0;t<tl.length;t++){if(tl[t].id==='kt'||tl[t].getAttribute('aria-label'))continue;nav+='<a href="'+tl[t].getAttribute('href')+'">'+(tl[t].textContent||'').replace(/^\s*\u2630\s*/,'')+'</a>';}
+f.innerHTML=nav+'<button id="kfm" type="button">A&minus;</button><button id="kfp" type="button">A+</button><button id="kpv" type="button">&lsaquo; Back</button><span id="kn">1 / 1</span><button id="knx" type="button">Next &rsaquo;</button><a href="?kindle=0">Exit</a>';
+main.parentNode.insertBefore(f,main);
+h.className+=' kp';
+var kn=document.getElementById('kn'),bp=document.getElementById('kpv'),bn=document.getElementById('knx');
+function lay(keep){
+  var fr=np>1?pg/(np-1):0;
+  document.body.style.height=window.innerHeight+'px';
+  document.body.style.fontSize=fs+'em';
+  var cs=getComputedStyle(main);
+  W=Math.floor(main.clientWidth-parseFloat(cs.paddingLeft)-parseFloat(cs.paddingRight));
+  PH=Math.floor(main.clientHeight-parseFloat(cs.paddingTop)-parseFloat(cs.paddingBottom));
+  if(W<100||PH<100)return;
+  kp.style.width=W+'px';kp.style.height=PH+'px';
+  kp.style.webkitColumnWidth=W+'px';kp.style.columnWidth=W+'px';
+  kp.style.webkitColumnGap=G+'px';kp.style.columnGap=G+'px';
+  var im=kp.getElementsByTagName('img');
+  for(var i=0;i<im.length;i++)im[i].style.maxHeight=(PH-12)+'px';
+  var r0=kp.getBoundingClientRect().left,le=kp.lastElementChild,rt=le?le.getBoundingClientRect().right-r0:0;
+  var w=Math.max(kp.scrollWidth,rt);
+  np=Math.max(1,Math.ceil((w+G-4)/(W+G)));
+  pg=keep===false?pg:Math.round(fr*(np-1));
+  pg=Math.max(0,Math.min(np-1,pg));
+}
+function show(){
+  var tx='translateX('+(-pg*(W+G))+'px)';
+  kp.style.webkitTransform=tx;kp.style.transform=tx;
+  kn.textContent=(pg+1)+' / '+np;
+  bp.disabled=pg<=0&&!dP;bn.disabled=pg>=np-1&&!dN;
+  bp.innerHTML=(pg<=0&&dP)?'&lsaquo; Previous '+lP:'&lsaquo; Back';
+  bn.innerHTML=(pg>=np-1&&dN)?'Next '+lN+' &rsaquo;':'Next &rsaquo;';
+  main.scrollLeft=0;main.scrollTop=0;window.scrollTo(0,0);
+  ls(KEY,np>1?String(pg/(np-1)):'0');
+}
+function go(n){pg=Math.max(0,Math.min(np-1,n));show();}
+// At the last page Next goes on to the next chapter (or the next book); at the first page Back goes to the end of the previous one
+function leave(href,toEnd){try{var u=document.createElement('a');u.href=href;ls('kpg:'+u.pathname,toEnd?'1':'0');}catch(e){}location.href=href;}
+function nextP(){if(pg<np-1)go(pg+1);else if(dN)leave(dN,false);}
+function prevP(){if(pg>0)go(pg-1);else if(dP)leave(dP,true);}
+function sched(){clearTimeout(tm);tm=setTimeout(function(){lay(true);show();},60);}
+function toId(id){
+  var el=id&&document.getElementById(id);if(!el)return false;
+  var d=el.getBoundingClientRect().left-kp.getBoundingClientRect().left;
+  go(Math.floor((d+2)/(W+G)));return true;
+}
+function closest(n,sel){
+  var m=Element.prototype.matches||Element.prototype.webkitMatchesSelector||Element.prototype.msMatchesSelector;
+  while(n&&n.nodeType===1){if(m.call(n,sel))return n;n=n.parentNode;}
+  return null;
+}
+lay(false);
+var hid=location.hash?decodeURIComponent(location.hash.slice(1)):'';
+if(!(hid&&toId(hid))){
+  var sv=parseFloat(ls(KEY));
+  if(sv>=0&&sv<=1)pg=Math.round(sv*(np-1));
+  show();
+}
+document.addEventListener('click',function(e){
+  var n=e.target,a=closest(n,'a[href^="#"]');
+  if(a&&closest(a,'#kp')){e.preventDefault();toId(decodeURIComponent(a.getAttribute('href').slice(1)));return;}
+  if(closest(n,'a,button,summary,input,#kf,#zb,#zx,.top')||n.tagName==='IMG')return;
+  if(e.clientX/window.innerWidth<0.3)prevP();else nextP();
+});
+bp.addEventListener('click',prevP);
+bn.addEventListener('click',nextP);
+document.getElementById('kfm').addEventListener('click',function(){fs=Math.max(0.9,Math.round((fs-0.1)*10)/10);ls('kfs',String(fs));lay(true);show();});
+document.getElementById('kfp').addEventListener('click',function(){fs=Math.min(2.4,Math.round((fs+0.1)*10)/10);ls('kfs',String(fs));lay(true);show();});
+document.addEventListener('keydown',function(e){
+  var k=e.key;
+  if(k==='ArrowRight'||k==='PageDown'||k===' ')nextP();
+  else if(k==='ArrowLeft'||k==='PageUp')prevP();
+});
+main.addEventListener('scroll',function(){main.scrollLeft=0;main.scrollTop=0;});
+window.addEventListener('resize',sched);window.addEventListener('orientationchange',sched);window.addEventListener('load',sched);
+document.addEventListener('toggle',sched,true);
+kp.addEventListener('load',function(e){if(e.target&&e.target.tagName==='IMG')sched();},true);
+}catch(err){h.className=h.className.replace(/(^|\s)kp(\s|$)/,' ');}
+})();
+</script></body></html>

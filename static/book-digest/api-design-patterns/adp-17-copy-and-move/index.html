@@ -1,0 +1,373 @@
+<!doctype html>
+<html lang="en-GB"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex,nofollow,noarchive,nosnippet">
+<meta name="referrer" content="no-referrer">
+<title>API Design Patterns 17: Copy and Move</title>
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/book-digest/style.css">
+<script>
+(function(){var d=document.documentElement,q=location.search,m=null;
+try{var th=localStorage.getItem('theme');if(th=='dark'||th=='light')d.setAttribute('data-theme',th);}catch(e){}
+try{if(/[?&]kindle=1/.test(q)){localStorage.setItem('kmode','1');document.cookie='kmode=1;path=/book-digest;max-age=31536000';}
+else if(/[?&]kindle=0/.test(q)){localStorage.setItem('kmode','0');document.cookie='kmode=0;path=/book-digest;max-age=31536000';}}catch(e){}
+try{m=localStorage.getItem('kmode');}catch(e){}
+if(m===null){var c=document.cookie.match(/(?:^|; )kmode=(\d)/);if(c)m=c[1];}
+if(/[?&]kindle=1/.test(q))m='1';else if(/[?&]kindle=0/.test(q))m='0';
+if(m==='1'||(m!=='0'&&/Kindle|Silk|KF[A-Z]{2,}|Kobo/i.test(navigator.userAgent))){d.className+=' k';d.setAttribute('data-theme','light');}})();
+</script></head><body>
+<div class="top"><a class="btn" href="/book-digest/">&#9776; Index</a><a class="btn" href="/book-digest/api-design-patterns/">Contents</a><span class="ttl">Api Design Patterns</span><span class="sp"></span><a class="btn" href="/book-digest/api-design-patterns/adp-16-polymorphism/" aria-label="Previous">&lsaquo; Prev</a><a class="btn" href="/book-digest/api-design-patterns/adp-18-batch-operations/" aria-label="Next">Next &rsaquo;</a><button class="btn" id="th" type="button" title="Switch between light and dark theme">Dark</button><a class="btn" id="kt" href="?kindle=1" title="Page-turning view for e-readers">Kindle</a></div>
+<main>
+<div id="kpn" hidden data-prev="/book-digest/api-design-patterns/adp-16-polymorphism/" data-pl="chapter" data-next="/book-digest/api-design-patterns/adp-18-batch-operations/" data-nl="chapter"></div><h1 id="api-design-patterns-17-copy-and-move">API Design Patterns 17: Copy and Move</h1>
+<p>Source: JJ Geewax, <em>API Design Patterns</em>, Manning, 2021, chapter 17 (opening Part 5). Own-words digest. Previous: <a href="/book-digest/api-design-patterns/adp-16-polymorphism/">API Design Patterns 16: Polymorphism</a>. Next: <a href="/book-digest/api-design-patterns/adp-18-batch-operations/">API Design Patterns 18: Batch Operations</a>.</p>
+<div class="callout c-abstract"><div class="callout-title">Takeaways</div><div class="callout-body">
+<ul>
+<li>Part 5 covers operations over <strong>many resources</strong>: copy and move (17), batches (18), criteria-based deletion (19), anonymous writes (20), pagination (21), filtering (22), import and export (23).</li>
+<li>Duplicating and relocating resources use custom methods, <code>POST /{id=...}:copy</code> and <code>:move</code>, each returning the new resource.</li>
+<li>Copy picks its identifier like <strong>create</strong> does. Move takes a single <code>destinationId</code> and makes sense only for re-parenting or, with user-chosen IDs, renaming.</li>
+<li><strong>Children</strong> always go with the parent. On a move, <strong>references</strong> to every moved resource must be updated; on a copy, whether related resources follow is a per-type design decision. External links are best effort.</li>
+<li>External bytes are copied <strong>on write</strong>; a conflict with the new parent's <strong>inherited rules</strong> rejects the whole operation. Run it over a <strong>snapshot or transaction</strong>. Copy is often valuable; move often signals a poor layout.</li>
+</ul>
+</div></div>
+<h2 id="part-5-introduction">Part 5 introduction</h2>
+<ul>
+<li>Earlier patterns handled one or two resources at a time; Part 5 is about larger collections.</li>
+<li>Chapter map:
+<ul>
+<li>17 and 23: copying, moving, importing and exporting across collections</li>
+<li>18: batches of standard methods</li>
+<li>19: deleting by filter (filters come in 22) instead of by ID</li>
+<li>20: data written for aggregate use, not individual addressing</li>
+<li>21: pagination for large result sets.</li>
+</ul>
+</li>
+</ul>
+<h2 id="17-1-motivation">17.1 Motivation</h2>
+<ul>
+<li>In an ideal world, hierarchies are designed perfectly and nobody puts a resource in the wrong place, so nothing is ever renamed or relocated (the stance of chapter 6, section 6.3.6).</li>
+<li>In practice, users need to <strong>move</strong> a resource to another parent, <strong>rename</strong> it, or <strong>duplicate</strong> it. Each raises many questions.</li>
+</ul>
+<h2 id="17-2-overview">17.2 Overview</h2>
+<ul>
+<li>The standard update method cannot change an identifier, so use custom methods: <code>MoveMessage</code> on <code>POST /{id=chatRooms/*/messages/*}:move</code> and <code>CopyChatRoom</code> on <code>POST /{id=chatRooms/*}:copy</code>
+<ul>
+<li>Both return the resulting resource.</li>
+</ul>
+</li>
+<li>The open questions:
+<ul>
+<li>Who chooses the new ID? Does moving within a parent differ from moving across parents?</li>
+<li>Do messages, and their large attachments, come along when a chat room is copied?</li>
+<li>How do you stop others changing data mid-operation, and what about old IDs and inherited access policies?</li>
+</ul>
+</li>
+</ul>
+<h2 id="17-3-implementation">17.3 Implementation</h2>
+<h3 id="17-3-1-identifiers">17.3.1 Identifiers</h3>
+<ul>
+<li>Chapter 6 prefers service-chosen IDs. Copy is like create-a-lookalike, and move is like create, then delete the original.</li>
+<li>Intent decides what is convenient:
+<ul>
+<li><strong>renaming</strong> in place needs a chosen ID, such as <code>databases/database-prod</code> to <code>databases/database-prod-old</code></li>
+<li><strong>relocating</strong> wants the same ID under a new parent, such as <code>chatRooms/1234/messages/abcd</code> to <code>chatRooms/5678/messages/abcd</code>.</li>
+</ul>
+</li>
+</ul>
+<p><img src="/book-digest/api-design-patterns/img/adp-17-identifiers.svg" alt="Choosing the new identifier" loading="lazy" /></p>
+<ul>
+<li><strong>Copying</strong> follows the create method exactly:
+<ul>
+<li>The request takes <code>id</code>, a <code>destinationParent</code> if the type has parents, and a <code>destinationId</code> <strong>only</strong> if the API allows user-chosen IDs.</li>
+<li>Never allow chosen IDs <strong>only</strong> for copies: that loophole would let anyone pick an ID by creating a resource and copying it.</li>
+<li>Leave <code>destinationId</code> blank to let the server pick. With server IDs only, copying a top-level resource needs just <code>id</code>.</li>
+<li>If the chosen destination ID is taken, return <strong>409 Conflict</strong>. Never fall back silently to a generated ID.</li>
+</ul>
+</li>
+<li><strong>Moving</strong> always knows the final ID, so one field is enough: <code>destinationId</code>.
+<ul>
+<li>With user-chosen IDs, any full ID is allowed. Otherwise only the <strong>parent part</strong> may change.</li>
+<li>A top-level resource in an API without user-chosen IDs can neither re-parent nor rename, so <strong>do not implement move</strong> for it.</li>
+</ul>
+</li>
+</ul>
+<pre class="hl"><code><span class="c1">// Request shapes (sketch after listings 17.2 and 17.3)</span>
+<span class="kd">interface</span><span class="w"> </span><span class="nx">CopyMessageRequest</span>
+<span class="p">{</span>
+<span class="w">  </span><span class="nx">id</span><span class="o">:</span><span class="w"> </span><span class="kt">string</span><span class="p">;</span>
+<span class="w">  </span><span class="nx">destinationParent</span><span class="o">:</span><span class="w"> </span><span class="kt">string</span><span class="p">;</span>
+<span class="w">  </span><span class="nx">destinationId?</span><span class="o">:</span><span class="w"> </span><span class="kt">string</span><span class="p">;</span><span class="w"> </span><span class="c1">// only with user-chosen IDs</span>
+<span class="p">}</span>
+
+<span class="kd">interface</span><span class="w"> </span><span class="nx">MoveMessageRequest</span>
+<span class="p">{</span>
+<span class="w">  </span><span class="nx">id</span><span class="o">:</span><span class="w"> </span><span class="kt">string</span><span class="p">;</span>
+<span class="w">  </span><span class="nx">destinationId</span><span class="o">:</span><span class="w"> </span><span class="kt">string</span><span class="p">;</span>
+<span class="p">}</span>
+</code></pre>
+<h3 id="17-3-2-child-resources">17.3.2 Child resources</h3>
+<ul>
+<li>Children and associated data exist for a reason. Copying or moving without them gives a destination that <strong>behaves differently</strong> from the source, which breaks predictability.</li>
+<li>So <strong>all child resources move or copy too</strong>, under the new parent ID. Cost scales with the number of children.</li>
+</ul>
+<p><img src="/book-digest/api-design-patterns/img/adp-17-children.svg" alt="Table 17.1: children move with the parent" loading="lazy" /></p>
+<ul>
+<li>A copy is now complete. A move has created a new problem: everything that pointed at the old IDs now holds a dead link.</li>
+</ul>
+<h3 id="17-3-3-related-resources">17.3.3 Related resources</h3>
+<ul>
+<li>Example: a <code>MessageReviewReport</code> (a flagged-message support case) references a message by <code>messageId</code> without being its child.</li>
+</ul>
+<p><img src="/book-digest/api-design-patterns/img/adp-17-related.svg" alt="Related resources on move and copy" loading="lazy" /></p>
+<ul>
+<li><strong>Referential integrity on move</strong>:
+<ul>
+<li>like a database's cascading updates, every reference to a moved resource <strong>and</strong> to its moved children must be updated</li>
+<li>That includes moves caused by a parent chat room moving</li>
+<li>It is hard to get right, which is one more reason to discourage moves.</li>
+</ul>
+</li>
+<li><strong>Related resources on copy</strong> is a design decision, not a technical problem:
+<ul>
+<li>a review report should not be duplicated; perhaps let it reference <strong>several</strong> messages and add the copy</li>
+<li>the <code>User</code> resources who are members of a copied chat room must <strong>never</strong> be copied.</li>
+</ul>
+</li>
+<li><strong>External references</strong>
+<ul>
+<li>(a <code>File</code> shared by URL across the internet): the web is not referentially intact (404s are common), and publishing a resource is not a lifelong promise</li>
+<li>External integrity is <strong>best effort</strong>, not a goal.</li>
+</ul>
+</li>
+</ul>
+<h3 id="17-3-4-external-data">17.3.4 External data</h3>
+<ul>
+<li>For resources that point at raw bytes (<code>File.content</code>), this is copy by <strong>value</strong> vs copy by <strong>reference</strong>.
+<ul>
+<li>In the book's pseudo-code, a by-reference copy of <code>[1, 2, 3]</code> set to <code>'ref'</code> also changes the original. A by-value copy set to <code>'val'</code> changes only itself.</li>
+</ul>
+</li>
+</ul>
+<p><img src="/book-digest/api-design-patterns/img/adp-17-copy-by.svg" alt="Figure 17.1: copy by reference vs by value" loading="lazy" /></p>
+<ul>
+<li><strong>Move</strong>: leave the bytes where they are; only the record moves.</li>
+<li><strong>Copy</strong>: start <strong>by reference</strong> and make a real copy just before either side changes. This is <strong>copy on write</strong>, which many storage systems implement under their own <code>copy()</code>.</li>
+</ul>
+<h3 id="17-3-5-inherited-metadata">17.3.5 Inherited metadata</h3>
+<ul>
+<li>A parent's settings can bind its children, such as a <code>ChatRoom.messageLengthLimit</code> applying to its messages.</li>
+<li>What if a 140-character message is copied into a room that allows 100?</li>
+</ul>
+<p><img src="/book-digest/api-design-patterns/img/adp-17-inherited.svg" alt="Inherited rule conflicts" loading="lazy" /></p>
+<ol>
+<li><strong>Allow the violation</strong>: later updates fail until the message is fixed, so it becomes effectively immutable and confusing.</li>
+<li><strong>Truncate to fit</strong>: surprising, unpredictable and irreversible data loss.</li>
+<li><strong>Reject</strong> the copy or move (preferred): the user decides whether to raise the limit or trim first.</li>
+</ol>
+<ul>
+<li>The same applies to children and related resources swept along: any validation failure fails the <strong>whole</strong> operation, listing every reason.</li>
+</ul>
+<h3 id="17-3-6-atomicity">17.3.6 Atomicity</h3>
+<ul>
+<li>Copy and move can touch hundreds or thousands of resources while other users keep writing, and failures must be undoable, so both belong in a <strong>transaction</strong>.</li>
+<li><strong>Copying</strong> mostly reads, then creates; the concern is a consistent <strong>snapshot</strong>.
+<ul>
+<li>Best: point-in-time snapshots, revision IDs or one database transaction.</li>
+<li>Otherwise, accept a &quot;smear&quot; of data across time, or lock writes at the API or database level. Locking is not recommended, because a flood of copies would then become an easy attack.</li>
+</ul>
+</li>
+<li><strong>Moving</strong> mostly updates IDs and references. Example: a review report is retargeted by someone else while the move is updating it.
+<ul>
+<li>Use a snapshot or transaction, or else lock (dangerous, but sometimes a necessary evil).</li>
+<li>Ignoring it is worse than for copy: the move can <strong>overwrite others' committed changes</strong>.</li>
+</ul>
+</li>
+</ul>
+<p><img src="/book-digest/api-design-patterns/img/adp-17-atomicity.svg" alt="Atomicity options" loading="lazy" /></p>
+<h3 id="17-3-7-final-api-definition">17.3.7 Final API definition</h3>
+<ul>
+<li>Listing 17.8 is short: <code>CopyChatRoom</code> and <code>MoveMessage</code>. The behaviour, not the surface, is the hard part.</li>
+<li>(Its <code>CopyChatRoomRequest</code> has <code>destinationParent</code>, though chat rooms are top-level and the text calls for <code>destinationId</code>; the move request is named <code>MoveMessage</code> instead of <code>MoveMessageRequest</code>.)</li>
+</ul>
+<h2 id="17-4-trade-offs">17.4 Trade-offs</h2>
+<ul>
+<li>Both are far harder than they look, and mistakes can <strong>lose or corrupt data</strong>. Avoid them where possible.</li>
+<li>They are not equal:
+<ul>
+<li><strong>Copy</strong> is often a key feature, even in a well-designed API.</li>
+<li><strong>Move</strong> usually fixes a mistake. Re-examine the layout first: the need often comes from poorly chosen IDs, or from a parent-child relationship that should have been a reference.</li>
+</ul>
+</li>
+<li>Cutting corners on this behaviour tends to cause serious problems later.</li>
+</ul>
+<h2 id="17-5-exercises">17.5 Exercises</h2>
+<ol>
+<li>When copying, should children be copied? What about resources that reference the copied one?</li>
+<li>How can referential integrity be kept beyond the API's borders, and should it be guaranteed?</li>
+<li>How do you get a true copy and not a smear while others modify data?</li>
+<li>Moving between parents with different access-control policies: which policy applies?</li>
+</ol>
+<h2 id="summary-points">Summary points</h2>
+<ul>
+<li>Users will need to duplicate or relocate resources despite our wish for permanence.</li>
+<li>Use custom copy and move methods, not update or create.</li>
+<li>Children go along, related resources are decided case by case, and references to moved resources are kept up to date.</li>
+<li>For external data, document copy by reference, by value or on write.</li>
+<li>Make both as atomic as the storage system allows.</li>
+</ul>
+<details class="callout c-note"><summary>Terms to carry forward</summary><div class="callout-body">
+<ul>
+<li><strong>Copy / move custom methods</strong>: <code>:copy</code> (duplicate) and <code>:move</code> (re-parent or rename).</li>
+<li><strong>destinationParent / destinationId</strong>: where the result lands.</li>
+<li><strong>Copy on write</strong>: share data until one side changes.</li>
+<li><strong>Snapshot</strong>: a consistent point-in-time view; a <strong>smear</strong> is the inconsistent alternative.</li>
+</ul>
+</div></details>
+<h2 id="q-a">Q&amp;A</h2>
+<h2 id="source">Source</h2>
+<ul>
+<li>JJ Geewax, <em>API Design Patterns</em> (Manning, 2021), Part 5 introduction and chapter 17
+<ul>
+<li>read at <code>https://learning.oreilly.com/library/view/api-design-patterns/9781617295850/Text/17.htm</code> (and <code>Text/p5.htm</code>) through the user's O'Reilly login.</li>
+</ul>
+</li>
+<li>Figure 17.1 redrawn; table 17.1 and listings summarised in condensed form.</li>
+<li>No other online source given in the chapter.</li>
+</ul>
+<h2 id="related">Related</h2>
+<ul>
+<li><a href="/book-digest/api-design-patterns/adp-06-resource-identification/">API Design Patterns 6: Resource Identification</a></li>
+<li><a href="/book-digest/api-design-patterns/adp-13-cross-references/">API Design Patterns 13: Cross References</a></li>
+<li><a href="/book-digest/api-design-patterns/adp-09-custom-methods/">API Design Patterns 9: Custom Methods</a></li>
+<li><a href="/book-digest/api-design-patterns/adp-23-importing-and-exporting/">API Design Patterns 23: Importing and Exporting</a></li>
+<li><a href="/book-digest/api-design-patterns/adp-28-resource-revisions/">API Design Patterns 28: Resource Revisions</a></li>
+</ul>
+<nav class="pager"><a href="/book-digest/api-design-patterns/adp-16-polymorphism/">&larr; API Design Patterns 16: Polymorphism</a><a href="/book-digest/api-design-patterns/">Contents</a><a href="/book-digest/api-design-patterns/adp-18-batch-operations/">API Design Patterns 18: Batch Operations &rarr;</a></nav></main>
+<style>
+main img{cursor:zoom-in}
+#zb{position:fixed;inset:0;background:rgba(0,0,0,.92);z-index:9999;display:none;touch-action:none;overflow:hidden}
+#zb img{position:absolute;left:0;top:0;transform-origin:0 0;max-width:none;background:#fff;border-radius:6px;user-select:none;-webkit-user-drag:none;cursor:grab}
+#zx{position:fixed;top:10px;right:12px;z-index:10000;display:none;font:600 15px system-ui;color:#fff;background:rgba(255,255,255,.18);border:0;border-radius:20px;padding:8px 14px}
+</style>
+<div id="zb"></div><button id="zx" aria-label="Close">Close</button>
+<script>
+(function(){
+var zb=document.getElementById('zb'),zx=document.getElementById('zx'),im=null,s=1,x=0,y=0,mn=1,P={},d0=0,s0=1,last=0,moved=false;
+function ap(){im.style.transform='translate('+x+'px,'+y+'px) scale('+s+')';}
+function fit(){var W=zb.clientWidth,H=zb.clientHeight,w=im.naturalWidth||W,h=im.naturalHeight||H;mn=Math.min(W/w,H/h,1);im.style.width=w+'px';im.style.height=h+'px';s=mn;x=(W-w*s)/2;y=(H-h*s)/2;ap();}
+function clamp(){var W=zb.clientWidth,H=zb.clientHeight,w=im.naturalWidth*s,h=im.naturalHeight*s;x=w<=W?(W-w)/2:Math.min(0,Math.max(W-w,x));y=h<=H?(H-h)/2:Math.min(0,Math.max(H-h,y));}
+function zoomAt(cx,cy,ns){ns=Math.max(mn,Math.min(ns,mn*8));x=cx-(cx-x)*ns/s;y=cy-(cy-y)*ns/s;s=ns;clamp();ap();}
+function open(src,alt){im=new Image();im.alt=alt||'';im.draggable=false;zb.innerHTML='';zb.appendChild(im);zb.style.display='block';zx.style.display='block';document.body.style.overflow='hidden';im.onload=fit;im.src=src;if(im.complete&&im.naturalWidth)fit();}
+function close(){zb.style.display='none';zx.style.display='none';zb.innerHTML='';document.body.style.overflow='';P={};}
+document.addEventListener('click',function(e){var t=e.target;if(t.tagName==='IMG'&&t.closest('main')&&zb.style.display!=='block'){e.preventDefault();open(t.currentSrc||t.src,t.alt);}});
+zx.addEventListener('click',close);
+document.addEventListener('keydown',function(e){if(e.key==='Escape')close();});
+zb.addEventListener('wheel',function(e){e.preventDefault();zoomAt(e.clientX,e.clientY,s*(e.deltaY<0?1.15:1/1.15));},{passive:false});
+zb.addEventListener('pointerdown',function(e){zb.setPointerCapture(e.pointerId);P[e.pointerId]={x:e.clientX,y:e.clientY};moved=false;var k=Object.keys(P);if(k.length===2){var a=P[k[0]],b=P[k[1]];d0=Math.hypot(a.x-b.x,a.y-b.y);s0=s;}});
+zb.addEventListener('pointermove',function(e){if(!P[e.pointerId])return;var k=Object.keys(P),o=P[e.pointerId];if(k.length===1){x+=e.clientX-o.x;y+=e.clientY-o.y;if(Math.abs(e.clientX-o.x)+Math.abs(e.clientY-o.y)>2)moved=true;P[e.pointerId]={x:e.clientX,y:e.clientY};clamp();ap();}else if(k.length===2){P[e.pointerId]={x:e.clientX,y:e.clientY};var a=P[k[0]],b=P[k[1]];moved=true;zoomAt((a.x+b.x)/2,(a.y+b.y)/2,s0*Math.hypot(a.x-b.x,a.y-b.y)/d0);}});
+function up(e){if(!P[e.pointerId])return;var wasOne=Object.keys(P).length===1;delete P[e.pointerId];if(wasOne&&!moved){var n=Date.now();if(n-last<300){zoomAt(e.clientX,e.clientY,s>mn*1.5?mn:mn*3);last=0;}else last=n;}}
+zb.addEventListener('pointerup',up);zb.addEventListener('pointercancel',function(e){delete P[e.pointerId];});
+})();
+</script>
+<script>
+(function(){var d=document.documentElement,b=document.getElementById('th');if(!b)return;
+var mq=window.matchMedia?matchMedia('(prefers-color-scheme: dark)'):null;
+function cur(){return d.getAttribute('data-theme')||(mq&&mq.matches?'dark':'light');}
+function lab(){b.textContent=cur()==='dark'?'Light':'Dark';}
+b.addEventListener('click',function(){var n=cur()==='dark'?'light':'dark';d.setAttribute('data-theme',n);try{localStorage.setItem('theme',n);}catch(e){}lab();});
+if(mq&&mq.addEventListener)mq.addEventListener('change',lab);lab();})();
+</script>
+<script>
+(function(){
+var h=document.documentElement;
+if(!/(^|\s)k(\s|$)/.test(h.className))return;
+try{
+var main=document.querySelector('main');if(!main)return;
+var G=32,W=0,PH=0,pg=0,np=1,fs=1.25,KEY='kpg:'+location.pathname,tm=null;
+function ls(k,v){try{if(v===undefined)return localStorage.getItem(k);localStorage.setItem(k,v);}catch(e){}return null;}
+var s0=parseFloat(ls('kfs'));if(s0>0.8&&s0<2.6)fs=s0;
+var kpn=main.querySelector('#kpn'),dP=kpn?kpn.getAttribute('data-prev'):'',dN=kpn?kpn.getAttribute('data-next'):'',lP=kpn?kpn.getAttribute('data-pl'):'',lN=kpn?kpn.getAttribute('data-nl'):'';
+var kp=document.createElement('div');kp.id='kp';
+while(main.firstChild)kp.appendChild(main.firstChild);
+main.appendChild(kp);
+var f=document.createElement('div');f.id='kf';
+// One bar at the top, so the whole screen below it is for reading: the site's own links (Index, Contents) first, then the page controls
+var nav='',tl=document.querySelectorAll('.top a.btn');
+for(var t=0;t<tl.length;t++){if(tl[t].id==='kt'||tl[t].getAttribute('aria-label'))continue;nav+='<a href="'+tl[t].getAttribute('href')+'">'+(tl[t].textContent||'').replace(/^\s*\u2630\s*/,'')+'</a>';}
+f.innerHTML=nav+'<button id="kfm" type="button">A&minus;</button><button id="kfp" type="button">A+</button><button id="kpv" type="button">&lsaquo; Back</button><span id="kn">1 / 1</span><button id="knx" type="button">Next &rsaquo;</button><a href="?kindle=0">Exit</a>';
+main.parentNode.insertBefore(f,main);
+h.className+=' kp';
+var kn=document.getElementById('kn'),bp=document.getElementById('kpv'),bn=document.getElementById('knx');
+function lay(keep){
+  var fr=np>1?pg/(np-1):0;
+  document.body.style.height=window.innerHeight+'px';
+  document.body.style.fontSize=fs+'em';
+  var cs=getComputedStyle(main);
+  W=Math.floor(main.clientWidth-parseFloat(cs.paddingLeft)-parseFloat(cs.paddingRight));
+  PH=Math.floor(main.clientHeight-parseFloat(cs.paddingTop)-parseFloat(cs.paddingBottom));
+  if(W<100||PH<100)return;
+  kp.style.width=W+'px';kp.style.height=PH+'px';
+  kp.style.webkitColumnWidth=W+'px';kp.style.columnWidth=W+'px';
+  kp.style.webkitColumnGap=G+'px';kp.style.columnGap=G+'px';
+  var im=kp.getElementsByTagName('img');
+  for(var i=0;i<im.length;i++)im[i].style.maxHeight=(PH-12)+'px';
+  var r0=kp.getBoundingClientRect().left,le=kp.lastElementChild,rt=le?le.getBoundingClientRect().right-r0:0;
+  var w=Math.max(kp.scrollWidth,rt);
+  np=Math.max(1,Math.ceil((w+G-4)/(W+G)));
+  pg=keep===false?pg:Math.round(fr*(np-1));
+  pg=Math.max(0,Math.min(np-1,pg));
+}
+function show(){
+  var tx='translateX('+(-pg*(W+G))+'px)';
+  kp.style.webkitTransform=tx;kp.style.transform=tx;
+  kn.textContent=(pg+1)+' / '+np;
+  bp.disabled=pg<=0&&!dP;bn.disabled=pg>=np-1&&!dN;
+  bp.innerHTML=(pg<=0&&dP)?'&lsaquo; Previous '+lP:'&lsaquo; Back';
+  bn.innerHTML=(pg>=np-1&&dN)?'Next '+lN+' &rsaquo;':'Next &rsaquo;';
+  main.scrollLeft=0;main.scrollTop=0;window.scrollTo(0,0);
+  ls(KEY,np>1?String(pg/(np-1)):'0');
+}
+function go(n){pg=Math.max(0,Math.min(np-1,n));show();}
+// At the last page Next goes on to the next chapter (or the next book); at the first page Back goes to the end of the previous one
+function leave(href,toEnd){try{var u=document.createElement('a');u.href=href;ls('kpg:'+u.pathname,toEnd?'1':'0');}catch(e){}location.href=href;}
+function nextP(){if(pg<np-1)go(pg+1);else if(dN)leave(dN,false);}
+function prevP(){if(pg>0)go(pg-1);else if(dP)leave(dP,true);}
+function sched(){clearTimeout(tm);tm=setTimeout(function(){lay(true);show();},60);}
+function toId(id){
+  var el=id&&document.getElementById(id);if(!el)return false;
+  var d=el.getBoundingClientRect().left-kp.getBoundingClientRect().left;
+  go(Math.floor((d+2)/(W+G)));return true;
+}
+function closest(n,sel){
+  var m=Element.prototype.matches||Element.prototype.webkitMatchesSelector||Element.prototype.msMatchesSelector;
+  while(n&&n.nodeType===1){if(m.call(n,sel))return n;n=n.parentNode;}
+  return null;
+}
+lay(false);
+var hid=location.hash?decodeURIComponent(location.hash.slice(1)):'';
+if(!(hid&&toId(hid))){
+  var sv=parseFloat(ls(KEY));
+  if(sv>=0&&sv<=1)pg=Math.round(sv*(np-1));
+  show();
+}
+document.addEventListener('click',function(e){
+  var n=e.target,a=closest(n,'a[href^="#"]');
+  if(a&&closest(a,'#kp')){e.preventDefault();toId(decodeURIComponent(a.getAttribute('href').slice(1)));return;}
+  if(closest(n,'a,button,summary,input,#kf,#zb,#zx,.top')||n.tagName==='IMG')return;
+  if(e.clientX/window.innerWidth<0.3)prevP();else nextP();
+});
+bp.addEventListener('click',prevP);
+bn.addEventListener('click',nextP);
+document.getElementById('kfm').addEventListener('click',function(){fs=Math.max(0.9,Math.round((fs-0.1)*10)/10);ls('kfs',String(fs));lay(true);show();});
+document.getElementById('kfp').addEventListener('click',function(){fs=Math.min(2.4,Math.round((fs+0.1)*10)/10);ls('kfs',String(fs));lay(true);show();});
+document.addEventListener('keydown',function(e){
+  var k=e.key;
+  if(k==='ArrowRight'||k==='PageDown'||k===' ')nextP();
+  else if(k==='ArrowLeft'||k==='PageUp')prevP();
+});
+main.addEventListener('scroll',function(){main.scrollLeft=0;main.scrollTop=0;});
+window.addEventListener('resize',sched);window.addEventListener('orientationchange',sched);window.addEventListener('load',sched);
+document.addEventListener('toggle',sched,true);
+kp.addEventListener('load',function(e){if(e.target&&e.target.tagName==='IMG')sched();},true);
+}catch(err){h.className=h.className.replace(/(^|\s)kp(\s|$)/,' ');}
+})();
+</script></body></html>

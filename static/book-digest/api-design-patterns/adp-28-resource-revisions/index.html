@@ -1,0 +1,382 @@
+<!doctype html>
+<html lang="en-GB"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex,nofollow,noarchive,nosnippet">
+<meta name="referrer" content="no-referrer">
+<title>API Design Patterns 28: Resource Revisions</title>
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/book-digest/style.css">
+<script>
+(function(){var d=document.documentElement,q=location.search,m=null;
+try{var th=localStorage.getItem('theme');if(th=='dark'||th=='light')d.setAttribute('data-theme',th);}catch(e){}
+try{if(/[?&]kindle=1/.test(q)){localStorage.setItem('kmode','1');document.cookie='kmode=1;path=/book-digest;max-age=31536000';}
+else if(/[?&]kindle=0/.test(q)){localStorage.setItem('kmode','0');document.cookie='kmode=0;path=/book-digest;max-age=31536000';}}catch(e){}
+try{m=localStorage.getItem('kmode');}catch(e){}
+if(m===null){var c=document.cookie.match(/(?:^|; )kmode=(\d)/);if(c)m=c[1];}
+if(/[?&]kindle=1/.test(q))m='1';else if(/[?&]kindle=0/.test(q))m='0';
+if(m==='1'||(m!=='0'&&/Kindle|Silk|KF[A-Z]{2,}|Kobo/i.test(navigator.userAgent))){d.className+=' k';d.setAttribute('data-theme','light');}})();
+</script></head><body>
+<div class="top"><a class="btn" href="/book-digest/">&#9776; Index</a><a class="btn" href="/book-digest/api-design-patterns/">Contents</a><span class="ttl">Api Design Patterns</span><span class="sp"></span><a class="btn" href="/book-digest/api-design-patterns/adp-27-request-validation/" aria-label="Previous">&lsaquo; Prev</a><a class="btn" href="/book-digest/api-design-patterns/adp-29-request-retrial/" aria-label="Next">Next &rsaquo;</a><button class="btn" id="th" type="button" title="Switch between light and dark theme">Dark</button><a class="btn" id="kt" href="?kindle=1" title="Page-turning view for e-readers">Kindle</a></div>
+<main>
+<div id="kpn" hidden data-prev="/book-digest/api-design-patterns/adp-27-request-validation/" data-pl="chapter" data-next="/book-digest/api-design-patterns/adp-29-request-retrial/" data-nl="chapter"></div><h1 id="api-design-patterns-28-resource-revisions">API Design Patterns 28: Resource Revisions</h1>
+<p>Source: JJ Geewax, <em>API Design Patterns</em>, Manning, 2021, chapter 28. Own-words digest. Previous: <a href="/book-digest/api-design-patterns/adp-27-request-validation/">API Design Patterns 27: Request Validation</a>. Next: <a href="/book-digest/api-design-patterns/adp-29-request-retrial/">API Design Patterns 29: Request Retrial</a>.</p>
+<div class="callout c-abstract"><div class="callout-title">Takeaways</div><div class="callout-body">
+<ul>
+<li>A <strong>revision</strong> is a snapshot of a resource. Two fields, <code>revisionId</code> and <code>revisionCreateTime</code>, turn the same interface into a history; the plain ID aliases the newest revision.</li>
+<li>Revision IDs should be <strong>random</strong>, shorter than resource IDs (13 Crockford Base32 characters, about 60 bits), and keep the <strong>checksum</strong> character. Counters reveal deletions; timestamps can collide.</li>
+<li>Create revisions <strong>implicitly</strong> (most commonly on every change) or <strong>explicitly</strong> via <code>:createRevision</code>. Use one strategy across the API.</li>
+<li>Read one with standard get and an <strong><code>@</code> suffix</strong> (<code>messages/2@abcd</code>); the returned <code>id</code> echoes what was asked. List with <code>:listRevisions</code>, restore with <code>:restoreRevision</code> (a new copy on top, history kept), delete with <code>:deleteRevision</code> (hard delete only, never the latest).</li>
+<li>Revisions add complexity and storage, especially with child resources. Avoid them unless needed, as for legal documents.</li>
+</ul>
+</div></div>
+<h2 id="28-1-motivation">28.1 Motivation</h2>
+<ul>
+<li>So far, a resource exists only <strong>now</strong>; past states are discarded.</li>
+<li>Some resources benefit from history:
+<ul>
+<li>Word or Google Docs revision history</li>
+<li>contracts, purchase orders, legal filings and ad campaigns. History makes it easier to find which change caused a problem.</li>
+</ul>
+</li>
+<li>Goals: store multiple revisions, delete unneeded ones, and <strong>roll back</strong> to undo changes.</li>
+</ul>
+<h2 id="28-2-overview">28.2 Overview</h2>
+<ul>
+<li>A <strong>resource revision</strong> is a snapshot with a unique ID and a creation timestamp. Browsing and fetching them lets you see a resource's evolution and roll back.</li>
+<li>There is <strong>no separate interface</strong> to keep in sync; just add two fields to the resource:</li>
+</ul>
+<pre class="hl"><code><span class="c1">// Making Message revisable (sketch after listing 28.1)</span>
+<span class="kd">interface</span><span class="w"> </span><span class="nx">Message</span>
+<span class="p">{</span>
+<span class="w">  </span><span class="nx">id</span><span class="o">:</span><span class="w"> </span><span class="kt">string</span><span class="p">;</span>
+<span class="w">  </span><span class="nx">content</span><span class="o">:</span><span class="w"> </span><span class="kt">string</span><span class="p">;</span>
+<span class="w">  </span><span class="nx">revisionId</span><span class="o">:</span><span class="w"> </span><span class="kt">string</span><span class="p">;</span>
+<span class="w">  </span><span class="nx">revisionCreateTime</span><span class="o">:</span><span class="w"> </span><span class="kt">Date</span><span class="p">;</span>
+<span class="p">}</span>
+</code></pre>
+<ul>
+<li>Many records share the same <code>id</code>, each with its own <code>revisionId</code>. Getting by <code>id</code> returns the <strong>latest</strong> revision, the one with the newest <code>revisionCreateTime</code>.</li>
+</ul>
+<p><img src="/book-digest/api-design-patterns/img/adp-28-alias.svg" alt="One ID, many revisions" loading="lazy" /></p>
+<h2 id="28-3-implementation">28.3 Implementation</h2>
+<ul>
+<li>Each new behaviour needs a method: fetching a revision, listing, creating, restoring and deleting. First, the identifier.</li>
+</ul>
+<h3 id="28-3-1-revision-identifiers">28.3.1 Revision identifiers</h3>
+<ul>
+<li>Three options:
+<ul>
+<li><strong>Counter</strong> (1, 2, 3): deleting one leaves a visible gap (1, 2, 4), and deleting should remove all trace.</li>
+<li><strong>Timestamp</strong> (<code>1601562420</code>): tolerates gaps but may <strong>collide</strong> under very high concurrency. An acceptable fallback.</li>
+<li><strong>Random</strong> (chapter 6): an opaque value whose only job is uniqueness. Preferred.</li>
+</ul>
+</li>
+<li><strong>Size:</strong>
+<ul>
+<li>a resource type may need 25 Crockford Base32 characters (120 bits) for billions of resources</li>
+<li>A single resource has far fewer revisions, so <strong>13 characters</strong> (about 60 bits, close to a 64-bit integer) suffice.</li>
+</ul>
+</li>
+<li><strong>Checksum:</strong> keep it (section 6.4.4). It still separates &quot;valid ID, no such revision&quot; from &quot;an ID that could never exist&quot;.</li>
+<li>The chapter 6 generator is reused with a shorter length: pick random Base32 characters, then append a mod-37 checksum character.</li>
+<li>(The listing's Base32 alphabet <code>012345689ABCDEFGHJKMNPQRSTVWXYTZ</code> lacks <code>7</code> and has <code>T</code> twice; Crockford's alphabet is <code>0123456789ABCDEFGHJKMNPQRSTVWXYZ</code>: <a href="https://www.crockford.com/base32.html" target="_blank" rel="noopener noreferrer">https://www.crockford.com/base32.html</a>)</li>
+</ul>
+<h3 id="28-3-2-creating-revisions">28.3.2 Creating revisions</h3>
+<ul>
+<li>Choose <strong>implicit</strong> or <strong>explicit</strong>, and use the same strategy for every revisable resource; mixing them breaks user expectations. If a resource must differ, document it.</li>
+<li>Either way, creating a resource <strong>must</strong> set its first <code>revisionId</code>.</li>
+</ul>
+<p><strong>Implicit revisions</strong></p>
+<ul>
+<li>The API decides when. Most commonly that is <strong>every change</strong> (figure 28.1), as in Google Docs revision history and GitHub issue history.</li>
+<li>Other implicit policies:
+<ul>
+<li>a schedule: end of each day, if anything changed</li>
+<li>every Nth change, such as every third</li>
+<li>milestones: when a particular field changes, or a custom method like <code>PublishBlogPost()</code> runs.</li>
+</ul>
+</li>
+<li>No single answer fits all APIs. Guideline: err towards <strong>more</strong> revisions. Revision-per-change is the simplest and most predictable.</li>
+</ul>
+<p><strong>Explicit revisions</strong></p>
+<ul>
+<li>When automatic revisions are wasteful, let users decide (figure 28.2). This moves the policy decision to the user.</li>
+<li>A custom method, <code>POST /{id=chatRooms/*/messages/*}:createRevision</code>, takes only the resource <code>id</code>
+<ul>
+<li>It snapshots the resource with a random revision ID, timestamped when persisted, and returns it.</li>
+</ul>
+</li>
+</ul>
+<p><img src="/book-digest/api-design-patterns/img/adp-28-create.svg" alt="Figures 28.1 and 28.2: implicit vs explicit" loading="lazy" /></p>
+<h3 id="28-3-3-retrieving-specific-revisions">28.3.3 Retrieving specific revisions</h3>
+<ul>
+<li>Using list with a filter would work but is clumsy. Getting one item is <strong>get's</strong> job.</li>
+<li>Append the revision with an <strong><code>@</code> separator</strong>: <code>chatRooms/1/messages/2@1234</code>. The standard get method does not change; the server just interprets the richer ID.</li>
+<li><strong>What <code>id</code> comes back?</strong> Exactly what was asked, so <code>GetResource({ id }).id === id</code> holds. <code>revisionId</code> is always filled in.
+<ul>
+<li>Get <code>chatRooms/1/messages/2</code> returns <code>id: chatRooms/1/messages/2</code> with <code>revisionId: abcd</code>.</li>
+<li>Get <code>chatRooms/1/messages/2@abcd</code> returns <code>id: chatRooms/1/messages/2@abcd</code> with <code>revisionId: abcd</code>.</li>
+</ul>
+</li>
+<li>(Listing 28.5 requests <code>@abcde</code> but shows <code>@abcd</code> returned.)</li>
+</ul>
+<h3 id="28-3-4-listing-revisions">28.3.4 Listing revisions</h3>
+<ul>
+<li>Like standard list (section 7.3.4), but revisions belong to a <strong>resource</strong>, not a parent collection
+<ul>
+<li>So it is a custom method, <code>GET /{id=chatRooms/*/messages/*}:listRevisions</code>, taking <code>id</code> instead of <code>parent</code>.</li>
+</ul>
+</li>
+<li>It is paginated as in chapter 21. Results are <code>Message</code> objects with differing revision IDs.</li>
+<li>(Listing 28.6 types <code>pageToken</code> as a number; the final listing corrects it to a string.)</li>
+</ul>
+<h3 id="28-3-5-restoring-a-previous-revision">28.3.5 Restoring a previous revision</h3>
+<ul>
+<li><code>POST ...:restoreRevision</code> with <code>id</code> and <code>revisionId</code> creates a <strong>new</strong> revision copied from the old one
+<ul>
+<li>Being newest, it becomes current</li>
+<li>The book likens it to photocopying an old document and putting the copy on top of the pile.</li>
+</ul>
+</li>
+</ul>
+<p><img src="/book-digest/api-design-patterns/img/adp-28-restore.svg" alt="Restore: copy to the top" loading="lazy" /></p>
+<ul>
+<li>Clients could do this themselves in three calls, but those calls could fail, be delayed or race with other users. The custom method makes it <strong>atomic</strong> and convenient.</li>
+</ul>
+<pre class="hl"><code><span class="c1">// Client-side restore without the custom method (condensed from listing 28.8)</span>
+<span class="kd">function</span><span class="w"> </span><span class="nx">restoreMessageRevision</span><span class="p">(</span><span class="nx">messageId</span><span class="o">:</span><span class="w"> </span><span class="kt">string</span><span class="p">,</span><span class="w"> </span><span class="nx">revisionId</span><span class="o">:</span><span class="w"> </span><span class="kt">string</span><span class="p">)</span><span class="o">:</span><span class="w"> </span><span class="nx">Message</span>
+<span class="p">{</span>
+<span class="w">  </span><span class="kd">const</span><span class="w"> </span><span class="nx">old</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nx">GetMessage</span><span class="p">({</span><span class="w"> </span><span class="nx">id</span><span class="o">:</span><span class="w"> </span><span class="sb">`</span><span class="si">${</span><span class="nx">messageId</span><span class="si">}</span><span class="sb">@</span><span class="si">${</span><span class="nx">revisionId</span><span class="si">}</span><span class="sb">`</span><span class="w"> </span><span class="p">});</span>
+<span class="w">  </span><span class="nx">UpdateMessage</span><span class="p">({</span><span class="w"> </span><span class="nx">resource</span><span class="o">:</span><span class="w"> </span><span class="kt">Object.assign</span><span class="p">(</span><span class="nx">old</span><span class="p">,</span><span class="w"> </span><span class="p">{</span><span class="w"> </span><span class="nx">id</span><span class="o">:</span><span class="w"> </span><span class="kt">messageId</span><span class="w"> </span><span class="p">})</span><span class="w"> </span><span class="p">});</span>
+<span class="w">  </span><span class="k">return</span><span class="w"> </span><span class="nx">CreateMessageRevision</span><span class="p">({</span><span class="w"> </span><span class="nx">id</span><span class="o">:</span><span class="w"> </span><span class="kt">messageId</span><span class="w"> </span><span class="p">});</span>
+<span class="p">}</span>
+</code></pre>
+<ul>
+<li>Restore <strong>never rewrites history</strong>. It does not move the old revision or change its timestamp, so the history still reads in order.</li>
+</ul>
+<h3 id="28-3-6-deleting-revisions">28.3.6 Deleting revisions</h3>
+<ul>
+<li>History also preserves mistakes
+<ul>
+<li>Sensitive data such as Social Security numbers, card numbers or health information would live on in old revisions, so deleting revisions is often essential.</li>
+</ul>
+</li>
+<li>Use <code>DELETE /{id=chatRooms/*/messages/*}:deleteRevision</code> with the full <code>id@revision</code>, returning nothing.</li>
+<li><strong>Why not overload standard delete?</strong>
+<ul>
+<li>It is too easy to mix the two up. A wrong variable could delete the whole resource with all its revisions instead of one revision</li>
+<li>a separate method keeps the difference obvious.</li>
+</ul>
+</li>
+<li><strong>Deleting the current revision:</strong>
+<ul>
+<li>refuse it with <strong>412 Precondition Failed</strong></li>
+<li>Allowing it would quietly combine delete with restore, and refusing it also protects the only remaining revision.</li>
+</ul>
+</li>
+<li><strong>Soft deletion (chapter 25):</strong> revisions are <strong>hard deleted only</strong>. Restoring a revision may even move a soft-deleted resource back to an active state.</li>
+</ul>
+<p><img src="/book-digest/api-design-patterns/img/adp-28-methods.svg" alt="Revision methods" loading="lazy" /></p>
+<h3 id="28-3-7-handling-child-resources">28.3.7 Handling child resources</h3>
+<ul>
+<li>Should a <code>ChatRoom</code> revision include its <code>Message</code> children? A true snapshot suggests yes
+<ul>
+<li>But that means more work, more storage, and more complexity for users who want only the room's own data, such as its title.</li>
+</ul>
+</li>
+<li>There is no universal answer
+<ul>
+<li>Usually revise <strong>one resource only</strong>, which is simpler</li>
+<li>Go hierarchical only on a firm business requirement, and when alternatives such as export (chapter 23) will not do.</li>
+</ul>
+</li>
+</ul>
+<h3 id="28-3-8-final-api-definition">28.3.8 Final API definition</h3>
+<ul>
+<li>Listing 28.10 defines:
+<ul>
+<li><code>GetMessage</code>, accepting <code>@revision</code> IDs</li>
+<li><code>CreateMessageRevision</code>, <code>RestoreMessageRevision</code> and <code>DeleteMessageRevision</code></li>
+<li>paginated <code>ListMessageRevisions</code></li>
+<li><code>Message</code> with <code>revisionId</code> and <code>revisionCreateTime</code>.</li>
+</ul>
+</li>
+</ul>
+<h2 id="28-4-trade-offs">28.4 Trade-offs</h2>
+<ul>
+<li>Revisions add a lot of complexity for designers and users, and much more storage. Hierarchy-aware revisions are worse on both counts.</li>
+<li>Avoid revisions if you can. Where history must be kept, as for legal documents, this pattern provides it safely and simply.</li>
+</ul>
+<h2 id="28-5-exercises">28.5 Exercises</h2>
+<ol>
+<li>When do implicit revisions fit better, and when explicit?</li>
+<li>Why random revision IDs rather than counters or timestamps?</li>
+<li>Why does restore create a new revision instead of pointing back to an old one?</li>
+<li>What should happen when restoring to a revision identical to the current state?</li>
+<li>Why are listing and deleting revisions custom methods rather than standard ones?</li>
+</ol>
+<h2 id="summary-points">Summary points</h2>
+<ul>
+<li>Revisions are snapshots of a resource over time.</li>
+<li>Use random IDs for revisions, like any other resource.</li>
+<li>Revisions are created implicitly (such as on every change) or explicitly (on request).</li>
+<li>Get a revision with <code>@</code> (<code>GET /chatRooms/1234@5678</code>); list and delete through custom methods.</li>
+<li>Restore creates a new revision equal to the old one and makes it current.</li>
+</ul>
+<details class="callout c-note"><summary>Terms to carry forward</summary><div class="callout-body">
+<ul>
+<li><strong>Revision</strong>: a resource snapshot with <code>revisionId</code> and <code>revisionCreateTime</code>.</li>
+<li><strong><code>@</code> notation</strong>: <code>resource@revision</code> for get.</li>
+<li><strong>Implicit / explicit revisions</strong>: API-decided vs user-requested snapshots.</li>
+<li><strong>Restore</strong>: copy an old revision to a new latest revision.</li>
+</ul>
+</div></details>
+<h2 id="q-a">Q&amp;A</h2>
+<h2 id="source">Source</h2>
+<ul>
+<li>JJ Geewax, <em>API Design Patterns</em> (Manning, 2021), chapter 28
+<ul>
+<li>read at <code>https://learning.oreilly.com/library/view/api-design-patterns/9781617295850/Text/28.htm</code> through the user's O'Reilly login.</li>
+</ul>
+</li>
+<li>Figures 28.1 and 28.2 redrawn; listings summarised in condensed form.</li>
+<li>Douglas Crockford, Base 32 — <a href="https://www.crockford.com/base32.html" target="_blank" rel="noopener noreferrer">https://www.crockford.com/base32.html</a></li>
+</ul>
+<h2 id="related">Related</h2>
+<ul>
+<li><a href="/book-digest/api-design-patterns/adp-06-resource-identification/">API Design Patterns 6: Resource Identification</a></li>
+<li><a href="/book-digest/api-design-patterns/adp-07-standard-methods/">API Design Patterns 7: Standard Methods</a></li>
+<li><a href="/book-digest/api-design-patterns/adp-21-pagination/">API Design Patterns 21: Pagination</a></li>
+<li><a href="/book-digest/api-design-patterns/adp-23-importing-and-exporting/">API Design Patterns 23: Importing and Exporting</a></li>
+<li><a href="/book-digest/api-design-patterns/adp-25-soft-deletion/">API Design Patterns 25: Soft Deletion</a></li>
+</ul>
+<nav class="pager"><a href="/book-digest/api-design-patterns/adp-27-request-validation/">&larr; API Design Patterns 27: Request Validation</a><a href="/book-digest/api-design-patterns/">Contents</a><a href="/book-digest/api-design-patterns/adp-29-request-retrial/">API Design Patterns 29: Request Retrial &rarr;</a></nav></main>
+<style>
+main img{cursor:zoom-in}
+#zb{position:fixed;inset:0;background:rgba(0,0,0,.92);z-index:9999;display:none;touch-action:none;overflow:hidden}
+#zb img{position:absolute;left:0;top:0;transform-origin:0 0;max-width:none;background:#fff;border-radius:6px;user-select:none;-webkit-user-drag:none;cursor:grab}
+#zx{position:fixed;top:10px;right:12px;z-index:10000;display:none;font:600 15px system-ui;color:#fff;background:rgba(255,255,255,.18);border:0;border-radius:20px;padding:8px 14px}
+</style>
+<div id="zb"></div><button id="zx" aria-label="Close">Close</button>
+<script>
+(function(){
+var zb=document.getElementById('zb'),zx=document.getElementById('zx'),im=null,s=1,x=0,y=0,mn=1,P={},d0=0,s0=1,last=0,moved=false;
+function ap(){im.style.transform='translate('+x+'px,'+y+'px) scale('+s+')';}
+function fit(){var W=zb.clientWidth,H=zb.clientHeight,w=im.naturalWidth||W,h=im.naturalHeight||H;mn=Math.min(W/w,H/h,1);im.style.width=w+'px';im.style.height=h+'px';s=mn;x=(W-w*s)/2;y=(H-h*s)/2;ap();}
+function clamp(){var W=zb.clientWidth,H=zb.clientHeight,w=im.naturalWidth*s,h=im.naturalHeight*s;x=w<=W?(W-w)/2:Math.min(0,Math.max(W-w,x));y=h<=H?(H-h)/2:Math.min(0,Math.max(H-h,y));}
+function zoomAt(cx,cy,ns){ns=Math.max(mn,Math.min(ns,mn*8));x=cx-(cx-x)*ns/s;y=cy-(cy-y)*ns/s;s=ns;clamp();ap();}
+function open(src,alt){im=new Image();im.alt=alt||'';im.draggable=false;zb.innerHTML='';zb.appendChild(im);zb.style.display='block';zx.style.display='block';document.body.style.overflow='hidden';im.onload=fit;im.src=src;if(im.complete&&im.naturalWidth)fit();}
+function close(){zb.style.display='none';zx.style.display='none';zb.innerHTML='';document.body.style.overflow='';P={};}
+document.addEventListener('click',function(e){var t=e.target;if(t.tagName==='IMG'&&t.closest('main')&&zb.style.display!=='block'){e.preventDefault();open(t.currentSrc||t.src,t.alt);}});
+zx.addEventListener('click',close);
+document.addEventListener('keydown',function(e){if(e.key==='Escape')close();});
+zb.addEventListener('wheel',function(e){e.preventDefault();zoomAt(e.clientX,e.clientY,s*(e.deltaY<0?1.15:1/1.15));},{passive:false});
+zb.addEventListener('pointerdown',function(e){zb.setPointerCapture(e.pointerId);P[e.pointerId]={x:e.clientX,y:e.clientY};moved=false;var k=Object.keys(P);if(k.length===2){var a=P[k[0]],b=P[k[1]];d0=Math.hypot(a.x-b.x,a.y-b.y);s0=s;}});
+zb.addEventListener('pointermove',function(e){if(!P[e.pointerId])return;var k=Object.keys(P),o=P[e.pointerId];if(k.length===1){x+=e.clientX-o.x;y+=e.clientY-o.y;if(Math.abs(e.clientX-o.x)+Math.abs(e.clientY-o.y)>2)moved=true;P[e.pointerId]={x:e.clientX,y:e.clientY};clamp();ap();}else if(k.length===2){P[e.pointerId]={x:e.clientX,y:e.clientY};var a=P[k[0]],b=P[k[1]];moved=true;zoomAt((a.x+b.x)/2,(a.y+b.y)/2,s0*Math.hypot(a.x-b.x,a.y-b.y)/d0);}});
+function up(e){if(!P[e.pointerId])return;var wasOne=Object.keys(P).length===1;delete P[e.pointerId];if(wasOne&&!moved){var n=Date.now();if(n-last<300){zoomAt(e.clientX,e.clientY,s>mn*1.5?mn:mn*3);last=0;}else last=n;}}
+zb.addEventListener('pointerup',up);zb.addEventListener('pointercancel',function(e){delete P[e.pointerId];});
+})();
+</script>
+<script>
+(function(){var d=document.documentElement,b=document.getElementById('th');if(!b)return;
+var mq=window.matchMedia?matchMedia('(prefers-color-scheme: dark)'):null;
+function cur(){return d.getAttribute('data-theme')||(mq&&mq.matches?'dark':'light');}
+function lab(){b.textContent=cur()==='dark'?'Light':'Dark';}
+b.addEventListener('click',function(){var n=cur()==='dark'?'light':'dark';d.setAttribute('data-theme',n);try{localStorage.setItem('theme',n);}catch(e){}lab();});
+if(mq&&mq.addEventListener)mq.addEventListener('change',lab);lab();})();
+</script>
+<script>
+(function(){
+var h=document.documentElement;
+if(!/(^|\s)k(\s|$)/.test(h.className))return;
+try{
+var main=document.querySelector('main');if(!main)return;
+var G=32,W=0,PH=0,pg=0,np=1,fs=1.25,KEY='kpg:'+location.pathname,tm=null;
+function ls(k,v){try{if(v===undefined)return localStorage.getItem(k);localStorage.setItem(k,v);}catch(e){}return null;}
+var s0=parseFloat(ls('kfs'));if(s0>0.8&&s0<2.6)fs=s0;
+var kpn=main.querySelector('#kpn'),dP=kpn?kpn.getAttribute('data-prev'):'',dN=kpn?kpn.getAttribute('data-next'):'',lP=kpn?kpn.getAttribute('data-pl'):'',lN=kpn?kpn.getAttribute('data-nl'):'';
+var kp=document.createElement('div');kp.id='kp';
+while(main.firstChild)kp.appendChild(main.firstChild);
+main.appendChild(kp);
+var f=document.createElement('div');f.id='kf';
+// One bar at the top, so the whole screen below it is for reading: the site's own links (Index, Contents) first, then the page controls
+var nav='',tl=document.querySelectorAll('.top a.btn');
+for(var t=0;t<tl.length;t++){if(tl[t].id==='kt'||tl[t].getAttribute('aria-label'))continue;nav+='<a href="'+tl[t].getAttribute('href')+'">'+(tl[t].textContent||'').replace(/^\s*\u2630\s*/,'')+'</a>';}
+f.innerHTML=nav+'<button id="kfm" type="button">A&minus;</button><button id="kfp" type="button">A+</button><button id="kpv" type="button">&lsaquo; Back</button><span id="kn">1 / 1</span><button id="knx" type="button">Next &rsaquo;</button><a href="?kindle=0">Exit</a>';
+main.parentNode.insertBefore(f,main);
+h.className+=' kp';
+var kn=document.getElementById('kn'),bp=document.getElementById('kpv'),bn=document.getElementById('knx');
+function lay(keep){
+  var fr=np>1?pg/(np-1):0;
+  document.body.style.height=window.innerHeight+'px';
+  document.body.style.fontSize=fs+'em';
+  var cs=getComputedStyle(main);
+  W=Math.floor(main.clientWidth-parseFloat(cs.paddingLeft)-parseFloat(cs.paddingRight));
+  PH=Math.floor(main.clientHeight-parseFloat(cs.paddingTop)-parseFloat(cs.paddingBottom));
+  if(W<100||PH<100)return;
+  kp.style.width=W+'px';kp.style.height=PH+'px';
+  kp.style.webkitColumnWidth=W+'px';kp.style.columnWidth=W+'px';
+  kp.style.webkitColumnGap=G+'px';kp.style.columnGap=G+'px';
+  var im=kp.getElementsByTagName('img');
+  for(var i=0;i<im.length;i++)im[i].style.maxHeight=(PH-12)+'px';
+  var r0=kp.getBoundingClientRect().left,le=kp.lastElementChild,rt=le?le.getBoundingClientRect().right-r0:0;
+  var w=Math.max(kp.scrollWidth,rt);
+  np=Math.max(1,Math.ceil((w+G-4)/(W+G)));
+  pg=keep===false?pg:Math.round(fr*(np-1));
+  pg=Math.max(0,Math.min(np-1,pg));
+}
+function show(){
+  var tx='translateX('+(-pg*(W+G))+'px)';
+  kp.style.webkitTransform=tx;kp.style.transform=tx;
+  kn.textContent=(pg+1)+' / '+np;
+  bp.disabled=pg<=0&&!dP;bn.disabled=pg>=np-1&&!dN;
+  bp.innerHTML=(pg<=0&&dP)?'&lsaquo; Previous '+lP:'&lsaquo; Back';
+  bn.innerHTML=(pg>=np-1&&dN)?'Next '+lN+' &rsaquo;':'Next &rsaquo;';
+  main.scrollLeft=0;main.scrollTop=0;window.scrollTo(0,0);
+  ls(KEY,np>1?String(pg/(np-1)):'0');
+}
+function go(n){pg=Math.max(0,Math.min(np-1,n));show();}
+// At the last page Next goes on to the next chapter (or the next book); at the first page Back goes to the end of the previous one
+function leave(href,toEnd){try{var u=document.createElement('a');u.href=href;ls('kpg:'+u.pathname,toEnd?'1':'0');}catch(e){}location.href=href;}
+function nextP(){if(pg<np-1)go(pg+1);else if(dN)leave(dN,false);}
+function prevP(){if(pg>0)go(pg-1);else if(dP)leave(dP,true);}
+function sched(){clearTimeout(tm);tm=setTimeout(function(){lay(true);show();},60);}
+function toId(id){
+  var el=id&&document.getElementById(id);if(!el)return false;
+  var d=el.getBoundingClientRect().left-kp.getBoundingClientRect().left;
+  go(Math.floor((d+2)/(W+G)));return true;
+}
+function closest(n,sel){
+  var m=Element.prototype.matches||Element.prototype.webkitMatchesSelector||Element.prototype.msMatchesSelector;
+  while(n&&n.nodeType===1){if(m.call(n,sel))return n;n=n.parentNode;}
+  return null;
+}
+lay(false);
+var hid=location.hash?decodeURIComponent(location.hash.slice(1)):'';
+if(!(hid&&toId(hid))){
+  var sv=parseFloat(ls(KEY));
+  if(sv>=0&&sv<=1)pg=Math.round(sv*(np-1));
+  show();
+}
+document.addEventListener('click',function(e){
+  var n=e.target,a=closest(n,'a[href^="#"]');
+  if(a&&closest(a,'#kp')){e.preventDefault();toId(decodeURIComponent(a.getAttribute('href').slice(1)));return;}
+  if(closest(n,'a,button,summary,input,#kf,#zb,#zx,.top')||n.tagName==='IMG')return;
+  if(e.clientX/window.innerWidth<0.3)prevP();else nextP();
+});
+bp.addEventListener('click',prevP);
+bn.addEventListener('click',nextP);
+document.getElementById('kfm').addEventListener('click',function(){fs=Math.max(0.9,Math.round((fs-0.1)*10)/10);ls('kfs',String(fs));lay(true);show();});
+document.getElementById('kfp').addEventListener('click',function(){fs=Math.min(2.4,Math.round((fs+0.1)*10)/10);ls('kfs',String(fs));lay(true);show();});
+document.addEventListener('keydown',function(e){
+  var k=e.key;
+  if(k==='ArrowRight'||k==='PageDown'||k===' ')nextP();
+  else if(k==='ArrowLeft'||k==='PageUp')prevP();
+});
+main.addEventListener('scroll',function(){main.scrollLeft=0;main.scrollTop=0;});
+window.addEventListener('resize',sched);window.addEventListener('orientationchange',sched);window.addEventListener('load',sched);
+document.addEventListener('toggle',sched,true);
+kp.addEventListener('load',function(e){if(e.target&&e.target.tagName==='IMG')sched();},true);
+}catch(err){h.className=h.className.replace(/(^|\s)kp(\s|$)/,' ');}
+})();
+</script></body></html>

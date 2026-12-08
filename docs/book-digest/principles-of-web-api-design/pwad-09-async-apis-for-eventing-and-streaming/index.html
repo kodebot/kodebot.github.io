@@ -1,0 +1,584 @@
+<!doctype html>
+<html lang="en-GB"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex,nofollow,noarchive,nosnippet">
+<meta name="referrer" content="no-referrer">
+<title>Principles of Web API Design 9: Async APIs for Eventing and Streaming</title>
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/book-digest/style.css">
+<script>
+(function(){var d=document.documentElement,q=location.search,m=null;
+try{var th=localStorage.getItem('theme');if(th=='dark'||th=='light')d.setAttribute('data-theme',th);}catch(e){}
+try{if(/[?&]kindle=1/.test(q)){localStorage.setItem('kmode','1');document.cookie='kmode=1;path=/book-digest;max-age=31536000';}
+else if(/[?&]kindle=0/.test(q)){localStorage.setItem('kmode','0');document.cookie='kmode=0;path=/book-digest;max-age=31536000';}}catch(e){}
+try{m=localStorage.getItem('kmode');}catch(e){}
+if(m===null){var c=document.cookie.match(/(?:^|; )kmode=(\d)/);if(c)m=c[1];}
+if(/[?&]kindle=1/.test(q))m='1';else if(/[?&]kindle=0/.test(q))m='0';
+if(m==='1'||(m!=='0'&&/Kindle|Silk|KF[A-Z]{2,}|Kobo/i.test(navigator.userAgent))){d.className+=' k';d.setAttribute('data-theme','light');}})();
+</script></head><body>
+<div class="top"><a class="btn" href="/book-digest/">&#9776; Index</a><a class="btn" href="/book-digest/principles-of-web-api-design/">Contents</a><span class="ttl">Principles Of Web Api Design</span><span class="sp"></span><a class="btn" href="/book-digest/principles-of-web-api-design/pwad-08-rpc-and-query-based-api-design/" aria-label="Previous">&lsaquo; Prev</a><a class="btn" href="/book-digest/principles-of-web-api-design/pwad-10-from-apis-to-microservices/" aria-label="Next">Next &rsaquo;</a><button class="btn" id="th" type="button" title="Switch between light and dark theme">Dark</button><a class="btn" id="kt" href="?kindle=1" title="Page-turning view for e-readers">Kindle</a></div>
+<main>
+<div id="kpn" hidden data-prev="/book-digest/principles-of-web-api-design/pwad-08-rpc-and-query-based-api-design/" data-pl="chapter" data-next="/book-digest/principles-of-web-api-design/pwad-10-from-apis-to-microservices/" data-nl="chapter"></div><h1 id="principles-of-web-api-design-9-async-apis-for-eventing-and-streaming">Principles of Web API Design 9: Async APIs for Eventing and Streaming</h1>
+<p>Source: James Higginbotham, <em>Principles of Web API Design</em>, Addison-Wesley, 2021, chapter 9. Own-words digest; listings summarised in condensed form. Previous: <a href="/book-digest/principles-of-web-api-design/pwad-08-rpc-and-query-based-api-design/">Principles of Web API Design 8: RPC and Query-Based API Design</a>. Next: <a href="/book-digest/principles-of-web-api-design/pwad-10-from-apis-to-microservices/">Principles of Web API Design 10: From APIs to Microservices</a>.</p>
+<div class="callout c-abstract"><div class="callout-title">Takeaways</div><div class="callout-body">
+<ul>
+<li>Synchronous APIs cannot tell clients when something changes, so clients <strong>poll</strong>, which is complex, wasteful and slow. <strong>Async APIs</strong> let the server start the conversation, so others can build new capabilities on events without the API team. GitHub webhooks spawned a hosted CI/CD market.</li>
+<li>Messages are <strong>commands</strong>, <strong>replies</strong> or <strong>events</strong>, and are <strong>immutable</strong>. Brokers distribute via <strong>queues</strong> (one receiver) or <strong>topics</strong> (all receivers). <strong>Streams</strong> (Kafka, Pulsar, Kinesis) are append-only logs that clients replay from their own offsets.</li>
+<li>Four async styles: <strong>webhooks</strong> (server POSTs; server-to-server), <strong>SSE</strong> (server push over long-lived HTTP), <strong>WebSocket</strong> (full duplex with a subprotocol) and <strong>gRPC streaming</strong> (HTTP/2; mostly service-to-service).</li>
+<li>Design commands with enough detail and a language-neutral format; choose <strong>thin events</strong> (notify, then fetch) or <strong>event-carried state transfer</strong> (full snapshot, nested). Plan batching and ordering (clock skew, Lamport clocks).</li>
+<li>Document with the <strong>AsyncAPI</strong> specification.</li>
+</ul>
+</div></div>
+<h2 id="chapter-opening">Chapter opening</h2>
+<ul>
+<li>Alan Kay's epigraph: safety lies in encapsulation; scalability lies in how messaging is done.</li>
+<li>Request/response styles (REST, query, RPC) are easy to grasp, but the server cannot announce resource changes or completed multi-party workflows
+<ul>
+<li>the client must always ask first (figure 9.1).</li>
+</ul>
+</li>
+<li><strong>Async APIs</strong>
+<ul>
+<li>move the conversation from client-originated to <strong>server-originated</strong></li>
+<li>Clients react to events; new capabilities can grow from one event type without the owning team</li>
+<li>This chapter covers challenges, patterns, and designing and documenting async APIs from the chapter 6 profiles.</li>
+</ul>
+</li>
+</ul>
+<h2 id="the-problem-with-api-polling">The problem with API polling</h2>
+<ul>
+<li><strong>API polling</strong>
+<ul>
+<li>means periodically checking for new or changed resources</li>
+<li>It works on almost any request/response API, but change detection is complex and wasteful, and the user experience suffers: fetch the collection, compare with the last copy, and work out what is new.</li>
+</ul>
+</li>
+<li>Extra pains:
+<ul>
+<li>default sorting is often oldest-first, so the client fetches everything and tracks seen IDs</li>
+<li><strong>rate limits</strong> may block polling often enough to notice changes quickly</li>
+<li>the data may not reveal whether a specific event, such as a modification, happened.</li>
+</ul>
+</li>
+<li>Ideally the server tells interested clients, which plain HTTP request/response cannot do. Async APIs <strong>push notifications</strong> instead.</li>
+</ul>
+<h2 id="async-apis-create-new-possibilities">Async APIs create new possibilities</h2>
+<ul>
+<li>Async APIs are digital capabilities too, alongside ones like customer profile search or registration. They enable:
+<ul>
+<li><strong>reacting to business events in real time</strong>, as state changes happen</li>
+<li><strong>extending solutions with message streams</strong>: surfacing internal events beside existing APIs so new solutions build on them event-driven</li>
+<li><strong>efficiency</strong>: no constant polling, so less infrastructure is needed.</li>
+</ul>
+</li>
+</ul>
+<p><strong>Case study: GitHub webhooks created a CI/CD marketplace</strong></p>
+<ul>
+<li>Git supports local scripts that react to repository events
+<ul>
+<li>GitHub was one of the first to turn those hooks into <strong>webhooks</strong>, POSTing to anyone's URL when new code was pushed, which could trigger builds.</li>
+</ul>
+</li>
+<li>CI/CD tools once installed on-premises could then be sold as SaaS, granted permission to receive the webhook
+<ul>
+<li>In the author's telling, that one notification created a whole market of hosted CI/CD.</li>
+</ul>
+</li>
+</ul>
+<h2 id="a-review-of-messaging-fundamentals">A review of messaging fundamentals</h2>
+<ul>
+<li>A <strong>producer</strong> publishes a message to a <strong>receiver</strong>: a local function, another process, a remote server, or middleware such as a broker.</li>
+</ul>
+<p><img src="/book-digest/principles-of-web-api-design/img/pwad-09-messages.svg" alt="Figure 9.2 idea: message types" loading="lazy" /></p>
+<ul>
+<li><strong>Command</strong> (request): asks for work now or later, imperatively named: <code>CreateOrder</code>, <code>RegisterPayment</code>.</li>
+<li><strong>Reply</strong> (response): the outcome of a command, suffixed Result or Reply: <code>CreateOrderReply</code>, <code>RegisterPaymentResult</code>. Not every command gets one.</li>
+<li><strong>Event</strong>: something that happened, in the past tense: <code>OrderCreated</code>, <code>PaymentSubmitted</code>. Used for business events, workflow state changes, and data created or modified.</li>
+<li><strong>Messages are immutable.</strong> To change one, publish a new message, adding a <strong>correlation identifier</strong> to link it to the original if needed.</li>
+</ul>
+<p><strong>Messaging styles and locality</strong></p>
+<ul>
+<li>Styles:
+<ul>
+<li><strong>synchronous</strong>: the producer waits for the receiver's reply</li>
+<li><strong>asynchronous</strong>: each side works in its own time; the producer does other work while the receiver gets to the message.</li>
+</ul>
+</li>
+<li>Localities:
+<ul>
+<li><strong>local</strong>:
+<ul>
+<li>within one process, such as Smalltalk objects or actor frameworks like Vlingo (<a href="https://vlingo.io" target="_blank" rel="noopener noreferrer">https://vlingo.io</a>)</li>
+<li>a &quot;mailbox&quot; sits between producer and consumer, sometimes processed in parallel across threads or cores</li>
+</ul>
+</li>
+<li><strong>interprocess</strong>: same host, separate processes, such as UNIX sockets or DDE</li>
+<li><strong>distributed</strong>: across hosts over a network: AMQP or MQTT brokers, SOAP services, REST APIs.</li>
+</ul>
+</li>
+<li>Style plus locality determines what a message-based solution can do.</li>
+</ul>
+<p><strong>The elements of a message</strong></p>
+<ul>
+<li>Discussions focus on the <strong>body</strong> (JSON, XML, binary or text), sometimes wrapped in an <strong>envelope</strong> with metadata about contents and publisher.</li>
+<li><strong>Protocol semantics</strong>
+<ul>
+<li>count too: HTTP, MQTT and AMQP headers carry timestamps, time-to-live, priority or quality of service</li>
+<li>A message is not fully described without them (figure 9.3 labels the parts of a REST request and response).</li>
+</ul>
+</li>
+</ul>
+<h2 id="understanding-message-brokers">Understanding message brokers</h2>
+<ul>
+<li>A <strong>broker</strong> sits between producers and receivers, loosening coupling: producers know only the broker. Examples:
+<ul>
+<li>RabbitMQ (<a href="https://www.rabbitmq.com" target="_blank" rel="noopener noreferrer">https://www.rabbitmq.com</a>)</li>
+<li>ActiveMQ (<a href="http://activemq.apache.org/index.html" target="_blank" rel="noopener noreferrer">http://activemq.apache.org/index.html</a>)</li>
+<li>Jmqtt (<a href="https://github.com/Cicizz/jmqtt" target="_blank" rel="noopener noreferrer">https://github.com/Cicizz/jmqtt</a>).</li>
+</ul>
+</li>
+<li>Typical features:
+<ul>
+<li><strong>transactional boundaries</strong>: publish or mark delivered only on commit</li>
+<li><strong>durable subscriptions</strong>: store messages for offline receivers until they reconnect (<strong>store and forward</strong>)</li>
+<li><strong>acknowledgement mode</strong>: delivered counts as done either automatically or only when the client confirms processing, trading performance against recovery</li>
+<li><strong>failure handling</strong>: redeliver to another receiver if one fails, governed by the acknowledgement mode</li>
+<li><strong>dead letter queue</strong>: holds messages that failed with unrecoverable errors, for automated or manual review</li>
+<li><strong>priority and TTL</strong>: order delivery and drop stale messages</li>
+<li><strong>standards-based connectivity</strong>: AMQP, JMS for Java, and other bindings.</li>
+</ul>
+</li>
+</ul>
+<p><img src="/book-digest/principles-of-web-api-design/img/pwad-09-queue-topic.svg" alt="Figures 9.4 and 9.5: queue vs topic" loading="lazy" /></p>
+<ul>
+<li><strong>Point-to-point (queues)</strong>:
+<ul>
+<li>the broker picks <strong>one</strong> subscriber per message, round robin or similar, and reassigns it if processing times out</li>
+<li>Suits <strong>commands</strong> and background jobs that must run once, avoiding duplicates.</li>
+</ul>
+</li>
+<li><strong>Fanout (topics)</strong>: <strong>every</strong> current subscriber gets a copy, whether or not all process it. Subscribers work independently and in parallel, unaware of each other or the publisher.</li>
+<li>Vendor terms vary. RabbitMQ, for example, calls general broadcast &quot;fanout&quot; and selective broadcast &quot;topics&quot;, so read the vendor's docs.</li>
+</ul>
+<h2 id="message-streaming-fundamentals">Message streaming fundamentals</h2>
+<ul>
+<li>Brokers are usually transactional and manage durable subscription state, which limits scalability
+<ul>
+<li><strong>Streaming</strong> keeps the fanout push model but moves responsibilities to clients</li>
+<li>Examples:</li>
+<li>Apache Kafka (<a href="https://kafka.apache.org" target="_blank" rel="noopener noreferrer">https://kafka.apache.org</a>)</li>
+<li>Apache Pulsar (<a href="https://pulsar.apache.org" target="_blank" rel="noopener noreferrer">https://pulsar.apache.org</a>)</li>
+<li>Amazon Kinesis (<a href="https://aws.amazon.com/kinesis" target="_blank" rel="noopener noreferrer">https://aws.amazon.com/kinesis</a>).</li>
+</ul>
+</li>
+<li>Messages live in an <strong>append-only log</strong>, kept forever or for a retention period
+<ul>
+<li>Subscribers can read from <strong>any point</strong> in the history, to replay or resume</li>
+<li>The <strong>client tracks its last message</strong> and handles its own error recovery.</li>
+</ul>
+</li>
+</ul>
+<p><img src="/book-digest/principles-of-web-api-design/img/pwad-09-stream.svg" alt="Figure 9.6 idea: log and offsets" loading="lazy" /></p>
+<ul>
+<li>Offsets enable:
+<ul>
+<li>near real-time processing and analytics, thanks to scalable, low-latency servers</li>
+<li>testing code changes against historical messages before production</li>
+<li>experimental analytics on history</li>
+<li>auditing without subscribing to every queue and topic</li>
+<li>feeding data warehouses or lakes without traditional ETL.</li>
+</ul>
+</li>
+<li>Instead of sharing or replicating a data store, each data change goes to a topic, and consumers process it, cache it locally or analyse it.</li>
+</ul>
+<p><strong>Message streaming considerations</strong></p>
+<ul>
+<li><strong>Duplicates</strong>: if a consumer fails before saving its position, it will reprocess messages, so handle duplicates.</li>
+<li><strong>No filtering</strong>: brokers can filter by values; streams make receivers read everything from an offset, or add tools such as Apache Spark.</li>
+<li><strong>Limited authorisation</strong>: fine-grained control is limited or absent, so check vendors. Emerging stream-to-REST bridges may let gateways enforce more.</li>
+</ul>
+<h2 id="async-api-styles">Async API styles</h2>
+<p><strong>Server notification using webhooks</strong></p>
+<ul>
+<li>The API server POSTs a notification to a URL the subscriber registered (for example, <code>https://myapp/callbacks/new-tasks</code> for new tasks)
+<ul>
+<li>Unlike in-process callbacks, they travel over the Web.</li>
+</ul>
+</li>
+<li>Jeff Lindsay coined &quot;webhooks&quot; in 2007 (<a href="https://web.archive.org/web/20180630220036/http:/progrium.com/blog/2007/05/03/web-hooks-to-revolutionize-the-web" target="_blank" rel="noopener noreferrer">https://web.archive.org/web/20180630220036/http:/progrium.com/blog/2007/05/03/web-hooks-to-revolutionize-the-web</a>)
+<ul>
+<li>The <strong>REST Hooks</strong> patterns (<a href="https://resthooks.org" target="_blank" rel="noopener noreferrer">https://resthooks.org</a>) standardise managing and securing subscriptions.</li>
+</ul>
+</li>
+<li>The receiver must be network-reachable and run its own server, so webhooks suit <strong>server-to-server</strong>, not browsers or mobile apps (figure 9.7).</li>
+<li>Plan for delivery failures, securing the traffic, and slow acknowledgements; see the REST Hooks docs (<a href="https://resthooks.org/docs" target="_blank" rel="noopener noreferrer">https://resthooks.org/docs</a>).</li>
+<li>(The text points to figure 9.6 for the webhook sequence; it is figure 9.7.)</li>
+</ul>
+<p><strong>Server push using Server-Sent Events</strong></p>
+<ul>
+<li><strong>SSE</strong>
+<ul>
+<li>builds on the <strong>EventSource</strong> browser interface (<a href="https://developer.mozilla.org/en-US/docs/Web/API/EventSource" target="_blank" rel="noopener noreferrer">https://developer.mozilla.org/en-US/docs/Web/API/EventSource</a>), standardised with HTML5 at the W3C</li>
+<li>A long-lived HTTP connection lets the server push events, increasingly to servers as well as browsers.</li>
+</ul>
+</li>
+<li>Messages can carry event names, comments, single or multi-line text data (multiple <code>data:</code> lines), and event IDs.</li>
+<li>Clients GET with <code>Accept: text/event-stream</code>, so one operation can serve JSON or XML by content negotiation, or SSE (figure 9.8). Events are separated by newlines. After a dropped connection, the client reconnects with <strong><code>Last-Event-ID</code></strong> to recover missed events.</li>
+<li>Use cases:
+<ul>
+<li>keep a browser or mobile UI in sync with server state</li>
+<li>receive business events over HTTP without access to an internal RabbitMQ or Kafka</li>
+<li>stream long-running query or aggregation results incrementally.</li>
+</ul>
+</li>
+<li>Poor fit when:
+<ul>
+<li>the gateway cannot hold long connections or times out quickly (for example under 30 seconds), forcing frequent reconnects</li>
+<li>some target browsers lack support (MDN list: <a href="https://developer.mozilla.org/en-US/docs/Web/API/Server-sent_events" target="_blank" rel="noopener noreferrer">https://developer.mozilla.org/en-US/docs/Web/API/Server-sent_events</a>)</li>
+<li>you need bidirectional traffic; SSE is push only, so use WebSocket.</li>
+</ul>
+</li>
+</ul>
+<p><strong>Bidirectional notification via WebSocket</strong></p>
+<ul>
+<li><strong>WebSocket</strong> tunnels a full-duplex <strong>subprotocol</strong> over one TCP connection started with HTTP. Clients send requests while the server pushes events and responses.</li>
+<li>It is an IETF standard, RFC 6455 (<a href="https://tools.ietf.org/html/rfc6455" target="_blank" rel="noopener noreferrer">https://tools.ietf.org/html/rfc6455</a>). Most browsers support it, and the HTTP start helps it pass corporate proxies.</li>
+<li>After the handshake it does not behave like HTTP
+<ul>
+<li>you choose a text or binary subprotocol, many registered with IANA (<a href="https://www.iana.org/assignments/websocket/websocket.xhtml" target="_blank" rel="noopener noreferrer">https://www.iana.org/assignments/websocket/websocket.xhtml</a>). Figure 9.9 shows a plain-text chat.</li>
+</ul>
+</li>
+<li>More complex than SSE, but needed when the client must also send on the same connection.</li>
+</ul>
+<p><strong>gRPC streaming</strong></p>
+<ul>
+<li>HTTP/1.1 needs several TCP connections for concurrency; each costs a new socket and negotiation, though they load-balance easily.</li>
+<li><strong>HTTP/2</strong>,
+<ul>
+<li>built on Google's SPDY work, <strong>multiplexes</strong> many simultaneous requests over one connection, all at once rather than one after another as with keep-alive</li>
+<li>Servers can also <strong>push</strong> resources unasked.</li>
+</ul>
+</li>
+<li>gRPC uses HTTP/2's bidirectional support, so async APIs sit beside ordinary RPC methods in one protocol
+<ul>
+<li>Three options: client-to-server, server-to-client and bidirectional streaming (figure 9.10).</li>
+</ul>
+</li>
+<li>No subprotocol choice is needed (Protocol Buffers by default), but browsers lack native support
+<ul>
+<li>grpc-web (<a href="https://github.com/grpc/grpc-web" target="_blank" rel="noopener noreferrer">https://github.com/grpc/grpc-web</a>) bridges with limits. So it is mostly <strong>service-to-service</strong>.</li>
+</ul>
+</li>
+</ul>
+<h2 id="selecting-an-async-api-style">Selecting an async API style</h2>
+<p><img src="/book-digest/principles-of-web-api-design/img/pwad-09-styles.svg" alt="Choosing a style" loading="lazy" /></p>
+<ul>
+<li><strong>Webhooks</strong>:
+<ul>
+<li>the only style that is <strong>server-originated</strong>, needing no client connection first. Use for server-to-server</li>
+<li>browsers and mobile apps cannot host the callback, and firewalled subscribers cannot be reached.</li>
+</ul>
+</li>
+<li><strong>SSE</strong>: usually the easiest on both sides, with limited browser support and no bidirectional traffic. Use for server push that follows RESTful design.</li>
+<li><strong>WebSocket</strong>: more complex because of subprotocols, but bidirectional and broadly supported in browsers.</li>
+<li><strong>gRPC streaming</strong>: all infrastructure and subscribers must handle HTTP/2. Bidirectional; best for service-to-service or infrastructure management APIs.</li>
+</ul>
+<h2 id="designing-async-apis">Designing async APIs</h2>
+<ul>
+<li>Like request/response design: start from the modelled resources and the events listed in each profile, then decide which <strong>commands and events</strong> help consumers.</li>
+</ul>
+<p><strong>Command messages</strong></p>
+<ul>
+<li>Include everything needed to do the work, and optionally where to publish the result: a URL to POST to, a broker topic, or a shared store such as Amazon S3.</li>
+<li>Avoid language-specific object serialization, which limits consumers. Use a language-neutral format: UBER, Avro, Protocol Buffers, JSON or XML. Condensed from the book's example:</li>
+</ul>
+<pre class="hl"><code><span class="p">{</span>
+<span class="w">  </span><span class="nt">"messageType"</span><span class="p">:</span><span class="w"> </span><span class="s2">"customerAddress.update"</span><span class="p">,</span>
+<span class="w">  </span><span class="nt">"requestId"</span><span class="p">:</span><span class="w"> </span><span class="s2">"123f4567"</span><span class="p">,</span>
+<span class="w">  </span><span class="nt">"updatedAt"</span><span class="p">:</span><span class="w"> </span><span class="s2">"2020-01-14T02:56:45Z"</span><span class="p">,</span>
+<span class="w">  </span><span class="nt">"customerId"</span><span class="p">:</span><span class="w"> </span><span class="s2">"330001003"</span><span class="p">,</span>
+<span class="w">  </span><span class="nt">"newBillingAddress"</span><span class="p">:</span><span class="w"> </span><span class="p">{</span>
+<span class="w">    </span><span class="nt">"addressLine1"</span><span class="p">:</span><span class="w"> </span><span class="s2">"..."</span><span class="p">,</span>
+<span class="w">    </span><span class="nt">"addressCity"</span><span class="p">:</span><span class="w"> </span><span class="s2">"..."</span><span class="p">,</span>
+<span class="w">    </span><span class="nt">"addressPostalCode"</span><span class="p">:</span><span class="w"> </span><span class="s2">"..."</span>
+<span class="w">  </span><span class="p">}</span>
+<span class="p">}</span>
+</code></pre>
+<ul>
+<li>Add a <code>replyTo</code> callback URL, or let others listen for a <code>customerAddress.updated</code> event, for example to update a third-party billing system.</li>
+</ul>
+<p><img src="/book-digest/principles-of-web-api-design/img/pwad-09-events.svg" alt="Thin vs fat events" loading="lazy" /></p>
+<p><strong>Event notifications (thin events)</strong></p>
+<ul>
+<li>Carry just enough for subscribers to decide whether they care. Subscribers then <strong>fetch the latest representation</strong>, avoiding stale data
+<ul>
+<li>hypermedia links tie the event to those API operations:</li>
+</ul>
+</li>
+</ul>
+<pre class="hl"><code><span class="p">{</span>
+<span class="w">  </span><span class="nt">"eventType"</span><span class="p">:</span><span class="w"> </span><span class="s2">"customerAddress.updated"</span><span class="p">,</span>
+<span class="w">  </span><span class="nt">"eventId"</span><span class="p">:</span><span class="w"> </span><span class="s2">"123e4567"</span><span class="p">,</span>
+<span class="w">  </span><span class="nt">"updatedAt"</span><span class="p">:</span><span class="w"> </span><span class="s2">"2020-01-14T03:56:45Z"</span><span class="p">,</span>
+<span class="w">  </span><span class="nt">"customerId"</span><span class="p">:</span><span class="w"> </span><span class="s2">"330001003"</span><span class="p">,</span>
+<span class="w">  </span><span class="nt">"_links"</span><span class="p">:</span><span class="w"> </span><span class="p">[</span>
+<span class="w">    </span><span class="p">{</span><span class="w"> </span><span class="nt">"rel"</span><span class="p">:</span><span class="w"> </span><span class="s2">"self"</span><span class="p">,</span><span class="w"> </span><span class="nt">"href"</span><span class="p">:</span><span class="w"> </span><span class="s2">"/events/123e4567"</span><span class="w"> </span><span class="p">},</span>
+<span class="w">    </span><span class="p">{</span>
+<span class="w">      </span><span class="nt">"rel"</span><span class="p">:</span><span class="w"> </span><span class="s2">"customer"</span><span class="p">,</span>
+<span class="w">      </span><span class="nt">"href"</span><span class="p">:</span><span class="w"> </span><span class="s2">"/customers/330001003"</span>
+<span class="w">    </span><span class="p">}</span>
+<span class="w">  </span><span class="p">]</span>
+<span class="p">}</span>
+</code></pre>
+<ul>
+<li>Good for frequently changing resources. They may also list which properties changed.</li>
+</ul>
+<p><strong>Event-carried state transfer events</strong></p>
+<ul>
+<li>Carry <strong>all</strong> information at event time, so subscribers need not call the API, though they may enrich it. Preferred when:
+<ul>
+<li>subscribers want a snapshot, not a few details and links</li>
+<li>state changes flow through streams for <strong>replay</strong>, which needs complete point-in-time snapshots</li>
+<li>services communicate this way, where full representations avoid extra API traffic and tighter coupling.</li>
+</ul>
+</li>
+<li>Mirror the API representation where possible; update events may deviate to include <strong>old and new values</strong>.</li>
+<li>For medium to large payloads, <strong>nest</strong> related properties (<code>previousBillingAddress { … }</code>, <code>newBillingAddress { … }</code>) rather than flattening (<code>previousBillingAddressLine1</code>, <code>newBillingAddressLine1</code>, …)
+<ul>
+<li>Nesting scopes names, avoids collisions, and lets consumers reuse one address value object to diff or display changes.</li>
+</ul>
+</li>
+</ul>
+<p><strong>Event batching</strong></p>
+<ul>
+<li>Some designs group events per notification, by time window, count or other factors. Subscribers must then handle one or more events each time. Two shapes:
+<ul>
+<li>a plain <strong>array</strong> of events, even when it holds one</li>
+<li>an <strong>envelope</strong> with batch metadata (<code>meta</code>) and an <code>events</code> array.</li>
+</ul>
+</li>
+<li>(The envelope example's <code>meta</code> object is not valid JSON as printed.)</li>
+</ul>
+<p><strong>Event ordering</strong></p>
+<ul>
+<li>Ordered delivery is usual but not guaranteed: receivers come back online and catch up while new messages arrive, brokers may not guarantee order, and complex systems mix brokers and styles.</li>
+<li>One broker may offer sequence numbers or received-time ordering
+<ul>
+<li>Across hosts, timestamps are unreliable because of <strong>clock skew</strong>, so use a <strong>central sequence generator</strong>, and study distributed synchronisation such as <strong>Lamport clocks</strong> (<a href="https://en.wikipedia.org/wiki/Lamport_timestamp" target="_blank" rel="noopener noreferrer">https://en.wikipedia.org/wiki/Lamport_timestamp</a>).</li>
+</ul>
+</li>
+</ul>
+<h2 id="documenting-async-apis">Documenting async APIs</h2>
+<ul>
+<li>The <strong>AsyncAPI</strong> specification (<a href="https://www.asyncapi.com" target="_blank" rel="noopener noreferrer">https://www.asyncapi.com</a>) describes async channels across brokers, SSE, Kafka-style streams and IoT protocols like MQTT, defining message schemas and protocol bindings
+<ul>
+<li>It is separate from OpenAPI but inspired by it, with a similar format</li>
+<li>Sketch after listing 9.1:</li>
+</ul>
+</li>
+</ul>
+<pre class="hl"><code><span class="c1"># Shopping-API-events-v1.asyncapi.yaml</span>
+<span class="nt">asyncapi</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">2.0.0</span>
+<span class="nt">info</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">title</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">Shopping API Events</span>
+<span class="w">  </span><span class="nt">version</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">1.0.0</span>
+<span class="nt">channels</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">carts.itemAdded</span><span class="p">:</span>
+<span class="w">    </span><span class="nt">subscribe</span><span class="p">:</span>
+<span class="w">      </span><span class="nt">message</span><span class="p">:</span>
+<span class="w">        </span><span class="nt">$ref</span><span class="p">:</span><span class="w"> </span><span class="s">'#/components/messages/CartItemAdded'</span>
+<span class="nt">components</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">messages</span><span class="p">:</span>
+<span class="w">    </span><span class="nt">CartItemAdded</span><span class="p">:</span>
+<span class="w">      </span><span class="nt">payload</span><span class="p">:</span>
+<span class="w">        </span><span class="nt">type</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">object</span>
+<span class="w">        </span><span class="nt">properties</span><span class="p">:</span>
+<span class="w">          </span><span class="nt">cartId</span><span class="p">:</span>
+<span class="w">            </span><span class="nt">type</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">string</span>
+<span class="w">          </span><span class="nt">bookId</span><span class="p">:</span>
+<span class="w">            </span><span class="nt">type</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">string</span>
+<span class="w">          </span><span class="nt">quantity</span><span class="p">:</span>
+<span class="w">            </span><span class="nt">type</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">integer</span>
+</code></pre>
+<ul>
+<li>The full listing also defines a <code>books.searched</code> channel whose <code>BooksSearched</code> payload records the query, category and release-date filters, and gives each property a description.</li>
+<li><strong>Protocol bindings</strong> per channel let one message definition serve brokers, SSE and streams. Examples are in the workshop repository (<a href="https://bit.ly/align-define-design-examples" target="_blank" rel="noopener noreferrer">https://bit.ly/align-define-design-examples</a>).</li>
+</ul>
+<h2 id="summary-points">Summary points</h2>
+<ul>
+<li>Design APIs as both synchronous request/response operations <strong>and</strong> async events.</li>
+<li>Pushed events let other teams build new capabilities, even products, on the original API, making it more innovative and transformative.</li>
+</ul>
+<details class="callout c-note"><summary>Terms to carry forward</summary><div class="callout-body">
+<ul>
+<li><strong>API polling</strong>: repeatedly asking for changes.</li>
+<li><strong>Command / reply / event</strong>: the three message kinds; messages are immutable.</li>
+<li><strong>Queue vs topic</strong>: one receiver vs every receiver.</li>
+<li><strong>Stream / offset</strong>: an append-only log; the consumer's position in it.</li>
+<li><strong>Webhook, SSE, WebSocket, gRPC streaming</strong>: the async styles.</li>
+<li><strong>Thin event vs event-carried state transfer</strong>: notify and fetch vs full snapshot.</li>
+<li><strong>AsyncAPI</strong>: the async description format.</li>
+</ul>
+</div></details>
+<h2 id="q-a">Q&amp;A</h2>
+<h2 id="source">Source</h2>
+<ul>
+<li>James Higginbotham, <em>Principles of Web API Design</em> (Addison-Wesley, 2021), chapter 9
+<ul>
+<li>read at <code>https://learning.oreilly.com/library/view/principles-of-web/9780137355754/ch09.xhtml</code> through the user's O'Reilly login.</li>
+</ul>
+</li>
+<li>Listing 9.1 and the JSON examples summarised in condensed form; figures redrawn or described.</li>
+<li>Vlingo — <a href="https://vlingo.io" target="_blank" rel="noopener noreferrer">https://vlingo.io</a></li>
+<li>RabbitMQ — <a href="https://www.rabbitmq.com" target="_blank" rel="noopener noreferrer">https://www.rabbitmq.com</a></li>
+<li>Apache ActiveMQ — <a href="http://activemq.apache.org/index.html" target="_blank" rel="noopener noreferrer">http://activemq.apache.org/index.html</a></li>
+<li>Jmqtt — <a href="https://github.com/Cicizz/jmqtt" target="_blank" rel="noopener noreferrer">https://github.com/Cicizz/jmqtt</a></li>
+<li>Apache Kafka — <a href="https://kafka.apache.org" target="_blank" rel="noopener noreferrer">https://kafka.apache.org</a></li>
+<li>Apache Pulsar — <a href="https://pulsar.apache.org" target="_blank" rel="noopener noreferrer">https://pulsar.apache.org</a></li>
+<li>Amazon Kinesis — <a href="https://aws.amazon.com/kinesis" target="_blank" rel="noopener noreferrer">https://aws.amazon.com/kinesis</a></li>
+<li>Jeff Lindsay, &quot;Web hooks to revolutionize the web&quot; (2007) — <a href="https://web.archive.org/web/20180630220036/http:/progrium.com/blog/2007/05/03/web-hooks-to-revolutionize-the-web" target="_blank" rel="noopener noreferrer">https://web.archive.org/web/20180630220036/http:/progrium.com/blog/2007/05/03/web-hooks-to-revolutionize-the-web</a></li>
+<li>REST Hooks — <a href="https://resthooks.org" target="_blank" rel="noopener noreferrer">https://resthooks.org</a></li>
+<li>MDN, EventSource — <a href="https://developer.mozilla.org/en-US/docs/Web/API/EventSource" target="_blank" rel="noopener noreferrer">https://developer.mozilla.org/en-US/docs/Web/API/EventSource</a></li>
+<li>MDN, Server-sent events — <a href="https://developer.mozilla.org/en-US/docs/Web/API/Server-sent_events" target="_blank" rel="noopener noreferrer">https://developer.mozilla.org/en-US/docs/Web/API/Server-sent_events</a></li>
+<li>RFC 6455, The WebSocket Protocol — <a href="https://tools.ietf.org/html/rfc6455" target="_blank" rel="noopener noreferrer">https://tools.ietf.org/html/rfc6455</a></li>
+<li>IANA WebSocket registries — <a href="https://www.iana.org/assignments/websocket/websocket.xhtml" target="_blank" rel="noopener noreferrer">https://www.iana.org/assignments/websocket/websocket.xhtml</a></li>
+<li>grpc-web — <a href="https://github.com/grpc/grpc-web" target="_blank" rel="noopener noreferrer">https://github.com/grpc/grpc-web</a></li>
+<li>Wikipedia, &quot;Lamport timestamp&quot; — <a href="https://en.wikipedia.org/wiki/Lamport_timestamp" target="_blank" rel="noopener noreferrer">https://en.wikipedia.org/wiki/Lamport_timestamp</a></li>
+<li>AsyncAPI — <a href="https://www.asyncapi.com" target="_blank" rel="noopener noreferrer">https://www.asyncapi.com</a></li>
+<li>ADDR workshop examples — <a href="https://bit.ly/align-define-design-examples" target="_blank" rel="noopener noreferrer">https://bit.ly/align-define-design-examples</a></li>
+</ul>
+<h2 id="related">Related</h2>
+<ul>
+<li><a href="/book-digest/principles-of-web-api-design/pwad-08-rpc-and-query-based-api-design/">Principles of Web API Design 8: RPC and Query-Based API Design</a></li>
+<li><a href="/book-digest/principles-of-web-api-design/pwad-10-from-apis-to-microservices/">Principles of Web API Design 10: From APIs to Microservices</a></li>
+</ul>
+<nav class="pager"><a href="/book-digest/principles-of-web-api-design/pwad-08-rpc-and-query-based-api-design/">&larr; Principles of Web API Design 8: RPC and Query-Based API Design</a><a href="/book-digest/principles-of-web-api-design/">Contents</a><a href="/book-digest/principles-of-web-api-design/pwad-10-from-apis-to-microservices/">Principles of Web API Design 10: From APIs to Microservices &rarr;</a></nav></main>
+<style>
+main img{cursor:zoom-in}
+#zb{position:fixed;inset:0;background:rgba(0,0,0,.92);z-index:9999;display:none;touch-action:none;overflow:hidden}
+#zb img{position:absolute;left:0;top:0;transform-origin:0 0;max-width:none;background:#fff;border-radius:6px;user-select:none;-webkit-user-drag:none;cursor:grab}
+#zx{position:fixed;top:10px;right:12px;z-index:10000;display:none;font:600 15px system-ui;color:#fff;background:rgba(255,255,255,.18);border:0;border-radius:20px;padding:8px 14px}
+</style>
+<div id="zb"></div><button id="zx" aria-label="Close">Close</button>
+<script>
+(function(){
+var zb=document.getElementById('zb'),zx=document.getElementById('zx'),im=null,s=1,x=0,y=0,mn=1,P={},d0=0,s0=1,last=0,moved=false;
+function ap(){im.style.transform='translate('+x+'px,'+y+'px) scale('+s+')';}
+function fit(){var W=zb.clientWidth,H=zb.clientHeight,w=im.naturalWidth||W,h=im.naturalHeight||H;mn=Math.min(W/w,H/h,1);im.style.width=w+'px';im.style.height=h+'px';s=mn;x=(W-w*s)/2;y=(H-h*s)/2;ap();}
+function clamp(){var W=zb.clientWidth,H=zb.clientHeight,w=im.naturalWidth*s,h=im.naturalHeight*s;x=w<=W?(W-w)/2:Math.min(0,Math.max(W-w,x));y=h<=H?(H-h)/2:Math.min(0,Math.max(H-h,y));}
+function zoomAt(cx,cy,ns){ns=Math.max(mn,Math.min(ns,mn*8));x=cx-(cx-x)*ns/s;y=cy-(cy-y)*ns/s;s=ns;clamp();ap();}
+function open(src,alt){im=new Image();im.alt=alt||'';im.draggable=false;zb.innerHTML='';zb.appendChild(im);zb.style.display='block';zx.style.display='block';document.body.style.overflow='hidden';im.onload=fit;im.src=src;if(im.complete&&im.naturalWidth)fit();}
+function close(){zb.style.display='none';zx.style.display='none';zb.innerHTML='';document.body.style.overflow='';P={};}
+document.addEventListener('click',function(e){var t=e.target;if(t.tagName==='IMG'&&t.closest('main')&&zb.style.display!=='block'){e.preventDefault();open(t.currentSrc||t.src,t.alt);}});
+zx.addEventListener('click',close);
+document.addEventListener('keydown',function(e){if(e.key==='Escape')close();});
+zb.addEventListener('wheel',function(e){e.preventDefault();zoomAt(e.clientX,e.clientY,s*(e.deltaY<0?1.15:1/1.15));},{passive:false});
+zb.addEventListener('pointerdown',function(e){zb.setPointerCapture(e.pointerId);P[e.pointerId]={x:e.clientX,y:e.clientY};moved=false;var k=Object.keys(P);if(k.length===2){var a=P[k[0]],b=P[k[1]];d0=Math.hypot(a.x-b.x,a.y-b.y);s0=s;}});
+zb.addEventListener('pointermove',function(e){if(!P[e.pointerId])return;var k=Object.keys(P),o=P[e.pointerId];if(k.length===1){x+=e.clientX-o.x;y+=e.clientY-o.y;if(Math.abs(e.clientX-o.x)+Math.abs(e.clientY-o.y)>2)moved=true;P[e.pointerId]={x:e.clientX,y:e.clientY};clamp();ap();}else if(k.length===2){P[e.pointerId]={x:e.clientX,y:e.clientY};var a=P[k[0]],b=P[k[1]];moved=true;zoomAt((a.x+b.x)/2,(a.y+b.y)/2,s0*Math.hypot(a.x-b.x,a.y-b.y)/d0);}});
+function up(e){if(!P[e.pointerId])return;var wasOne=Object.keys(P).length===1;delete P[e.pointerId];if(wasOne&&!moved){var n=Date.now();if(n-last<300){zoomAt(e.clientX,e.clientY,s>mn*1.5?mn:mn*3);last=0;}else last=n;}}
+zb.addEventListener('pointerup',up);zb.addEventListener('pointercancel',function(e){delete P[e.pointerId];});
+})();
+</script>
+<script>
+(function(){var d=document.documentElement,b=document.getElementById('th');if(!b)return;
+var mq=window.matchMedia?matchMedia('(prefers-color-scheme: dark)'):null;
+function cur(){return d.getAttribute('data-theme')||(mq&&mq.matches?'dark':'light');}
+function lab(){b.textContent=cur()==='dark'?'Light':'Dark';}
+b.addEventListener('click',function(){var n=cur()==='dark'?'light':'dark';d.setAttribute('data-theme',n);try{localStorage.setItem('theme',n);}catch(e){}lab();});
+if(mq&&mq.addEventListener)mq.addEventListener('change',lab);lab();})();
+</script>
+<script>
+(function(){
+var h=document.documentElement;
+if(!/(^|\s)k(\s|$)/.test(h.className))return;
+try{
+var main=document.querySelector('main');if(!main)return;
+var G=32,W=0,PH=0,pg=0,np=1,fs=1.25,KEY='kpg:'+location.pathname,tm=null;
+function ls(k,v){try{if(v===undefined)return localStorage.getItem(k);localStorage.setItem(k,v);}catch(e){}return null;}
+var s0=parseFloat(ls('kfs'));if(s0>0.8&&s0<2.6)fs=s0;
+var kpn=main.querySelector('#kpn'),dP=kpn?kpn.getAttribute('data-prev'):'',dN=kpn?kpn.getAttribute('data-next'):'',lP=kpn?kpn.getAttribute('data-pl'):'',lN=kpn?kpn.getAttribute('data-nl'):'';
+var kp=document.createElement('div');kp.id='kp';
+while(main.firstChild)kp.appendChild(main.firstChild);
+main.appendChild(kp);
+var f=document.createElement('div');f.id='kf';
+// One bar at the top, so the whole screen below it is for reading: the site's own links (Index, Contents) first, then the page controls
+var nav='',tl=document.querySelectorAll('.top a.btn');
+for(var t=0;t<tl.length;t++){if(tl[t].id==='kt'||tl[t].getAttribute('aria-label'))continue;nav+='<a href="'+tl[t].getAttribute('href')+'">'+(tl[t].textContent||'').replace(/^\s*\u2630\s*/,'')+'</a>';}
+f.innerHTML=nav+'<button id="kfm" type="button">A&minus;</button><button id="kfp" type="button">A+</button><button id="kpv" type="button">&lsaquo; Back</button><span id="kn">1 / 1</span><button id="knx" type="button">Next &rsaquo;</button><a href="?kindle=0">Exit</a>';
+main.parentNode.insertBefore(f,main);
+h.className+=' kp';
+var kn=document.getElementById('kn'),bp=document.getElementById('kpv'),bn=document.getElementById('knx');
+function lay(keep){
+  var fr=np>1?pg/(np-1):0;
+  document.body.style.height=window.innerHeight+'px';
+  document.body.style.fontSize=fs+'em';
+  var cs=getComputedStyle(main);
+  W=Math.floor(main.clientWidth-parseFloat(cs.paddingLeft)-parseFloat(cs.paddingRight));
+  PH=Math.floor(main.clientHeight-parseFloat(cs.paddingTop)-parseFloat(cs.paddingBottom));
+  if(W<100||PH<100)return;
+  kp.style.width=W+'px';kp.style.height=PH+'px';
+  kp.style.webkitColumnWidth=W+'px';kp.style.columnWidth=W+'px';
+  kp.style.webkitColumnGap=G+'px';kp.style.columnGap=G+'px';
+  var im=kp.getElementsByTagName('img');
+  for(var i=0;i<im.length;i++)im[i].style.maxHeight=(PH-12)+'px';
+  var r0=kp.getBoundingClientRect().left,le=kp.lastElementChild,rt=le?le.getBoundingClientRect().right-r0:0;
+  var w=Math.max(kp.scrollWidth,rt);
+  np=Math.max(1,Math.ceil((w+G-4)/(W+G)));
+  pg=keep===false?pg:Math.round(fr*(np-1));
+  pg=Math.max(0,Math.min(np-1,pg));
+}
+function show(){
+  var tx='translateX('+(-pg*(W+G))+'px)';
+  kp.style.webkitTransform=tx;kp.style.transform=tx;
+  kn.textContent=(pg+1)+' / '+np;
+  bp.disabled=pg<=0&&!dP;bn.disabled=pg>=np-1&&!dN;
+  bp.innerHTML=(pg<=0&&dP)?'&lsaquo; Previous '+lP:'&lsaquo; Back';
+  bn.innerHTML=(pg>=np-1&&dN)?'Next '+lN+' &rsaquo;':'Next &rsaquo;';
+  main.scrollLeft=0;main.scrollTop=0;window.scrollTo(0,0);
+  ls(KEY,np>1?String(pg/(np-1)):'0');
+}
+function go(n){pg=Math.max(0,Math.min(np-1,n));show();}
+// At the last page Next goes on to the next chapter (or the next book); at the first page Back goes to the end of the previous one
+function leave(href,toEnd){try{var u=document.createElement('a');u.href=href;ls('kpg:'+u.pathname,toEnd?'1':'0');}catch(e){}location.href=href;}
+function nextP(){if(pg<np-1)go(pg+1);else if(dN)leave(dN,false);}
+function prevP(){if(pg>0)go(pg-1);else if(dP)leave(dP,true);}
+function sched(){clearTimeout(tm);tm=setTimeout(function(){lay(true);show();},60);}
+function toId(id){
+  var el=id&&document.getElementById(id);if(!el)return false;
+  var d=el.getBoundingClientRect().left-kp.getBoundingClientRect().left;
+  go(Math.floor((d+2)/(W+G)));return true;
+}
+function closest(n,sel){
+  var m=Element.prototype.matches||Element.prototype.webkitMatchesSelector||Element.prototype.msMatchesSelector;
+  while(n&&n.nodeType===1){if(m.call(n,sel))return n;n=n.parentNode;}
+  return null;
+}
+lay(false);
+var hid=location.hash?decodeURIComponent(location.hash.slice(1)):'';
+if(!(hid&&toId(hid))){
+  var sv=parseFloat(ls(KEY));
+  if(sv>=0&&sv<=1)pg=Math.round(sv*(np-1));
+  show();
+}
+document.addEventListener('click',function(e){
+  var n=e.target,a=closest(n,'a[href^="#"]');
+  if(a&&closest(a,'#kp')){e.preventDefault();toId(decodeURIComponent(a.getAttribute('href').slice(1)));return;}
+  if(closest(n,'a,button,summary,input,#kf,#zb,#zx,.top')||n.tagName==='IMG')return;
+  if(e.clientX/window.innerWidth<0.3)prevP();else nextP();
+});
+bp.addEventListener('click',prevP);
+bn.addEventListener('click',nextP);
+document.getElementById('kfm').addEventListener('click',function(){fs=Math.max(0.9,Math.round((fs-0.1)*10)/10);ls('kfs',String(fs));lay(true);show();});
+document.getElementById('kfp').addEventListener('click',function(){fs=Math.min(2.4,Math.round((fs+0.1)*10)/10);ls('kfs',String(fs));lay(true);show();});
+document.addEventListener('keydown',function(e){
+  var k=e.key;
+  if(k==='ArrowRight'||k==='PageDown'||k===' ')nextP();
+  else if(k==='ArrowLeft'||k==='PageUp')prevP();
+});
+main.addEventListener('scroll',function(){main.scrollLeft=0;main.scrollTop=0;});
+window.addEventListener('resize',sched);window.addEventListener('orientationchange',sched);window.addEventListener('load',sched);
+document.addEventListener('toggle',sched,true);
+kp.addEventListener('load',function(e){if(e.target&&e.target.tagName==='IMG')sched();},true);
+}catch(err){h.className=h.className.replace(/(^|\s)kp(\s|$)/,' ');}
+})();
+</script></body></html>

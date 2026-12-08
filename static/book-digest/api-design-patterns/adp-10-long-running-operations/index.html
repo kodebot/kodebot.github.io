@@ -1,0 +1,447 @@
+<!doctype html>
+<html lang="en-GB"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex,nofollow,noarchive,nosnippet">
+<meta name="referrer" content="no-referrer">
+<title>API Design Patterns 10: Long-Running Operations</title>
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/book-digest/style.css">
+<script>
+(function(){var d=document.documentElement,q=location.search,m=null;
+try{var th=localStorage.getItem('theme');if(th=='dark'||th=='light')d.setAttribute('data-theme',th);}catch(e){}
+try{if(/[?&]kindle=1/.test(q)){localStorage.setItem('kmode','1');document.cookie='kmode=1;path=/book-digest;max-age=31536000';}
+else if(/[?&]kindle=0/.test(q)){localStorage.setItem('kmode','0');document.cookie='kmode=0;path=/book-digest;max-age=31536000';}}catch(e){}
+try{m=localStorage.getItem('kmode');}catch(e){}
+if(m===null){var c=document.cookie.match(/(?:^|; )kmode=(\d)/);if(c)m=c[1];}
+if(/[?&]kindle=1/.test(q))m='1';else if(/[?&]kindle=0/.test(q))m='0';
+if(m==='1'||(m!=='0'&&/Kindle|Silk|KF[A-Z]{2,}|Kobo/i.test(navigator.userAgent))){d.className+=' k';d.setAttribute('data-theme','light');}})();
+</script></head><body>
+<div class="top"><a class="btn" href="/book-digest/">&#9776; Index</a><a class="btn" href="/book-digest/api-design-patterns/">Contents</a><span class="ttl">Api Design Patterns</span><span class="sp"></span><a class="btn" href="/book-digest/api-design-patterns/adp-09-custom-methods/" aria-label="Previous">&lsaquo; Prev</a><a class="btn" href="/book-digest/api-design-patterns/adp-11-rerunnable-jobs/" aria-label="Next">Next &rsaquo;</a><button class="btn" id="th" type="button" title="Switch between light and dark theme">Dark</button><a class="btn" id="kt" href="?kindle=1" title="Page-turning view for e-readers">Kindle</a></div>
+<main>
+<div id="kpn" hidden data-prev="/book-digest/api-design-patterns/adp-09-custom-methods/" data-pl="chapter" data-next="/book-digest/api-design-patterns/adp-11-rerunnable-jobs/" data-nl="chapter"></div><h1 id="api-design-patterns-10-long-running-operations">API Design Patterns 10: Long-Running Operations</h1>
+<p>Source: JJ Geewax, <em>API Design Patterns</em>, Manning, 2021, chapter 10. Own-words digest. Previous: <a href="/book-digest/api-design-patterns/adp-09-custom-methods/">API Design Patterns 9: Custom Methods</a>. Next: <a href="/book-digest/api-design-patterns/adp-11-rerunnable-jobs/">API Design Patterns 11: Rerunnable Jobs</a>.</p>
+<div class="callout c-abstract"><div class="callout-title">Takeaways</div><div class="callout-body">
+<ul>
+<li>A <strong>long-running operation (LRO)</strong> is a web-API promise: a slow method returns an <code>Operation</code> at once and does the work in the background.</li>
+<li><code>Operation&lt;ResultT, MetadataT&gt;</code> has <code>id</code>, <code>done</code>, <code>result</code> (a value <strong>or</strong> an <code>OperationError</code>) and <code>metadata</code> (progress); operations live in one <strong>top-level</strong> <code>/operations</code> collection.</li>
+<li>Get the result by <strong>polling</strong> <code>GetOperation</code> or <strong>blocking</strong> on a separate <code>:wait</code> method; an operation's failure lives in <code>result</code>, never as an HTTP error from get.</li>
+<li>Optional custom methods <code>:cancel</code>, <code>:pause</code>, <code>:resume</code>, offered only where they make sense; pausable operations carry <code>paused</code> in their metadata.</li>
+<li><code>ListOperations</code> with filtering (including on metadata) recovers lost handles; operations expire on a <strong>single</strong> rolling window (e.g. 30 days after completion).</li>
+</ul>
+</div></div>
+<h2 id="10-1-motivation">10.1 Motivation</h2>
+<ul>
+<li>So far every method was synchronous: the return type <strong>is</strong> the result. That works for a database lookup, but not for calling an outside service or processing gigabytes.</li>
+<li>If a method simply gets slower, a developer assumes their own code hangs: adds <code>console.log</code> lines around <code>CreateChatRoom</code>, reruns, tweaks parameters, and only then finds the documentation's note that it &quot;may take a while&quot;.</li>
+<li>Open questions with a plain slow call:
+<ul>
+<li>How long is too long, and how far along is it?</li>
+<li>How do you <strong>cancel</strong>? Killing your local process does not tell the server, which keeps doing wasted work.</li>
+</ul>
+</li>
+</ul>
+<h2 id="10-2-overview">10.2 Overview</h2>
+<ul>
+<li>Languages already solve this locally with <strong>Futures</strong> (Python) and <strong>Promises</strong> (JavaScript): start work, get a placeholder that later <strong>resolves</strong> (value) or <strong>rejects</strong> (error), then either <code>await</code> it or attach callbacks.</li>
+</ul>
+<pre class="hl"><code><span class="c1">// Local promise: wait on it or attach callbacks (condensed from listing 10.2)</span>
+<span class="k">async</span><span class="w"> </span><span class="kd">function</span><span class="w"> </span><span class="nx">factor</span><span class="p">(</span><span class="nx">value</span><span class="o">:</span><span class="w"> </span><span class="kt">number</span><span class="p">)</span><span class="o">:</span><span class="w"> </span><span class="nb">Promise</span><span class="o">&lt;</span><span class="kt">number</span><span class="p">[]</span><span class="o">&gt;</span>
+<span class="p">{</span>
+<span class="w">  </span><span class="c1">// ...</span>
+<span class="p">}</span>
+
+<span class="k">async</span><span class="w"> </span><span class="kd">function</span><span class="w"> </span><span class="nx">useIt</span><span class="p">()</span>
+<span class="p">{</span>
+<span class="w">  </span><span class="kd">const</span><span class="w"> </span><span class="nx">factors</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="k">await</span><span class="w"> </span><span class="nx">factor</span><span class="p">(</span><span class="mf">42</span><span class="p">);</span>
+
+<span class="w">  </span><span class="nx">factor</span><span class="p">(</span><span class="mf">42</span><span class="p">)</span>
+<span class="w">    </span><span class="p">.</span><span class="nx">then</span><span class="p">((</span><span class="nx">f</span><span class="o">:</span><span class="w"> </span><span class="kt">number</span><span class="p">[])</span><span class="w"> </span><span class="p">=&gt;</span><span class="w"> </span><span class="nx">console</span><span class="p">.</span><span class="nx">log</span><span class="p">(</span><span class="nx">f</span><span class="p">))</span>
+<span class="w">    </span><span class="p">.</span><span class="k">catch</span><span class="p">((</span><span class="nx">err</span><span class="p">)</span><span class="w"> </span><span class="p">=&gt;</span><span class="w"> </span><span class="nx">console</span><span class="p">.</span><span class="nx">error</span><span class="p">(</span><span class="nx">err</span><span class="p">));</span>
+<span class="p">}</span>
+</code></pre>
+<ul>
+<li>An LRO is the web-API equivalent, with four differences from a local promise:
+<ol>
+<li>It is a <strong>return type</strong> of other methods (create, custom methods), almost never created explicitly.</li>
+<li>It is <strong>persistent</strong>: a resource on the server with its own ID, outliving the client process.</li>
+<li>It carries <strong>metadata</strong> about the work (progress, start time, current step).</li>
+<li>Handles get lost, so the API must let you <strong>discover</strong> operations (<code>ListOperations</code>).</li>
+</ol>
+</li>
+</ul>
+<p><img src="/book-digest/api-design-patterns/img/adp-10-lro-lifecycle.svg" alt="Figure 10.1: life cycle of an LRO" loading="lazy" /></p>
+<pre class="hl"><code><span class="c1">// A standard create method made asynchronous (listing 10.3)</span>
+<span class="k">abstract</span><span class="w"> </span><span class="kd">class</span><span class="w"> </span><span class="nx">ChatRoomApi</span>
+<span class="p">{</span>
+<span class="w">  </span><span class="kd">@post</span><span class="p">(</span><span class="s2">"/chatRooms"</span><span class="p">)</span>
+<span class="w">  </span><span class="nx">CreateChatRoom</span><span class="p">(</span><span class="nx">req</span><span class="o">:</span><span class="w"> </span><span class="kt">CreateChatRoomRequest</span><span class="p">)</span><span class="o">:</span><span class="w"> </span><span class="nx">Operation</span><span class="o">&lt;</span><span class="nx">ChatRoom</span><span class="p">,</span><span class="w"> </span><span class="nx">CreateChatRoomMetadata</span><span class="o">&gt;</span><span class="p">;</span>
+<span class="p">}</span>
+</code></pre>
+<h2 id="10-3-implementation">10.3 Implementation</h2>
+<ul>
+<li>Two pieces: the <code>Operation</code> resource (generic over result and metadata types) and the methods to find and manage operations (get, list, and optional custom methods).</li>
+</ul>
+<h3 id="10-3-1-what-does-an-lro-look-like">10.3.1 What does an LRO look like?</h3>
+<ul>
+<li>Fields, and why each exists:
+<ul>
+<li><code>id</code>: it is a resource, so it needs an identifier.</li>
+<li><code>result?</code>: the value of type <code>ResultT</code> <strong>or</strong> an <code>OperationError</code> (code, message, details); optional because some work has no result beyond &quot;no error&quot;.</li>
+<li><code>done</code>: a separate Boolean, because inferring completion from an empty <code>result</code> is error prone; named <code>done</code>, not <code>complete</code>, so it does not imply success.</li>
+<li><code>metadata?</code>: a typed <code>MetadataT</code> for progress or time remaining, not a schema-less blob.</li>
+</ul>
+</li>
+</ul>
+<pre class="hl"><code><span class="c1">// Operation and OperationError (listing 10.4)</span>
+<span class="kd">interface</span><span class="w"> </span><span class="nx">Operation</span><span class="o">&lt;</span><span class="nx">ResultT</span><span class="p">,</span><span class="w"> </span><span class="nx">MetadataT</span><span class="o">&gt;</span>
+<span class="p">{</span>
+<span class="w">  </span><span class="nx">id</span><span class="o">:</span><span class="w"> </span><span class="kt">string</span><span class="p">;</span>
+<span class="w">  </span><span class="nx">done</span><span class="o">:</span><span class="w"> </span><span class="kt">boolean</span><span class="p">;</span>
+<span class="w">  </span><span class="nx">result?</span><span class="o">:</span><span class="w"> </span><span class="kt">ResultT</span><span class="w"> </span><span class="o">|</span><span class="w"> </span><span class="nx">OperationError</span><span class="p">;</span>
+<span class="w">  </span><span class="nx">metadata?</span><span class="o">:</span><span class="w"> </span><span class="kt">MetadataT</span><span class="p">;</span>
+<span class="p">}</span>
+
+<span class="kd">interface</span><span class="w"> </span><span class="nx">OperationError</span>
+<span class="p">{</span>
+<span class="w">  </span><span class="nx">code</span><span class="o">:</span><span class="w"> </span><span class="kt">string</span><span class="p">;</span>
+<span class="w">  </span><span class="nx">message</span><span class="o">:</span><span class="w"> </span><span class="kt">string</span><span class="p">;</span>
+<span class="w">  </span><span class="nx">details?</span><span class="o">:</span><span class="w"> </span><span class="kt">any</span><span class="p">;</span>
+<span class="p">}</span>
+</code></pre>
+<ul>
+<li><code>ResultT</code> need not be a resource: it can be empty, or an ephemeral value such as a <code>TranslationResult</code>. If there is never metadata, set <code>MetadataT</code> to null.</li>
+</ul>
+<p><img src="/book-digest/api-design-patterns/img/adp-10-operation-shape.svg" alt="The Operation resource" loading="lazy" /></p>
+<h3 id="10-3-2-resource-hierarchy">10.3.2 Resource hierarchy</h3>
+<ul>
+<li>Two choices: nest operations under the resource they act on (<code>chatRooms/1/operations/2</code>), or keep one <strong>top-level</strong> collection (<code>/operations/1</code>).</li>
+<li>Nesting is tempting for asynchronous standard methods, but fails because:
+<ul>
+<li>some operations centre on no resource (transcribing audio to text)</li>
+<li>scattered collections cannot be queried together.</li>
+</ul>
+</li>
+<li>So use a <strong>centralised top-level collection</strong>.</li>
+</ul>
+<h3 id="10-3-3-resolution">10.3.3 Resolution</h3>
+<ul>
+<li><strong>Polling</strong>: fetch the operation repeatedly until <code>done</code> is true, with a fixed wait or exponential back-off (many client libraries do this under the hood).</li>
+</ul>
+<pre class="hl"><code><span class="c1">// Polling until done (condensed from listing 10.5)</span>
+<span class="k">async</span><span class="w"> </span><span class="kd">function</span><span class="w"> </span><span class="nx">createChatRoomAndWait</span><span class="p">()</span><span class="o">:</span><span class="w"> </span><span class="nb">Promise</span><span class="o">&lt;</span><span class="nx">ChatRoom</span><span class="o">&gt;</span>
+<span class="p">{</span>
+<span class="w">  </span><span class="kd">let</span><span class="w"> </span><span class="nx">operation</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nx">CreateChatRoom</span><span class="p">({</span><span class="w"> </span><span class="nx">resource</span><span class="o">:</span><span class="w"> </span><span class="p">{</span><span class="w"> </span><span class="nx">title</span><span class="o">:</span><span class="w"> </span><span class="s2">"Cool Chat"</span><span class="w"> </span><span class="p">}</span><span class="w"> </span><span class="p">});</span>
+
+<span class="w">  </span><span class="k">while</span><span class="w"> </span><span class="p">(</span><span class="o">!</span><span class="nx">operation</span><span class="p">.</span><span class="nx">done</span><span class="p">)</span>
+<span class="w">  </span><span class="p">{</span>
+<span class="w">    </span><span class="nx">operation</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nx">GetOperation</span><span class="o">&lt;</span><span class="nx">ChatRoom</span><span class="p">,</span><span class="w"> </span><span class="nx">CreateChatRoomMetadata</span><span class="o">&gt;</span><span class="p">({</span><span class="w"> </span><span class="nx">id</span><span class="o">:</span><span class="w"> </span><span class="kt">operation.id</span><span class="w"> </span><span class="p">});</span>
+<span class="w">    </span><span class="k">await</span><span class="w"> </span><span class="ow">new</span><span class="w"> </span><span class="nb">Promise</span><span class="p">((</span><span class="nx">resolve</span><span class="p">)</span><span class="w"> </span><span class="p">=&gt;</span><span class="w"> </span><span class="nx">setTimeout</span><span class="p">(</span><span class="nx">resolve</span><span class="p">,</span><span class="w"> </span><span class="mf">1000</span><span class="p">));</span>
+<span class="w">  </span><span class="p">}</span>
+
+<span class="w">  </span><span class="k">return</span><span class="w"> </span><span class="nx">operation</span><span class="p">.</span><span class="nx">result</span><span class="w"> </span><span class="kr">as</span><span class="w"> </span><span class="nx">ChatRoom</span><span class="p">;</span>
+<span class="p">}</span>
+</code></pre>
+<ul>
+<li>Needed: the method returning the operation plus a generic <code>GetOperation</code> at <code>GET /{id=operations/*}</code>, used for every operation type.</li>
+<li>Polling's cost: many requests that change nothing (network and compute on both sides). Its benefits: simple, and the <strong>client</strong> decides how timely &quot;timely&quot; is and when to stop caring.</li>
+<li>It has a built-in trade-off: shorter gaps mean faster news but more empty requests.</li>
+</ul>
+<p><img src="/book-digest/api-design-patterns/img/adp-10-poll-vs-wait.svg" alt="Polling vs waiting" loading="lazy" /></p>
+<ul>
+<li><strong>Waiting</strong>: a long-lived request that returns only when <code>done</code> is true, so you hear the moment it finishes.
+<ul>
+<li>The server may poll internally, but that is simpler than a remote client polling.</li>
+<li>Cost: the server must hold and manage many open connections.</li>
+</ul>
+</li>
+<li>Add a custom method <code>GET /{id=operations/*}:wait</code> (<code>WaitOperation</code>), GET because it is idempotent.</li>
+<li>Why not a <code>wait</code> flag on <code>GetOperation</code>?
+<ul>
+<li>A Boolean flag should not radically change a method's behaviour.</li>
+<li>A separate method keeps <strong>service-level objectives</strong> measurable: slow waits would otherwise be mixed up with get calls that are slow because of an infrastructure problem.</li>
+</ul>
+</li>
+<li>Client code becomes synchronous: <code>CreateChatRoom</code>, then <code>WaitOperation({ id })</code>, then read <code>result</code>.</li>
+<li>Weakness: a dropped connection (a phone losing signal) sends you back to polling, driven by failures instead of a timer.</li>
+</ul>
+<h3 id="10-3-4-error-handling">10.3.4 Error handling</h3>
+<ul>
+<li>Passing the operation's failure back as the HTTP error of <code>GetOperation</code> is ambiguous: is a 500 the operation's error, or a bug in the get handler?</li>
+<li>So <code>GetOperation</code> returns an HTTP error <strong>only</strong> when fetching the operation fails; the work's failure is an <code>OperationError</code> inside <code>result</code>, and the client decides whether to throw.</li>
+</ul>
+<pre class="hl"><code><span class="c1">// Telling an error result from a real one (condensed from listing 10.9)</span>
+<span class="kd">function</span><span class="w"> </span><span class="nx">isOperationError</span><span class="p">(</span><span class="nx">result</span><span class="o">:</span><span class="w"> </span><span class="kt">any</span><span class="p">)</span><span class="o">:</span><span class="w"> </span><span class="nx">result</span><span class="w"> </span><span class="nx">is</span><span class="w"> </span><span class="nx">OperationError</span>
+<span class="p">{</span>
+<span class="w">  </span><span class="kd">const</span><span class="w"> </span><span class="nx">err</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nx">result</span><span class="w"> </span><span class="kr">as</span><span class="w"> </span><span class="nx">OperationError</span><span class="p">;</span>
+<span class="w">  </span><span class="k">return</span><span class="w"> </span><span class="nx">err</span><span class="p">.</span><span class="nx">code</span><span class="w"> </span><span class="o">!==</span><span class="w"> </span><span class="kc">undefined</span><span class="w"> </span><span class="o">&amp;&amp;</span><span class="w"> </span><span class="nx">err</span><span class="p">.</span><span class="nx">message</span><span class="w"> </span><span class="o">!==</span><span class="w"> </span><span class="kc">undefined</span><span class="p">;</span>
+<span class="p">}</span>
+</code></pre>
+<ul>
+<li>Error <strong>codes</strong> must be unique, specific and meant for machines
+<ul>
+<li>Otherwise users parse the <strong>message</strong>, the message becomes part of the API, and fixing a typo breaks their code (chapter 24).</li>
+</ul>
+</li>
+<li>Put structured extra information in <code>details</code>. Losing the message should lose nothing that the documentation cannot supply.</li>
+</ul>
+<h3 id="10-3-5-monitoring-progress">10.3.5 Monitoring progress</h3>
+<ul>
+<li>Progress goes in <code>metadata</code>: start time, bytes processed, estimated time left.</li>
+<li>A percentage is not required and may not even be meaningful (a percentage that goes <strong>backwards</strong> frustrates users); real units such as records processed often serve better.</li>
+<li>Example: <code>AnalyzeMessages</code> (<code>POST /{parent=chatRooms/*}/messages:analyze</code>) returns <code>Operation&lt;MessageAnalysis, AnalyzeMessagesMetadata&gt;</code>.
+<ul>
+<li>The result holds counts and per-user writing grade levels (not a resource).</li>
+<li>The metadata holds <code>messagesProcessed</code> and <code>messagesCounted</code>, which a polling loop can print.</li>
+</ul>
+</li>
+<li>(The book's listing 10.11 reads <code>result.metadata</code> where it means <code>operation.metadata</code>.)</li>
+</ul>
+<h3 id="10-3-6-canceling-operations">10.3.6 Canceling operations</h3>
+<ul>
+<li>Typos and &quot;brain-o's&quot; start the wrong work; locally you would kill the process, remotely you need <code>POST /{id=operations/*}:cancel</code> (<code>CancelOperation</code>).</li>
+<li>Rules:
+<ul>
+<li>It returns the operation with <code>done: true</code> (hence the neutral name <code>done</code>), and <strong>blocks</strong> until cancellation is complete, even if that takes a while.</li>
+<li>Remove intermediate output where possible, so the system looks as if the operation never started.</li>
+<li>If cleanup is impossible (files left in storage), list the leftovers in <code>metadata</code> so the user can delete them.</li>
+</ul>
+</li>
+<li>Cancellation is <strong>not</strong> required for every operation type; add it only where it benefits users.</li>
+</ul>
+<h3 id="10-3-7-pausing-and-resuming-operations">10.3.7 Pausing and resuming operations</h3>
+<ul>
+<li>A paused operation is not done, so <code>done</code> cannot show it
+<ul>
+<li>A new top-level <code>paused</code> field would suggest every operation can pause, and some cannot (&quot;try pausing an API that launches a rocket after that rocket has lifted off&quot;).</li>
+</ul>
+</li>
+<li>Rule: a pausable operation's <code>MetadataT</code> <strong>must</strong> have a Boolean <code>paused</code> field.</li>
+</ul>
+<pre class="hl"><code><span class="c1">// Pausable metadata (listing 10.13)</span>
+<span class="kd">interface</span><span class="w"> </span><span class="nx">AnalyzeMessagesMetadata</span>
+<span class="p">{</span>
+<span class="w">  </span><span class="nx">chatRoom</span><span class="o">:</span><span class="w"> </span><span class="kt">string</span><span class="p">;</span>
+<span class="w">  </span><span class="nx">paused</span><span class="o">:</span><span class="w"> </span><span class="kt">boolean</span><span class="p">;</span>
+<span class="w">  </span><span class="nx">messagesProcessed</span><span class="o">:</span><span class="w"> </span><span class="kt">number</span><span class="p">;</span>
+<span class="w">  </span><span class="nx">messagesCounted</span><span class="o">:</span><span class="w"> </span><span class="kt">number</span><span class="p">;</span>
+<span class="p">}</span>
+</code></pre>
+<ul>
+<li><code>POST /{id=operations/*}:pause</code> and <code>:resume</code> (<code>PauseOperation</code>, <code>ResumeOperation</code>) return the operation only once it really is paused or resumed.</li>
+<li>The mechanism is an implementation detail; offer it only where it makes sense and is possible (pausing a copy job means tracking and stopping the process, and perhaps cleaning up).</li>
+</ul>
+<p><img src="/book-digest/api-design-patterns/img/adp-10-states.svg" alt="Operation states and methods" loading="lazy" /></p>
+<h3 id="10-3-8-exploring-operations">10.3.8 Exploring operations</h3>
+<ul>
+<li>If the client crashes before saving the operation ID, the handle is lost. Fix: a standard list method, <code>GET /operations</code> (<code>ListOperations</code>).</li>
+<li>It <strong>must</strong> support filtering, including on metadata, to answer &quot;which operations are not done?&quot; or &quot;which are paused?&quot;; pagination comes later (chapter 21).</li>
+<li>Callers may list all types at once (TypeScript <code>any</code>) and inspect each result; the result's identifier usually reveals its type.</li>
+</ul>
+<h3 id="10-3-9-persistence">10.3.9 Persistence</h3>
+<ul>
+<li>Operations differ from ordinary resources:
+<ul>
+<li>They are created <strong>implicitly</strong> by other methods, not by a create call.</li>
+<li>They matter while running and become &quot;old news&quot; once done, because the result itself is the lasting record.</li>
+</ul>
+</li>
+<li>Policies, in order of preference:
+<ol>
+<li>Keep them forever, like any resource: simplest; the default unless volume is a burden (many millions created per day).</li>
+<li>A <strong>rolling window</strong>: purge a set time after <strong>completion</strong> (not creation), shown in an <code>expireTime</code> field, e.g. 30 days.</li>
+</ol>
+</li>
+<li>Avoid clever schemes (delete with the related resource; archive, then delete later): confusing, with complex purge logic.</li>
+<li>Use <strong>one</strong> expiry for every operation type; different windows make results vanish unpredictably.</li>
+</ul>
+<h3 id="10-3-10-final-api-definition">10.3.10 Final API definition</h3>
+<ul>
+<li>Listing 10.17 combines everything:
+<ul>
+<li><code>AnalyzeMessages</code>, returning an <code>Operation</code></li>
+<li><code>GetOperation</code>, <code>ListOperations</code> and <code>WaitOperation</code> (GET)</li>
+<li><code>CancelOperation</code>, <code>PauseOperation</code> and <code>ResumeOperation</code> (POST custom methods)</li>
+<li><code>Operation</code> with <code>expireTime</code>, plus the request types and the analysis result and metadata types.</li>
+</ul>
+</li>
+</ul>
+<h2 id="10-4-trade-offs">10.4 Trade-offs</h2>
+<ul>
+<li>The simplest alternative, a request that takes as long as it needs, is easiest for clients but fits <strong>distributed</strong> systems badly (one microservice starts work, another tracks it).</li>
+<li>A request that hangs while pushing progress loses everything when the connection breaks; rebuilding resumable monitoring tends to reinvent LROs.</li>
+<li>LROs are hard to grasp at first: generic, parameterised resources that appear as a side effect of other calls. They are also confused with &quot;rerunnable jobs&quot; (chapter 11).</li>
+<li>They impose little practical limit: you can still keep synchronous versions of methods if users want them.</li>
+</ul>
+<h2 id="10-5-exercises">10.5 Exercises</h2>
+<ol>
+<li>Why keep operations top-level instead of nested under the resources they act on?</li>
+<li>Why should LROs expire?</li>
+<li>If a user waits on an operation that someone cancels, what should the wait return?</li>
+<li>Is a single percentage field a good way to show progress? Why or why not?</li>
+</ol>
+<h2 id="summary-points">Summary points</h2>
+<ul>
+<li>LROs are promises or futures for web APIs, tracking background work.</li>
+<li>They are parameterised by a result type and a metadata type.</li>
+<li>They resolve to a result or an error, found by polling or by waiting.</li>
+<li>Pause, resume and cancel are optional custom methods.</li>
+<li>They are persisted but should expire after a standard period such as 30 days.</li>
+</ul>
+<details class="callout c-note"><summary>Terms to carry forward</summary><div class="callout-body">
+<ul>
+<li><strong>LRO / Operation</strong>: a persistent server-side promise with <code>id</code>, <code>done</code>, <code>result</code>, <code>metadata</code>.</li>
+<li><strong>Polling vs waiting</strong>: repeated <code>GetOperation</code> vs blocking <code>:wait</code>.</li>
+<li><strong>OperationError</strong>: machine-readable <code>code</code>, human <code>message</code>, structured <code>details</code>.</li>
+<li><strong>expireTime</strong>: when a finished operation will be purged.</li>
+</ul>
+</div></details>
+<h2 id="q-a">Q&amp;A</h2>
+<h2 id="source">Source</h2>
+<ul>
+<li>JJ Geewax, <em>API Design Patterns</em> (Manning, 2021), chapter 10
+<ul>
+<li>read at <code>https://learning.oreilly.com/library/view/api-design-patterns/9781617295850/Text/10.htm</code> through the user's O'Reilly login.</li>
+</ul>
+</li>
+<li>Figure 10.1 redrawn; listings summarised in condensed form.</li>
+<li>No other online source given in the chapter.</li>
+</ul>
+<h2 id="related">Related</h2>
+<ul>
+<li><a href="/book-digest/api-design-patterns/adp-07-standard-methods/">API Design Patterns 7: Standard Methods</a></li>
+<li><a href="/book-digest/api-design-patterns/adp-09-custom-methods/">API Design Patterns 9: Custom Methods</a></li>
+<li><a href="/book-digest/api-design-patterns/adp-11-rerunnable-jobs/">API Design Patterns 11: Rerunnable Jobs</a></li>
+<li><a href="/book-digest/api-design-patterns/adp-21-pagination/">API Design Patterns 21: Pagination</a></li>
+<li><a href="/book-digest/api-design-patterns/adp-22-filtering/">API Design Patterns 22: Filtering</a></li>
+<li><a href="/book-digest/api-design-patterns/adp-24-versioning-and-compatibility/">API Design Patterns 24: Versioning and Compatibility</a></li>
+</ul>
+<nav class="pager"><a href="/book-digest/api-design-patterns/adp-09-custom-methods/">&larr; API Design Patterns 9: Custom Methods</a><a href="/book-digest/api-design-patterns/">Contents</a><a href="/book-digest/api-design-patterns/adp-11-rerunnable-jobs/">API Design Patterns 11: Rerunnable Jobs &rarr;</a></nav></main>
+<style>
+main img{cursor:zoom-in}
+#zb{position:fixed;inset:0;background:rgba(0,0,0,.92);z-index:9999;display:none;touch-action:none;overflow:hidden}
+#zb img{position:absolute;left:0;top:0;transform-origin:0 0;max-width:none;background:#fff;border-radius:6px;user-select:none;-webkit-user-drag:none;cursor:grab}
+#zx{position:fixed;top:10px;right:12px;z-index:10000;display:none;font:600 15px system-ui;color:#fff;background:rgba(255,255,255,.18);border:0;border-radius:20px;padding:8px 14px}
+</style>
+<div id="zb"></div><button id="zx" aria-label="Close">Close</button>
+<script>
+(function(){
+var zb=document.getElementById('zb'),zx=document.getElementById('zx'),im=null,s=1,x=0,y=0,mn=1,P={},d0=0,s0=1,last=0,moved=false;
+function ap(){im.style.transform='translate('+x+'px,'+y+'px) scale('+s+')';}
+function fit(){var W=zb.clientWidth,H=zb.clientHeight,w=im.naturalWidth||W,h=im.naturalHeight||H;mn=Math.min(W/w,H/h,1);im.style.width=w+'px';im.style.height=h+'px';s=mn;x=(W-w*s)/2;y=(H-h*s)/2;ap();}
+function clamp(){var W=zb.clientWidth,H=zb.clientHeight,w=im.naturalWidth*s,h=im.naturalHeight*s;x=w<=W?(W-w)/2:Math.min(0,Math.max(W-w,x));y=h<=H?(H-h)/2:Math.min(0,Math.max(H-h,y));}
+function zoomAt(cx,cy,ns){ns=Math.max(mn,Math.min(ns,mn*8));x=cx-(cx-x)*ns/s;y=cy-(cy-y)*ns/s;s=ns;clamp();ap();}
+function open(src,alt){im=new Image();im.alt=alt||'';im.draggable=false;zb.innerHTML='';zb.appendChild(im);zb.style.display='block';zx.style.display='block';document.body.style.overflow='hidden';im.onload=fit;im.src=src;if(im.complete&&im.naturalWidth)fit();}
+function close(){zb.style.display='none';zx.style.display='none';zb.innerHTML='';document.body.style.overflow='';P={};}
+document.addEventListener('click',function(e){var t=e.target;if(t.tagName==='IMG'&&t.closest('main')&&zb.style.display!=='block'){e.preventDefault();open(t.currentSrc||t.src,t.alt);}});
+zx.addEventListener('click',close);
+document.addEventListener('keydown',function(e){if(e.key==='Escape')close();});
+zb.addEventListener('wheel',function(e){e.preventDefault();zoomAt(e.clientX,e.clientY,s*(e.deltaY<0?1.15:1/1.15));},{passive:false});
+zb.addEventListener('pointerdown',function(e){zb.setPointerCapture(e.pointerId);P[e.pointerId]={x:e.clientX,y:e.clientY};moved=false;var k=Object.keys(P);if(k.length===2){var a=P[k[0]],b=P[k[1]];d0=Math.hypot(a.x-b.x,a.y-b.y);s0=s;}});
+zb.addEventListener('pointermove',function(e){if(!P[e.pointerId])return;var k=Object.keys(P),o=P[e.pointerId];if(k.length===1){x+=e.clientX-o.x;y+=e.clientY-o.y;if(Math.abs(e.clientX-o.x)+Math.abs(e.clientY-o.y)>2)moved=true;P[e.pointerId]={x:e.clientX,y:e.clientY};clamp();ap();}else if(k.length===2){P[e.pointerId]={x:e.clientX,y:e.clientY};var a=P[k[0]],b=P[k[1]];moved=true;zoomAt((a.x+b.x)/2,(a.y+b.y)/2,s0*Math.hypot(a.x-b.x,a.y-b.y)/d0);}});
+function up(e){if(!P[e.pointerId])return;var wasOne=Object.keys(P).length===1;delete P[e.pointerId];if(wasOne&&!moved){var n=Date.now();if(n-last<300){zoomAt(e.clientX,e.clientY,s>mn*1.5?mn:mn*3);last=0;}else last=n;}}
+zb.addEventListener('pointerup',up);zb.addEventListener('pointercancel',function(e){delete P[e.pointerId];});
+})();
+</script>
+<script>
+(function(){var d=document.documentElement,b=document.getElementById('th');if(!b)return;
+var mq=window.matchMedia?matchMedia('(prefers-color-scheme: dark)'):null;
+function cur(){return d.getAttribute('data-theme')||(mq&&mq.matches?'dark':'light');}
+function lab(){b.textContent=cur()==='dark'?'Light':'Dark';}
+b.addEventListener('click',function(){var n=cur()==='dark'?'light':'dark';d.setAttribute('data-theme',n);try{localStorage.setItem('theme',n);}catch(e){}lab();});
+if(mq&&mq.addEventListener)mq.addEventListener('change',lab);lab();})();
+</script>
+<script>
+(function(){
+var h=document.documentElement;
+if(!/(^|\s)k(\s|$)/.test(h.className))return;
+try{
+var main=document.querySelector('main');if(!main)return;
+var G=32,W=0,PH=0,pg=0,np=1,fs=1.25,KEY='kpg:'+location.pathname,tm=null;
+function ls(k,v){try{if(v===undefined)return localStorage.getItem(k);localStorage.setItem(k,v);}catch(e){}return null;}
+var s0=parseFloat(ls('kfs'));if(s0>0.8&&s0<2.6)fs=s0;
+var kpn=main.querySelector('#kpn'),dP=kpn?kpn.getAttribute('data-prev'):'',dN=kpn?kpn.getAttribute('data-next'):'',lP=kpn?kpn.getAttribute('data-pl'):'',lN=kpn?kpn.getAttribute('data-nl'):'';
+var kp=document.createElement('div');kp.id='kp';
+while(main.firstChild)kp.appendChild(main.firstChild);
+main.appendChild(kp);
+var f=document.createElement('div');f.id='kf';
+// One bar at the top, so the whole screen below it is for reading: the site's own links (Index, Contents) first, then the page controls
+var nav='',tl=document.querySelectorAll('.top a.btn');
+for(var t=0;t<tl.length;t++){if(tl[t].id==='kt'||tl[t].getAttribute('aria-label'))continue;nav+='<a href="'+tl[t].getAttribute('href')+'">'+(tl[t].textContent||'').replace(/^\s*\u2630\s*/,'')+'</a>';}
+f.innerHTML=nav+'<button id="kfm" type="button">A&minus;</button><button id="kfp" type="button">A+</button><button id="kpv" type="button">&lsaquo; Back</button><span id="kn">1 / 1</span><button id="knx" type="button">Next &rsaquo;</button><a href="?kindle=0">Exit</a>';
+main.parentNode.insertBefore(f,main);
+h.className+=' kp';
+var kn=document.getElementById('kn'),bp=document.getElementById('kpv'),bn=document.getElementById('knx');
+function lay(keep){
+  var fr=np>1?pg/(np-1):0;
+  document.body.style.height=window.innerHeight+'px';
+  document.body.style.fontSize=fs+'em';
+  var cs=getComputedStyle(main);
+  W=Math.floor(main.clientWidth-parseFloat(cs.paddingLeft)-parseFloat(cs.paddingRight));
+  PH=Math.floor(main.clientHeight-parseFloat(cs.paddingTop)-parseFloat(cs.paddingBottom));
+  if(W<100||PH<100)return;
+  kp.style.width=W+'px';kp.style.height=PH+'px';
+  kp.style.webkitColumnWidth=W+'px';kp.style.columnWidth=W+'px';
+  kp.style.webkitColumnGap=G+'px';kp.style.columnGap=G+'px';
+  var im=kp.getElementsByTagName('img');
+  for(var i=0;i<im.length;i++)im[i].style.maxHeight=(PH-12)+'px';
+  var r0=kp.getBoundingClientRect().left,le=kp.lastElementChild,rt=le?le.getBoundingClientRect().right-r0:0;
+  var w=Math.max(kp.scrollWidth,rt);
+  np=Math.max(1,Math.ceil((w+G-4)/(W+G)));
+  pg=keep===false?pg:Math.round(fr*(np-1));
+  pg=Math.max(0,Math.min(np-1,pg));
+}
+function show(){
+  var tx='translateX('+(-pg*(W+G))+'px)';
+  kp.style.webkitTransform=tx;kp.style.transform=tx;
+  kn.textContent=(pg+1)+' / '+np;
+  bp.disabled=pg<=0&&!dP;bn.disabled=pg>=np-1&&!dN;
+  bp.innerHTML=(pg<=0&&dP)?'&lsaquo; Previous '+lP:'&lsaquo; Back';
+  bn.innerHTML=(pg>=np-1&&dN)?'Next '+lN+' &rsaquo;':'Next &rsaquo;';
+  main.scrollLeft=0;main.scrollTop=0;window.scrollTo(0,0);
+  ls(KEY,np>1?String(pg/(np-1)):'0');
+}
+function go(n){pg=Math.max(0,Math.min(np-1,n));show();}
+// At the last page Next goes on to the next chapter (or the next book); at the first page Back goes to the end of the previous one
+function leave(href,toEnd){try{var u=document.createElement('a');u.href=href;ls('kpg:'+u.pathname,toEnd?'1':'0');}catch(e){}location.href=href;}
+function nextP(){if(pg<np-1)go(pg+1);else if(dN)leave(dN,false);}
+function prevP(){if(pg>0)go(pg-1);else if(dP)leave(dP,true);}
+function sched(){clearTimeout(tm);tm=setTimeout(function(){lay(true);show();},60);}
+function toId(id){
+  var el=id&&document.getElementById(id);if(!el)return false;
+  var d=el.getBoundingClientRect().left-kp.getBoundingClientRect().left;
+  go(Math.floor((d+2)/(W+G)));return true;
+}
+function closest(n,sel){
+  var m=Element.prototype.matches||Element.prototype.webkitMatchesSelector||Element.prototype.msMatchesSelector;
+  while(n&&n.nodeType===1){if(m.call(n,sel))return n;n=n.parentNode;}
+  return null;
+}
+lay(false);
+var hid=location.hash?decodeURIComponent(location.hash.slice(1)):'';
+if(!(hid&&toId(hid))){
+  var sv=parseFloat(ls(KEY));
+  if(sv>=0&&sv<=1)pg=Math.round(sv*(np-1));
+  show();
+}
+document.addEventListener('click',function(e){
+  var n=e.target,a=closest(n,'a[href^="#"]');
+  if(a&&closest(a,'#kp')){e.preventDefault();toId(decodeURIComponent(a.getAttribute('href').slice(1)));return;}
+  if(closest(n,'a,button,summary,input,#kf,#zb,#zx,.top')||n.tagName==='IMG')return;
+  if(e.clientX/window.innerWidth<0.3)prevP();else nextP();
+});
+bp.addEventListener('click',prevP);
+bn.addEventListener('click',nextP);
+document.getElementById('kfm').addEventListener('click',function(){fs=Math.max(0.9,Math.round((fs-0.1)*10)/10);ls('kfs',String(fs));lay(true);show();});
+document.getElementById('kfp').addEventListener('click',function(){fs=Math.min(2.4,Math.round((fs+0.1)*10)/10);ls('kfs',String(fs));lay(true);show();});
+document.addEventListener('keydown',function(e){
+  var k=e.key;
+  if(k==='ArrowRight'||k==='PageDown'||k===' ')nextP();
+  else if(k==='ArrowLeft'||k==='PageUp')prevP();
+});
+main.addEventListener('scroll',function(){main.scrollLeft=0;main.scrollTop=0;});
+window.addEventListener('resize',sched);window.addEventListener('orientationchange',sched);window.addEventListener('load',sched);
+document.addEventListener('toggle',sched,true);
+kp.addEventListener('load',function(e){if(e.target&&e.target.tagName==='IMG')sched();},true);
+}catch(err){h.className=h.className.replace(/(^|\s)kp(\s|$)/,' ');}
+})();
+</script></body></html>

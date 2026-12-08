@@ -1,0 +1,415 @@
+<!doctype html>
+<html lang="en-GB"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex,nofollow,noarchive,nosnippet">
+<meta name="referrer" content="no-referrer">
+<title>API Design Patterns 30: Request Authentication</title>
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/book-digest/style.css">
+<script>
+(function(){var d=document.documentElement,q=location.search,m=null;
+try{var th=localStorage.getItem('theme');if(th=='dark'||th=='light')d.setAttribute('data-theme',th);}catch(e){}
+try{if(/[?&]kindle=1/.test(q)){localStorage.setItem('kmode','1');document.cookie='kmode=1;path=/book-digest;max-age=31536000';}
+else if(/[?&]kindle=0/.test(q)){localStorage.setItem('kmode','0');document.cookie='kmode=0;path=/book-digest;max-age=31536000';}}catch(e){}
+try{m=localStorage.getItem('kmode');}catch(e){}
+if(m===null){var c=document.cookie.match(/(?:^|; )kmode=(\d)/);if(c)m=c[1];}
+if(/[?&]kindle=1/.test(q))m='1';else if(/[?&]kindle=0/.test(q))m='0';
+if(m==='1'||(m!=='0'&&/Kindle|Silk|KF[A-Z]{2,}|Kobo/i.test(navigator.userAgent))){d.className+=' k';d.setAttribute('data-theme','light');}})();
+</script></head><body>
+<div class="top"><a class="btn" href="/book-digest/">&#9776; Index</a><a class="btn" href="/book-digest/api-design-patterns/">Contents</a><span class="ttl">Api Design Patterns</span><span class="sp"></span><a class="btn" href="/book-digest/api-design-patterns/adp-29-request-retrial/" aria-label="Previous">&lsaquo; Prev</a><button class="btn" id="th" type="button" title="Switch between light and dark theme">Dark</button><a class="btn" id="kt" href="?kindle=1" title="Page-turning view for e-readers">Kindle</a></div>
+<main>
+<div id="kpn" hidden data-prev="/book-digest/api-design-patterns/adp-29-request-retrial/" data-pl="chapter" data-next="/book-digest/principles-of-web-api-design/pwad-00-front-matter/" data-nl="book"></div><h1 id="api-design-patterns-30-request-authentication">API Design Patterns 30: Request Authentication</h1>
+<p>Source: JJ Geewax, <em>API Design Patterns</em>, Manning, 2021, chapter 30. Own-words digest. Previous: <a href="/book-digest/api-design-patterns/adp-29-request-retrial/">API Design Patterns 29: Request Retrial</a>.</p>
+<div class="callout c-abstract"><div class="callout-title">Takeaways</div><div class="callout-body">
+<ul>
+<li>Authenticating a request means proving three things: <strong>origin</strong> (it came from user 1234), <strong>integrity</strong> (it was not altered) and <strong>nonrepudiation</strong> (user 1234 cannot later say the API forged it).</li>
+<li>A shared secret such as HMAC covers origin and integrity but <strong>not nonrepudiation</strong>, because the server holds the same secret. That needs <strong>asymmetric</strong> keys: <strong>digital signatures</strong>.</li>
+<li>The client generates the keypair <strong>itself</strong> and registers only the <strong>public key</strong> via create-user. Identity is &quot;whoever holds the private key&quot;.</li>
+<li>Sign a canonical <strong>fingerprint</strong>: <code>(request-target)</code>, <code>host</code>, <code>date</code> and a <code>digest</code> of the body (SHA-256, Base64). Send a <code>Signature</code> header with <code>keyId</code>, <code>algorithm</code>, ordered <code>headers</code> and <code>signature</code>.</li>
+<li>The server checks the digest, rebuilds the fingerprint, looks up the public key by <code>keyId</code>, and verifies. It is often <strong>overkill</strong>: costlier than symmetric schemes, and nonrepudiation is rarely required.</li>
+</ul>
+</div></div>
+<h2 id="30-1-motivation">30.1 Motivation</h2>
+<ul>
+<li>Until now every request was assumed genuine. The real question: is this request from an actual authorised user? The yes/no answer rests on three requirements.</li>
+</ul>
+<p><img src="/book-digest/api-design-patterns/img/adp-30-requirements.svg" alt="The three requirements" loading="lazy" /></p>
+<h3 id="30-1-1-origin">30.1.1 Origin</h3>
+<ul>
+<li>This is about <strong>who</strong> sent the request, not where it came from geographically.</li>
+<li>No ID documents are involved. A request claiming to be from user 1234 must carry proof that only the party that registered as 1234 could supply.</li>
+</ul>
+<h3 id="30-1-2-integrity">30.1.2 Integrity</h3>
+<ul>
+<li>The request as received must be byte-for-byte what was sent. Knowing who sent it is useless if the content may have changed.</li>
+<li>Tampering is rare but real, from faulty network equipment to deliberate interception.</li>
+<li>Network security such as TLS helps, but trusting it means taking requests at face value. The other requirements give integrity checking for free anyway.</li>
+</ul>
+<h3 id="30-1-3-nonrepudiation">30.1.3 Nonrepudiation</h3>
+<ul>
+<li>Once the origin is proven, the sender cannot deny it. This sounds implied, but it is not.</li>
+<li>With <strong>symmetric</strong> credentials, the same secret both proves and verifies
+<ul>
+<li>Then a third party cannot tell a request genuinely sent by user 1234 from one <strong>forged by the API server</strong> using its copy of the secret.</li>
+</ul>
+</li>
+<li>So the proving credential must belong to the user <strong>alone</strong>, which means <strong>asymmetric</strong> credentials, one per role.</li>
+</ul>
+<h2 id="30-2-overview">30.2 Overview</h2>
+<ul>
+<li><strong>Digital signatures</strong> (<a href="https://en.wikipedia.org/wiki/Digital_signature" target="_blank" rel="noopener noreferrer">https://en.wikipedia.org/wiki/Digital_signature</a>) fit all three requirements:
+<ul>
+<li>only the holder of the signing key can produce a valid signature (origin)</li>
+<li>the signature depends on the message, so any change invalidates it (integrity)</li>
+<li>only one party can sign, so they cannot claim forgery (nonrepudiation).</li>
+</ul>
+</li>
+<li>A signature is just bytes that, beyond reasonable doubt, only the right key could produce. One key <strong>signs</strong>, the other <strong>verifies</strong>.</li>
+<li>Three stages:
+<ol>
+<li>the user generates a public-private keypair</li>
+<li>the user registers the public key with the API</li>
+<li>the user signs every request; the API verifies with the stored public key.</li>
+</ol>
+</li>
+</ul>
+<h2 id="30-3-implementation">30.3 Implementation</h2>
+<h3 id="30-3-1-credential-generation">30.3.1 Credential generation</h3>
+<ul>
+<li>The private key must stay secret: holding it <strong>is</strong> the identity, and there is no photo to check against.</li>
+<li>The <strong>user</strong> must generate the pair, because server generation defeats nonrepudiation
+<ul>
+<li>You would have only the server's word that it kept no copy, and the private key would have to travel over the network.</li>
+</ul>
+</li>
+<li>Tools such as <code>ssh-keygen</code> work; in code, Node's <code>crypto.generateKeyPair('rsa', { modulusLength: 2048 })</code> exports both keys as PEM strings.</li>
+</ul>
+<h3 id="30-3-2-registration-and-credential-exchange">30.3.2 Registration and credential exchange</h3>
+<ul>
+<li>The API never verifies anything intrinsic about a person. <strong>Identity is possession</strong> of the credential that established it.</li>
+<li>Registration is one standard create call: send the public key and receive a new user ID, such as <code>1234</code>. No username and password are needed at any point.</li>
+</ul>
+<p><img src="/book-digest/api-design-patterns/img/adp-30-stages.svg" alt="Figure 30.1: three stages" loading="lazy" /></p>
+<h3 id="30-3-3-generating-and-verifying-raw-signatures">30.3.3 Generating and verifying raw signatures</h3>
+<ul>
+<li>A signature is a number that is easy to compute <strong>with</strong> the private key, nearly impossible <strong>without</strong> it, and easy to check with the public key, which cannot create one
+<ul>
+<li>The book compares it to a glass box only the key holder can put things into, but anyone can look inside.</li>
+</ul>
+</li>
+<li>Signing and verifying use Node's <code>crypto.createSign('rsa-sha256')</code> and <code>crypto.createVerify('rsa-sha256')</code> over a <strong>string</strong> payload. Which string is the real question.</li>
+</ul>
+<h3 id="30-3-4-request-fingerprinting">30.3.4 Request fingerprinting</h3>
+<ul>
+<li>Signing the serialised body alone fails twice over:
+<ul>
+<li><strong>Bytes differ for equal meanings:</strong> character encodings, Unicode normalisation forms and key order (<code>{&quot;a&quot;: 1, &quot;b&quot;: 2}</code> vs <code>{&quot;b&quot;: 2, &quot;a&quot;: 1}</code>) change the bytes, so a verifier serialising differently sees a failed signature.</li>
+<li><strong>Meaning lives outside the body:</strong> <code>DELETE /chatRooms/1</code> has an empty body; the verb and URL carry the action. Headers such as <code>Date</code> matter too, for rejecting stale requests.</li>
+</ul>
+</li>
+</ul>
+<p><img src="/book-digest/api-design-patterns/img/adp-30-bytes.svg" alt="Same meaning, different bytes" loading="lazy" /></p>
+<table>
+<thead>
+<tr>
+<th>Field</th>
+<th>Where it lives</th>
+<th>Meaning</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Method</td>
+<td>first line</td>
+<td>the action</td>
+</tr>
+<tr>
+<td>Path</td>
+<td>first line</td>
+<td>the target resource</td>
+</tr>
+<tr>
+<td>Host</td>
+<td>header</td>
+<td>the destination</td>
+</tr>
+<tr>
+<td>Content</td>
+<td>body</td>
+<td>the payload</td>
+</tr>
+<tr>
+<td>Date</td>
+<td>header</td>
+<td>when it was sent</td>
+</tr>
+</tbody>
+</table>
+<ul>
+<li>Two simplifications:
+<ul>
+<li>treat the first line as a pseudo-header, <strong><code>(request-target)</code></strong>, holding the lower-case method and the path</li>
+<li>instead of signing a possibly huge body, put its SHA-256 hash, Base64-encoded and prefixed <code>SHA-256=</code>, in a <strong><code>Digest</code></strong> header and sign that.</li>
+</ul>
+</li>
+<li>The fingerprint is the listed fields as lower-case <code>name: value</code> lines in a fixed order:</li>
+</ul>
+<pre class="hl"><code>(request-target): patch /chatRooms/1
+host: example.org
+date: Tue, 27 Oct 2020 20:51:35 GMT
+digest: SHA-256=HV9PltG0QPRNsl1FB7ebQA8XPasvPyRg6hhU0QF2l4M=
+</code></pre>
+<h3 id="30-3-5-including-the-signature">30.3.5 Including the signature</h3>
+<ul>
+<li>The server must rebuild the <strong>same</strong> fingerprint, so the request also carries metadata:</li>
+</ul>
+<table>
+<thead>
+<tr>
+<th>Field</th>
+<th>Meaning</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>headers</td>
+<td>ordered list of headers in the fingerprint (order changes the result)</td>
+</tr>
+<tr>
+<td>keyId</td>
+<td>which public key to use; here the user ID, since each user has one key</td>
+</tr>
+<tr>
+<td>signature</td>
+<td>the signature itself</td>
+</tr>
+<tr>
+<td>algorithm</td>
+<td>how it was made, such as <code>rsa-sha256</code></td>
+</tr>
+</tbody>
+</table>
+<ul>
+<li>They travel as a <code>Signature</code> header of comma-separated quoted pairs. Signing a request means: set <code>Digest</code>, build the fingerprint, then set <code>Signature</code>.</li>
+</ul>
+<pre class="hl"><code><span class="err">PATCH /chatRooms/1</span>
+<span class="err">Host: example.org</span>
+<span class="err">Date: Tue, 27 Oct 2020 20:51:35 GMT</span>
+<span class="err">Digest: SHA-256=HV9PltG0QPRNsl1FB7ebQA8XPasvPyRg6hhU0QF2l4M=</span>
+<span class="err">Signature: keyId="1234",algorithm="rsa-sha256",headers="(request-target) host date digest",signature="mgBAQEsEsoBCgIOBiNfum37y..."</span>
+
+<span class="err">{"title":"New title"}</span>
+</code></pre>
+<ul>
+<li>The physical order of headers in the request does not matter; only the order named in <code>headers</code> does.</li>
+</ul>
+<p><img src="/book-digest/api-design-patterns/img/adp-30-signing.svg" alt="Signing pipeline" loading="lazy" /></p>
+<h3 id="30-3-6-authenticating-requests">30.3.6 Authenticating requests</h3>
+<ol>
+<li>Recompute the body hash and compare it with <code>Digest</code>; reject on mismatch.</li>
+<li>Parse the <code>Signature</code> header.</li>
+<li>Rebuild the fingerprint using its <code>headers</code> list.</li>
+<li>Look up the public key by <code>keyId</code>.</li>
+<li>Verify the signature over the fingerprint with that key.</li>
+</ol>
+<ul>
+<li>(Listing 30.11's parser returns an undefined <code>metadata</code> variable instead of <code>data</code>. Splitting each pair on <code>=</code> also breaks Base64 values that contain <code>=</code>.)</li>
+</ul>
+<h3 id="30-3-7-final-api-definition">30.3.7 Final API definition</h3>
+<ul>
+<li>The API surface is only <code>CreateUser</code> (<code>POST /users</code>, with <code>publicKey</code> on <code>User</code>) and <code>GetUser</code>. The signing and verifying code above runs on either side.</li>
+</ul>
+<h2 id="30-4-trade-offs">30.4 Trade-offs</h2>
+<ul>
+<li>Signed requests are the most secure option the book covers, but often <strong>overkill</strong>.</li>
+<li>Nonrepudiation matters when signed requests are handed to third parties to run later, or for very sensitive data such as health or financial records
+<ul>
+<li>There it protects the API in audits if a user claims they never sent a request.</li>
+</ul>
+</li>
+<li>For everyday cases, such as updating a social media profile, nobody plans to repudiate requests
+<ul>
+<li>HMAC with a shared secret (<a href="https://en.wikipedia.org/wiki/HMAC" target="_blank" rel="noopener noreferrer">https://en.wikipedia.org/wiki/HMAC</a>) or short-lived tokens such as OAuth 2.0 (<a href="https://oauth.net/2/" target="_blank" rel="noopener noreferrer">https://oauth.net/2/</a>), over proper transport security, are valid choices.</li>
+</ul>
+</li>
+<li>Asymmetric cryptography is also <strong>costlier</strong> and runs in the API server, not lower in the stack
+<ul>
+<li>Even SSL/TLS uses it only to agree a temporary symmetric key, then switches to cheaper symmetric encryption.</li>
+</ul>
+</li>
+</ul>
+<h2 id="30-5-exercises">30.5 Exercises</h2>
+<ol>
+<li>How does proving origin differ from preventing repudiation? Why does the first not imply the second?</li>
+<li>Which requirement does a client-server shared secret fail?</li>
+<li>Why must the fingerprint include the HTTP method, host and path?</li>
+<li>Are these signatures open to replay attacks? How could that be addressed?</li>
+</ol>
+<h2 id="summary-points">Summary points</h2>
+<ul>
+<li>Authentication needs proof of origin, proof of integrity and prevention of repudiation.</li>
+<li>Origin: the request came from a known source.</li>
+<li>Integrity: the request was not tampered with after leaving that source.</li>
+<li>Nonrepudiation: the requester cannot later claim someone else sent it.</li>
+<li>Identity is possession of a secret key, like a bearer bond.</li>
+<li>Sign a fingerprint of the request: method, path, host and a digest of the body.</li>
+</ul>
+<details class="callout c-note"><summary>Terms to carry forward</summary><div class="callout-body">
+<ul>
+<li><strong>Digital signature</strong>: made with a private key, checked with a public key.</li>
+<li><strong>Nonrepudiation</strong>: the signer cannot deny signing.</li>
+<li><strong>Request fingerprint</strong>: canonical <code>name: value</code> lines that get signed.</li>
+<li><strong>Digest header</strong>: Base64 SHA-256 of the body.</li>
+<li><strong>keyId</strong>: tells the server which public key to use.</li>
+</ul>
+</div></details>
+<h2 id="q-a">Q&amp;A</h2>
+<h2 id="source">Source</h2>
+<ul>
+<li>JJ Geewax, <em>API Design Patterns</em> (Manning, 2021), chapter 30
+<ul>
+<li>read at <code>https://learning.oreilly.com/library/view/api-design-patterns/9781617295850/Text/30.htm</code> through the user's O'Reilly login.</li>
+</ul>
+</li>
+<li>Figure 30.1 redrawn; tables 30.1 and 30.2 summarised; listings summarised in condensed form (example request and fingerprint kept as short illustrations).</li>
+<li>Digital signature — <a href="https://en.wikipedia.org/wiki/Digital_signature" target="_blank" rel="noopener noreferrer">https://en.wikipedia.org/wiki/Digital_signature</a></li>
+<li>HMAC — <a href="https://en.wikipedia.org/wiki/HMAC" target="_blank" rel="noopener noreferrer">https://en.wikipedia.org/wiki/HMAC</a></li>
+<li>OAuth 2.0 — <a href="https://oauth.net/2/" target="_blank" rel="noopener noreferrer">https://oauth.net/2/</a></li>
+</ul>
+<h2 id="related">Related</h2>
+<ul>
+<li><a href="/book-digest/api-design-patterns/adp-06-resource-identification/">API Design Patterns 6: Resource Identification</a></li>
+<li><a href="/book-digest/api-design-patterns/adp-26-request-deduplication/">API Design Patterns 26: Request Deduplication</a></li>
+<li><a href="/book-digest/api-design-patterns/adp-27-request-validation/">API Design Patterns 27: Request Validation</a></li>
+<li><a href="/book-digest/api-design-patterns/adp-29-request-retrial/">API Design Patterns 29: Request Retrial</a></li>
+</ul>
+<nav class="pager"><a href="/book-digest/api-design-patterns/adp-29-request-retrial/">&larr; API Design Patterns 29: Request Retrial</a><a href="/book-digest/api-design-patterns/">Contents</a><span></span></nav></main>
+<style>
+main img{cursor:zoom-in}
+#zb{position:fixed;inset:0;background:rgba(0,0,0,.92);z-index:9999;display:none;touch-action:none;overflow:hidden}
+#zb img{position:absolute;left:0;top:0;transform-origin:0 0;max-width:none;background:#fff;border-radius:6px;user-select:none;-webkit-user-drag:none;cursor:grab}
+#zx{position:fixed;top:10px;right:12px;z-index:10000;display:none;font:600 15px system-ui;color:#fff;background:rgba(255,255,255,.18);border:0;border-radius:20px;padding:8px 14px}
+</style>
+<div id="zb"></div><button id="zx" aria-label="Close">Close</button>
+<script>
+(function(){
+var zb=document.getElementById('zb'),zx=document.getElementById('zx'),im=null,s=1,x=0,y=0,mn=1,P={},d0=0,s0=1,last=0,moved=false;
+function ap(){im.style.transform='translate('+x+'px,'+y+'px) scale('+s+')';}
+function fit(){var W=zb.clientWidth,H=zb.clientHeight,w=im.naturalWidth||W,h=im.naturalHeight||H;mn=Math.min(W/w,H/h,1);im.style.width=w+'px';im.style.height=h+'px';s=mn;x=(W-w*s)/2;y=(H-h*s)/2;ap();}
+function clamp(){var W=zb.clientWidth,H=zb.clientHeight,w=im.naturalWidth*s,h=im.naturalHeight*s;x=w<=W?(W-w)/2:Math.min(0,Math.max(W-w,x));y=h<=H?(H-h)/2:Math.min(0,Math.max(H-h,y));}
+function zoomAt(cx,cy,ns){ns=Math.max(mn,Math.min(ns,mn*8));x=cx-(cx-x)*ns/s;y=cy-(cy-y)*ns/s;s=ns;clamp();ap();}
+function open(src,alt){im=new Image();im.alt=alt||'';im.draggable=false;zb.innerHTML='';zb.appendChild(im);zb.style.display='block';zx.style.display='block';document.body.style.overflow='hidden';im.onload=fit;im.src=src;if(im.complete&&im.naturalWidth)fit();}
+function close(){zb.style.display='none';zx.style.display='none';zb.innerHTML='';document.body.style.overflow='';P={};}
+document.addEventListener('click',function(e){var t=e.target;if(t.tagName==='IMG'&&t.closest('main')&&zb.style.display!=='block'){e.preventDefault();open(t.currentSrc||t.src,t.alt);}});
+zx.addEventListener('click',close);
+document.addEventListener('keydown',function(e){if(e.key==='Escape')close();});
+zb.addEventListener('wheel',function(e){e.preventDefault();zoomAt(e.clientX,e.clientY,s*(e.deltaY<0?1.15:1/1.15));},{passive:false});
+zb.addEventListener('pointerdown',function(e){zb.setPointerCapture(e.pointerId);P[e.pointerId]={x:e.clientX,y:e.clientY};moved=false;var k=Object.keys(P);if(k.length===2){var a=P[k[0]],b=P[k[1]];d0=Math.hypot(a.x-b.x,a.y-b.y);s0=s;}});
+zb.addEventListener('pointermove',function(e){if(!P[e.pointerId])return;var k=Object.keys(P),o=P[e.pointerId];if(k.length===1){x+=e.clientX-o.x;y+=e.clientY-o.y;if(Math.abs(e.clientX-o.x)+Math.abs(e.clientY-o.y)>2)moved=true;P[e.pointerId]={x:e.clientX,y:e.clientY};clamp();ap();}else if(k.length===2){P[e.pointerId]={x:e.clientX,y:e.clientY};var a=P[k[0]],b=P[k[1]];moved=true;zoomAt((a.x+b.x)/2,(a.y+b.y)/2,s0*Math.hypot(a.x-b.x,a.y-b.y)/d0);}});
+function up(e){if(!P[e.pointerId])return;var wasOne=Object.keys(P).length===1;delete P[e.pointerId];if(wasOne&&!moved){var n=Date.now();if(n-last<300){zoomAt(e.clientX,e.clientY,s>mn*1.5?mn:mn*3);last=0;}else last=n;}}
+zb.addEventListener('pointerup',up);zb.addEventListener('pointercancel',function(e){delete P[e.pointerId];});
+})();
+</script>
+<script>
+(function(){var d=document.documentElement,b=document.getElementById('th');if(!b)return;
+var mq=window.matchMedia?matchMedia('(prefers-color-scheme: dark)'):null;
+function cur(){return d.getAttribute('data-theme')||(mq&&mq.matches?'dark':'light');}
+function lab(){b.textContent=cur()==='dark'?'Light':'Dark';}
+b.addEventListener('click',function(){var n=cur()==='dark'?'light':'dark';d.setAttribute('data-theme',n);try{localStorage.setItem('theme',n);}catch(e){}lab();});
+if(mq&&mq.addEventListener)mq.addEventListener('change',lab);lab();})();
+</script>
+<script>
+(function(){
+var h=document.documentElement;
+if(!/(^|\s)k(\s|$)/.test(h.className))return;
+try{
+var main=document.querySelector('main');if(!main)return;
+var G=32,W=0,PH=0,pg=0,np=1,fs=1.25,KEY='kpg:'+location.pathname,tm=null;
+function ls(k,v){try{if(v===undefined)return localStorage.getItem(k);localStorage.setItem(k,v);}catch(e){}return null;}
+var s0=parseFloat(ls('kfs'));if(s0>0.8&&s0<2.6)fs=s0;
+var kpn=main.querySelector('#kpn'),dP=kpn?kpn.getAttribute('data-prev'):'',dN=kpn?kpn.getAttribute('data-next'):'',lP=kpn?kpn.getAttribute('data-pl'):'',lN=kpn?kpn.getAttribute('data-nl'):'';
+var kp=document.createElement('div');kp.id='kp';
+while(main.firstChild)kp.appendChild(main.firstChild);
+main.appendChild(kp);
+var f=document.createElement('div');f.id='kf';
+// One bar at the top, so the whole screen below it is for reading: the site's own links (Index, Contents) first, then the page controls
+var nav='',tl=document.querySelectorAll('.top a.btn');
+for(var t=0;t<tl.length;t++){if(tl[t].id==='kt'||tl[t].getAttribute('aria-label'))continue;nav+='<a href="'+tl[t].getAttribute('href')+'">'+(tl[t].textContent||'').replace(/^\s*\u2630\s*/,'')+'</a>';}
+f.innerHTML=nav+'<button id="kfm" type="button">A&minus;</button><button id="kfp" type="button">A+</button><button id="kpv" type="button">&lsaquo; Back</button><span id="kn">1 / 1</span><button id="knx" type="button">Next &rsaquo;</button><a href="?kindle=0">Exit</a>';
+main.parentNode.insertBefore(f,main);
+h.className+=' kp';
+var kn=document.getElementById('kn'),bp=document.getElementById('kpv'),bn=document.getElementById('knx');
+function lay(keep){
+  var fr=np>1?pg/(np-1):0;
+  document.body.style.height=window.innerHeight+'px';
+  document.body.style.fontSize=fs+'em';
+  var cs=getComputedStyle(main);
+  W=Math.floor(main.clientWidth-parseFloat(cs.paddingLeft)-parseFloat(cs.paddingRight));
+  PH=Math.floor(main.clientHeight-parseFloat(cs.paddingTop)-parseFloat(cs.paddingBottom));
+  if(W<100||PH<100)return;
+  kp.style.width=W+'px';kp.style.height=PH+'px';
+  kp.style.webkitColumnWidth=W+'px';kp.style.columnWidth=W+'px';
+  kp.style.webkitColumnGap=G+'px';kp.style.columnGap=G+'px';
+  var im=kp.getElementsByTagName('img');
+  for(var i=0;i<im.length;i++)im[i].style.maxHeight=(PH-12)+'px';
+  var r0=kp.getBoundingClientRect().left,le=kp.lastElementChild,rt=le?le.getBoundingClientRect().right-r0:0;
+  var w=Math.max(kp.scrollWidth,rt);
+  np=Math.max(1,Math.ceil((w+G-4)/(W+G)));
+  pg=keep===false?pg:Math.round(fr*(np-1));
+  pg=Math.max(0,Math.min(np-1,pg));
+}
+function show(){
+  var tx='translateX('+(-pg*(W+G))+'px)';
+  kp.style.webkitTransform=tx;kp.style.transform=tx;
+  kn.textContent=(pg+1)+' / '+np;
+  bp.disabled=pg<=0&&!dP;bn.disabled=pg>=np-1&&!dN;
+  bp.innerHTML=(pg<=0&&dP)?'&lsaquo; Previous '+lP:'&lsaquo; Back';
+  bn.innerHTML=(pg>=np-1&&dN)?'Next '+lN+' &rsaquo;':'Next &rsaquo;';
+  main.scrollLeft=0;main.scrollTop=0;window.scrollTo(0,0);
+  ls(KEY,np>1?String(pg/(np-1)):'0');
+}
+function go(n){pg=Math.max(0,Math.min(np-1,n));show();}
+// At the last page Next goes on to the next chapter (or the next book); at the first page Back goes to the end of the previous one
+function leave(href,toEnd){try{var u=document.createElement('a');u.href=href;ls('kpg:'+u.pathname,toEnd?'1':'0');}catch(e){}location.href=href;}
+function nextP(){if(pg<np-1)go(pg+1);else if(dN)leave(dN,false);}
+function prevP(){if(pg>0)go(pg-1);else if(dP)leave(dP,true);}
+function sched(){clearTimeout(tm);tm=setTimeout(function(){lay(true);show();},60);}
+function toId(id){
+  var el=id&&document.getElementById(id);if(!el)return false;
+  var d=el.getBoundingClientRect().left-kp.getBoundingClientRect().left;
+  go(Math.floor((d+2)/(W+G)));return true;
+}
+function closest(n,sel){
+  var m=Element.prototype.matches||Element.prototype.webkitMatchesSelector||Element.prototype.msMatchesSelector;
+  while(n&&n.nodeType===1){if(m.call(n,sel))return n;n=n.parentNode;}
+  return null;
+}
+lay(false);
+var hid=location.hash?decodeURIComponent(location.hash.slice(1)):'';
+if(!(hid&&toId(hid))){
+  var sv=parseFloat(ls(KEY));
+  if(sv>=0&&sv<=1)pg=Math.round(sv*(np-1));
+  show();
+}
+document.addEventListener('click',function(e){
+  var n=e.target,a=closest(n,'a[href^="#"]');
+  if(a&&closest(a,'#kp')){e.preventDefault();toId(decodeURIComponent(a.getAttribute('href').slice(1)));return;}
+  if(closest(n,'a,button,summary,input,#kf,#zb,#zx,.top')||n.tagName==='IMG')return;
+  if(e.clientX/window.innerWidth<0.3)prevP();else nextP();
+});
+bp.addEventListener('click',prevP);
+bn.addEventListener('click',nextP);
+document.getElementById('kfm').addEventListener('click',function(){fs=Math.max(0.9,Math.round((fs-0.1)*10)/10);ls('kfs',String(fs));lay(true);show();});
+document.getElementById('kfp').addEventListener('click',function(){fs=Math.min(2.4,Math.round((fs+0.1)*10)/10);ls('kfs',String(fs));lay(true);show();});
+document.addEventListener('keydown',function(e){
+  var k=e.key;
+  if(k==='ArrowRight'||k==='PageDown'||k===' ')nextP();
+  else if(k==='ArrowLeft'||k==='PageUp')prevP();
+});
+main.addEventListener('scroll',function(){main.scrollLeft=0;main.scrollTop=0;});
+window.addEventListener('resize',sched);window.addEventListener('orientationchange',sched);window.addEventListener('load',sched);
+document.addEventListener('toggle',sched,true);
+kp.addEventListener('load',function(e){if(e.target&&e.target.tagName==='IMG')sched();},true);
+}catch(err){h.className=h.className.replace(/(^|\s)kp(\s|$)/,' ');}
+})();
+</script></body></html>

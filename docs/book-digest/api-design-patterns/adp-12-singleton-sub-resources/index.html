@@ -1,0 +1,327 @@
+<!doctype html>
+<html lang="en-GB"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex,nofollow,noarchive,nosnippet">
+<meta name="referrer" content="no-referrer">
+<title>API Design Patterns 12: Singleton Sub-resources</title>
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/book-digest/style.css">
+<script>
+(function(){var d=document.documentElement,q=location.search,m=null;
+try{var th=localStorage.getItem('theme');if(th=='dark'||th=='light')d.setAttribute('data-theme',th);}catch(e){}
+try{if(/[?&]kindle=1/.test(q)){localStorage.setItem('kmode','1');document.cookie='kmode=1;path=/book-digest;max-age=31536000';}
+else if(/[?&]kindle=0/.test(q)){localStorage.setItem('kmode','0');document.cookie='kmode=0;path=/book-digest;max-age=31536000';}}catch(e){}
+try{m=localStorage.getItem('kmode');}catch(e){}
+if(m===null){var c=document.cookie.match(/(?:^|; )kmode=(\d)/);if(c)m=c[1];}
+if(/[?&]kindle=1/.test(q))m='1';else if(/[?&]kindle=0/.test(q))m='0';
+if(m==='1'||(m!=='0'&&/Kindle|Silk|KF[A-Z]{2,}|Kobo/i.test(navigator.userAgent))){d.className+=' k';d.setAttribute('data-theme','light');}})();
+</script></head><body>
+<div class="top"><a class="btn" href="/book-digest/">&#9776; Index</a><a class="btn" href="/book-digest/api-design-patterns/">Contents</a><span class="ttl">Api Design Patterns</span><span class="sp"></span><a class="btn" href="/book-digest/api-design-patterns/adp-11-rerunnable-jobs/" aria-label="Previous">&lsaquo; Prev</a><a class="btn" href="/book-digest/api-design-patterns/adp-13-cross-references/" aria-label="Next">Next &rsaquo;</a><button class="btn" id="th" type="button" title="Switch between light and dark theme">Dark</button><a class="btn" id="kt" href="?kindle=1" title="Page-turning view for e-readers">Kindle</a></div>
+<main>
+<div id="kpn" hidden data-prev="/book-digest/api-design-patterns/adp-11-rerunnable-jobs/" data-pl="chapter" data-next="/book-digest/api-design-patterns/adp-13-cross-references/" data-nl="chapter"></div><h1 id="api-design-patterns-12-singleton-sub-resources">API Design Patterns 12: Singleton Sub-resources</h1>
+<p>Source: JJ Geewax, <em>API Design Patterns</em>, Manning, 2021, chapter 12 (opening Part 4). Own-words digest. Previous: <a href="/book-digest/api-design-patterns/adp-11-rerunnable-jobs/">API Design Patterns 11: Rerunnable Jobs</a>. Next: <a href="/book-digest/api-design-patterns/adp-13-cross-references/">API Design Patterns 13: Cross References</a>.</p>
+<div class="callout c-abstract"><div class="callout-title">Takeaways</div><div class="callout-body">
+<ul>
+<li>Part 4 covers how resources relate: singletons (12), references (13), many-to-many via association resources (14) or add/remove methods (15), and polymorphism (16).</li>
+<li>A <strong>singleton sub-resource</strong> (<code>drivers/1/location</code>) is data that logically belongs to a resource but is split off because of <strong>size</strong>, <strong>security</strong> or <strong>volatility</strong>.</li>
+<li>It is a hybrid: <strong>get and update</strong> like a resource, <strong>create and delete</strong> like a property (it appears and disappears with its parent). There is no list.</li>
+<li>An optional custom <strong>reset</strong> method restores the defaults it had when the parent was created.</li>
+<li>It always has a parent, and that parent is a full resource (no root-level singletons, no singletons of singletons). The cost: no atomic write across parent and singleton, and exactly one instance.</li>
+</ul>
+</div></div>
+<h2 id="part-4-introduction">Part 4 introduction</h2>
+<ul>
+<li>Part 4 is about the ways resources relate and the methods for managing those relationships:
+<ul>
+<li>chapter 12: singleton sub-resources, for isolated data with its own access pattern</li>
+<li>chapter 13: references between resources and their integrity</li>
+<li>chapters 14 and 15: many-to-many relationships, through association resources or custom add and remove methods</li>
+<li>chapter 16: polymorphic resources that take different forms depending on a field.</li>
+</ul>
+</li>
+</ul>
+<h2 id="12-1-motivation">12.1 Motivation</h2>
+<ul>
+<li>Some components clearly belong as properties, yet keeping them as properties would make the API worse.</li>
+<li>Example:
+<ul>
+<li>a shared document's <strong>access control list (ACL)</strong> may hold hundreds or thousands of rules</li>
+<li>Returning it with every document in <code>ListDocuments</code> wastes bandwidth and compute, and it is needed only in a few scenarios.</li>
+</ul>
+</li>
+<li>Two questions follow: when should a component be split off, and how?</li>
+</ul>
+<h3 id="12-1-1-why-should-we-use-a-singleton-sub-resource">12.1.1 Why should we use a singleton sub-resource?</h3>
+<p><img src="/book-digest/api-design-patterns/img/adp-12-reasons.svg" alt="Three reasons to split" loading="lazy" /></p>
+<ul>
+<li><strong>Size or complexity</strong>:
+<ul>
+<li>the component outweighs the rest of the resource</li>
+<li>A large-object store such as Amazon S3 keeps metadata (<code>GetObjectMetadata</code>) apart from the bytes (<code>GetObjectData</code>).</li>
+</ul>
+</li>
+<li><strong>Security</strong>: the component needs much tighter access. An employee's compensation is far more restricted than their nickname, hometown or phone number.</li>
+<li><strong>Volatility</strong>:
+<ul>
+<li>the component changes far more often. A ride-sharing <code>Driver</code>'s location updates constantly while the licence plate rarely changes</li>
+<li>keeping them together causes write contention, conflicts, even lost data.</li>
+</ul>
+</li>
+<li>The list is not exhaustive, but these are the most common cases.</li>
+</ul>
+<h2 id="12-2-overview">12.2 Overview</h2>
+<ul>
+<li>The idea: a component that is part resource, part property. It gives up some resource behaviour and gains some abilities a plain property lacks.</li>
+</ul>
+<p><img src="/book-digest/api-design-patterns/img/adp-12-split.svg" alt="Figure 12.1: Driver location as a singleton sub-resource" loading="lazy" /></p>
+<h2 id="12-3-implementation">12.3 Implementation</h2>
+<p><img src="/book-digest/api-design-patterns/img/adp-12-methods.svg" alt="Table 12.1: resource-like and property-like methods" loading="lazy" /></p>
+<h3 id="12-3-1-standard-methods">12.3.1 Standard methods</h3>
+<ul>
+<li><strong>Get and update</strong> behave exactly as for any resource: the singleton has its own identifier (<code>drivers/1/location</code>), not its parent's, and is updated with PATCH.</li>
+<li><strong>Create</strong> behaves like a property: the singleton exists as soon as its parent does.
+<ul>
+<li>No initialisation call may be required before it can be updated.</li>
+<li>You <strong>cannot</strong> set its data in the parent's create call:
+<ul>
+<li>creating a <code>Driver</code> with a location in one <code>CreateDriver</code> call is no more possible than creating two drivers in one call</li>
+<li>So choose <strong>sensible defaults</strong>.</li>
+</ul>
+</li>
+</ul>
+</li>
+<li><strong>Delete</strong> behaves like a property: deleting the parent <strong>cascades</strong>, like a foreign-key cascading delete in a relational database.
+<ul>
+<li>If that cascade would surprise users, the pattern is probably the wrong fit.</li>
+<li>Non-standard deletes carry over: under soft deletion the singleton exists as long as the flagged parent does; under an LRO-tracked delete it goes only when that operation completes.</li>
+<li>(The book points to &quot;section 6.1&quot; for soft deletion; that pattern is chapter 25.)</li>
+</ul>
+</li>
+</ul>
+<p><img src="/book-digest/api-design-patterns/img/adp-12-lifecycle.svg" alt="Figures 12.2 to 12.5: create, update, reset, delete" loading="lazy" /></p>
+<h3 id="12-3-2-resetting">12.3.2 Resetting</h3>
+<ul>
+<li>An API may offer a custom <strong>reset</strong> method that atomically restores the singleton to the defaults it had when its parent was created (figure 12.5).</li>
+</ul>
+<h3 id="12-3-3-hierarchy">12.3.3 Hierarchy</h3>
+<p><img src="/book-digest/api-design-patterns/img/adp-12-hierarchy.svg" alt="Hierarchy rules" loading="lazy" /></p>
+<ul>
+<li><strong>Required parent</strong>:
+<ul>
+<li>never place a singleton at the root</li>
+<li>A global singleton is effectively a global shared lock: every consumer writes to the same resource, which concentrates contention.</li>
+</ul>
+</li>
+<li><strong>Full-resource parent</strong>: a singleton must not have its own singletons. Make them <strong>siblings</strong> under the full resource instead; nesting adds nothing.</li>
+</ul>
+<h3 id="12-3-4-final-api-definition">12.3.4 Final API definition</h3>
+<ul>
+<li><code>RideSharingApi</code> (listing 12.1) has:
+<ul>
+<li>the five standard methods on <code>drivers</code></li>
+<li><code>GET /{id=drivers/*/location}</code> (<code>GetDriverLocation</code>)</li>
+<li><code>PATCH /{resource.id=drivers/*/location}</code> (<code>UpdateDriverLocation</code>).</li>
+</ul>
+</li>
+</ul>
+<pre class="hl"><code><span class="c1">// Driver and its singleton (condensed from listing 12.1)</span>
+<span class="kd">interface</span><span class="w"> </span><span class="nx">Driver</span>
+<span class="p">{</span>
+<span class="w">  </span><span class="nx">id</span><span class="o">:</span><span class="w"> </span><span class="kt">string</span><span class="p">;</span>
+<span class="w">  </span><span class="nx">name</span><span class="o">:</span><span class="w"> </span><span class="kt">string</span><span class="p">;</span>
+<span class="w">  </span><span class="nx">licensePlate</span><span class="o">:</span><span class="w"> </span><span class="kt">string</span><span class="p">;</span>
+<span class="p">}</span>
+
+<span class="kd">interface</span><span class="w"> </span><span class="nx">DriverLocation</span>
+<span class="p">{</span>
+<span class="w">  </span><span class="nx">id</span><span class="o">:</span><span class="w"> </span><span class="kt">string</span><span class="p">;</span>
+<span class="w">  </span><span class="nx">lat</span><span class="o">:</span><span class="w"> </span><span class="kt">number</span><span class="p">;</span>
+<span class="w">  </span><span class="nx">long</span><span class="o">:</span><span class="w"> </span><span class="kt">number</span><span class="p">;</span>
+<span class="w">  </span><span class="nx">updateTime</span><span class="o">:</span><span class="w"> </span><span class="kt">Date</span><span class="p">;</span>
+<span class="p">}</span>
+</code></pre>
+<ul>
+<li><code>Driver</code> has no location field; <code>drivers/1</code> owns <code>drivers/1/location</code>, whose ID derives entirely from the parent's.</li>
+<li>(The printed listing has two slips: <code>id: string:</code> ends in a colon, and the create request is named <code>CreateDriver</code>, not <code>CreateDriverRequest</code>.)</li>
+</ul>
+<h2 id="12-4-trade-offs">12.4 Trade-offs</h2>
+<h3 id="12-4-1-atomicity">12.4.1 Atomicity</h3>
+<ul>
+<li>You can no longer change parent and singleton together atomically: creating a driver <strong>with</strong> a location used to be one call and is now two.</li>
+<li>That is <strong>by design</strong>: isolation (size, security, volatility) is the reason for the split, so the lost convenience is the feature's price.</li>
+</ul>
+<h3 id="12-4-2-exactly-one-sub-resource">12.4.2 Exactly one sub-resource</h3>
+<ul>
+<li>There is only ever one instance; if you need many of the same type, use an ordinary sub-collection.</li>
+</ul>
+<h2 id="12-5-exercises">12.5 Exercises</h2>
+<ol>
+<li>How large must attribute data get before splitting it into a singleton makes sense, and what else affects the decision?</li>
+<li>Why do singletons support only get and update among the standard methods?</li>
+<li>Why a custom reset method instead of reusing standard delete?</li>
+<li>Why can a singleton not be the child of another singleton?</li>
+</ol>
+<h2 id="summary-points">Summary points</h2>
+<ul>
+<li>Singletons are hybrids of property and resource, holding data inherent to a resource in an isolated place.</li>
+<li>Reasons to split: size, complexity, separate security, different access patterns (volatility).</li>
+<li>They support get and update, never standard create or delete.</li>
+<li>They should generally offer a custom reset to defaults.</li>
+<li>They hang off a parent resource that is not itself a singleton.</li>
+</ul>
+<details class="callout c-note"><summary>Terms to carry forward</summary><div class="callout-body">
+<ul>
+<li><strong>Singleton sub-resource</strong>: one child per parent, <code>parent/name</code>, with its own ID.</li>
+<li><strong>Cascading delete</strong>: removing a parent removes its singletons.</li>
+<li><strong>Reset</strong>: a custom method restoring creation-time defaults.</li>
+<li><strong>Write contention</strong>: frequent writes colliding on one record.</li>
+</ul>
+</div></details>
+<h2 id="q-a">Q&amp;A</h2>
+<h2 id="source">Source</h2>
+<ul>
+<li>JJ Geewax, <em>API Design Patterns</em> (Manning, 2021), Part 4 introduction and chapter 12
+<ul>
+<li>read at <code>https://learning.oreilly.com/library/view/api-design-patterns/9781617295850/Text/12.htm</code> (and <code>Text/p4.htm</code>) through the user's O'Reilly login.</li>
+</ul>
+</li>
+<li>Figures 12.1 to 12.5 redrawn; table 12.1 and listing 12.1 summarised in condensed form.</li>
+<li>No other online source given in the chapter.</li>
+</ul>
+<h2 id="related">Related</h2>
+<ul>
+<li><a href="/book-digest/api-design-patterns/adp-04-resource-scope-and-hierarchy/">API Design Patterns 4: Resource Scope and Hierarchy</a></li>
+<li><a href="/book-digest/api-design-patterns/adp-07-standard-methods/">API Design Patterns 7: Standard Methods</a></li>
+<li><a href="/book-digest/api-design-patterns/adp-09-custom-methods/">API Design Patterns 9: Custom Methods</a></li>
+<li><a href="/book-digest/api-design-patterns/adp-25-soft-deletion/">API Design Patterns 25: Soft Deletion</a></li>
+</ul>
+<nav class="pager"><a href="/book-digest/api-design-patterns/adp-11-rerunnable-jobs/">&larr; API Design Patterns 11: Rerunnable Jobs</a><a href="/book-digest/api-design-patterns/">Contents</a><a href="/book-digest/api-design-patterns/adp-13-cross-references/">API Design Patterns 13: Cross References &rarr;</a></nav></main>
+<style>
+main img{cursor:zoom-in}
+#zb{position:fixed;inset:0;background:rgba(0,0,0,.92);z-index:9999;display:none;touch-action:none;overflow:hidden}
+#zb img{position:absolute;left:0;top:0;transform-origin:0 0;max-width:none;background:#fff;border-radius:6px;user-select:none;-webkit-user-drag:none;cursor:grab}
+#zx{position:fixed;top:10px;right:12px;z-index:10000;display:none;font:600 15px system-ui;color:#fff;background:rgba(255,255,255,.18);border:0;border-radius:20px;padding:8px 14px}
+</style>
+<div id="zb"></div><button id="zx" aria-label="Close">Close</button>
+<script>
+(function(){
+var zb=document.getElementById('zb'),zx=document.getElementById('zx'),im=null,s=1,x=0,y=0,mn=1,P={},d0=0,s0=1,last=0,moved=false;
+function ap(){im.style.transform='translate('+x+'px,'+y+'px) scale('+s+')';}
+function fit(){var W=zb.clientWidth,H=zb.clientHeight,w=im.naturalWidth||W,h=im.naturalHeight||H;mn=Math.min(W/w,H/h,1);im.style.width=w+'px';im.style.height=h+'px';s=mn;x=(W-w*s)/2;y=(H-h*s)/2;ap();}
+function clamp(){var W=zb.clientWidth,H=zb.clientHeight,w=im.naturalWidth*s,h=im.naturalHeight*s;x=w<=W?(W-w)/2:Math.min(0,Math.max(W-w,x));y=h<=H?(H-h)/2:Math.min(0,Math.max(H-h,y));}
+function zoomAt(cx,cy,ns){ns=Math.max(mn,Math.min(ns,mn*8));x=cx-(cx-x)*ns/s;y=cy-(cy-y)*ns/s;s=ns;clamp();ap();}
+function open(src,alt){im=new Image();im.alt=alt||'';im.draggable=false;zb.innerHTML='';zb.appendChild(im);zb.style.display='block';zx.style.display='block';document.body.style.overflow='hidden';im.onload=fit;im.src=src;if(im.complete&&im.naturalWidth)fit();}
+function close(){zb.style.display='none';zx.style.display='none';zb.innerHTML='';document.body.style.overflow='';P={};}
+document.addEventListener('click',function(e){var t=e.target;if(t.tagName==='IMG'&&t.closest('main')&&zb.style.display!=='block'){e.preventDefault();open(t.currentSrc||t.src,t.alt);}});
+zx.addEventListener('click',close);
+document.addEventListener('keydown',function(e){if(e.key==='Escape')close();});
+zb.addEventListener('wheel',function(e){e.preventDefault();zoomAt(e.clientX,e.clientY,s*(e.deltaY<0?1.15:1/1.15));},{passive:false});
+zb.addEventListener('pointerdown',function(e){zb.setPointerCapture(e.pointerId);P[e.pointerId]={x:e.clientX,y:e.clientY};moved=false;var k=Object.keys(P);if(k.length===2){var a=P[k[0]],b=P[k[1]];d0=Math.hypot(a.x-b.x,a.y-b.y);s0=s;}});
+zb.addEventListener('pointermove',function(e){if(!P[e.pointerId])return;var k=Object.keys(P),o=P[e.pointerId];if(k.length===1){x+=e.clientX-o.x;y+=e.clientY-o.y;if(Math.abs(e.clientX-o.x)+Math.abs(e.clientY-o.y)>2)moved=true;P[e.pointerId]={x:e.clientX,y:e.clientY};clamp();ap();}else if(k.length===2){P[e.pointerId]={x:e.clientX,y:e.clientY};var a=P[k[0]],b=P[k[1]];moved=true;zoomAt((a.x+b.x)/2,(a.y+b.y)/2,s0*Math.hypot(a.x-b.x,a.y-b.y)/d0);}});
+function up(e){if(!P[e.pointerId])return;var wasOne=Object.keys(P).length===1;delete P[e.pointerId];if(wasOne&&!moved){var n=Date.now();if(n-last<300){zoomAt(e.clientX,e.clientY,s>mn*1.5?mn:mn*3);last=0;}else last=n;}}
+zb.addEventListener('pointerup',up);zb.addEventListener('pointercancel',function(e){delete P[e.pointerId];});
+})();
+</script>
+<script>
+(function(){var d=document.documentElement,b=document.getElementById('th');if(!b)return;
+var mq=window.matchMedia?matchMedia('(prefers-color-scheme: dark)'):null;
+function cur(){return d.getAttribute('data-theme')||(mq&&mq.matches?'dark':'light');}
+function lab(){b.textContent=cur()==='dark'?'Light':'Dark';}
+b.addEventListener('click',function(){var n=cur()==='dark'?'light':'dark';d.setAttribute('data-theme',n);try{localStorage.setItem('theme',n);}catch(e){}lab();});
+if(mq&&mq.addEventListener)mq.addEventListener('change',lab);lab();})();
+</script>
+<script>
+(function(){
+var h=document.documentElement;
+if(!/(^|\s)k(\s|$)/.test(h.className))return;
+try{
+var main=document.querySelector('main');if(!main)return;
+var G=32,W=0,PH=0,pg=0,np=1,fs=1.25,KEY='kpg:'+location.pathname,tm=null;
+function ls(k,v){try{if(v===undefined)return localStorage.getItem(k);localStorage.setItem(k,v);}catch(e){}return null;}
+var s0=parseFloat(ls('kfs'));if(s0>0.8&&s0<2.6)fs=s0;
+var kpn=main.querySelector('#kpn'),dP=kpn?kpn.getAttribute('data-prev'):'',dN=kpn?kpn.getAttribute('data-next'):'',lP=kpn?kpn.getAttribute('data-pl'):'',lN=kpn?kpn.getAttribute('data-nl'):'';
+var kp=document.createElement('div');kp.id='kp';
+while(main.firstChild)kp.appendChild(main.firstChild);
+main.appendChild(kp);
+var f=document.createElement('div');f.id='kf';
+// One bar at the top, so the whole screen below it is for reading: the site's own links (Index, Contents) first, then the page controls
+var nav='',tl=document.querySelectorAll('.top a.btn');
+for(var t=0;t<tl.length;t++){if(tl[t].id==='kt'||tl[t].getAttribute('aria-label'))continue;nav+='<a href="'+tl[t].getAttribute('href')+'">'+(tl[t].textContent||'').replace(/^\s*\u2630\s*/,'')+'</a>';}
+f.innerHTML=nav+'<button id="kfm" type="button">A&minus;</button><button id="kfp" type="button">A+</button><button id="kpv" type="button">&lsaquo; Back</button><span id="kn">1 / 1</span><button id="knx" type="button">Next &rsaquo;</button><a href="?kindle=0">Exit</a>';
+main.parentNode.insertBefore(f,main);
+h.className+=' kp';
+var kn=document.getElementById('kn'),bp=document.getElementById('kpv'),bn=document.getElementById('knx');
+function lay(keep){
+  var fr=np>1?pg/(np-1):0;
+  document.body.style.height=window.innerHeight+'px';
+  document.body.style.fontSize=fs+'em';
+  var cs=getComputedStyle(main);
+  W=Math.floor(main.clientWidth-parseFloat(cs.paddingLeft)-parseFloat(cs.paddingRight));
+  PH=Math.floor(main.clientHeight-parseFloat(cs.paddingTop)-parseFloat(cs.paddingBottom));
+  if(W<100||PH<100)return;
+  kp.style.width=W+'px';kp.style.height=PH+'px';
+  kp.style.webkitColumnWidth=W+'px';kp.style.columnWidth=W+'px';
+  kp.style.webkitColumnGap=G+'px';kp.style.columnGap=G+'px';
+  var im=kp.getElementsByTagName('img');
+  for(var i=0;i<im.length;i++)im[i].style.maxHeight=(PH-12)+'px';
+  var r0=kp.getBoundingClientRect().left,le=kp.lastElementChild,rt=le?le.getBoundingClientRect().right-r0:0;
+  var w=Math.max(kp.scrollWidth,rt);
+  np=Math.max(1,Math.ceil((w+G-4)/(W+G)));
+  pg=keep===false?pg:Math.round(fr*(np-1));
+  pg=Math.max(0,Math.min(np-1,pg));
+}
+function show(){
+  var tx='translateX('+(-pg*(W+G))+'px)';
+  kp.style.webkitTransform=tx;kp.style.transform=tx;
+  kn.textContent=(pg+1)+' / '+np;
+  bp.disabled=pg<=0&&!dP;bn.disabled=pg>=np-1&&!dN;
+  bp.innerHTML=(pg<=0&&dP)?'&lsaquo; Previous '+lP:'&lsaquo; Back';
+  bn.innerHTML=(pg>=np-1&&dN)?'Next '+lN+' &rsaquo;':'Next &rsaquo;';
+  main.scrollLeft=0;main.scrollTop=0;window.scrollTo(0,0);
+  ls(KEY,np>1?String(pg/(np-1)):'0');
+}
+function go(n){pg=Math.max(0,Math.min(np-1,n));show();}
+// At the last page Next goes on to the next chapter (or the next book); at the first page Back goes to the end of the previous one
+function leave(href,toEnd){try{var u=document.createElement('a');u.href=href;ls('kpg:'+u.pathname,toEnd?'1':'0');}catch(e){}location.href=href;}
+function nextP(){if(pg<np-1)go(pg+1);else if(dN)leave(dN,false);}
+function prevP(){if(pg>0)go(pg-1);else if(dP)leave(dP,true);}
+function sched(){clearTimeout(tm);tm=setTimeout(function(){lay(true);show();},60);}
+function toId(id){
+  var el=id&&document.getElementById(id);if(!el)return false;
+  var d=el.getBoundingClientRect().left-kp.getBoundingClientRect().left;
+  go(Math.floor((d+2)/(W+G)));return true;
+}
+function closest(n,sel){
+  var m=Element.prototype.matches||Element.prototype.webkitMatchesSelector||Element.prototype.msMatchesSelector;
+  while(n&&n.nodeType===1){if(m.call(n,sel))return n;n=n.parentNode;}
+  return null;
+}
+lay(false);
+var hid=location.hash?decodeURIComponent(location.hash.slice(1)):'';
+if(!(hid&&toId(hid))){
+  var sv=parseFloat(ls(KEY));
+  if(sv>=0&&sv<=1)pg=Math.round(sv*(np-1));
+  show();
+}
+document.addEventListener('click',function(e){
+  var n=e.target,a=closest(n,'a[href^="#"]');
+  if(a&&closest(a,'#kp')){e.preventDefault();toId(decodeURIComponent(a.getAttribute('href').slice(1)));return;}
+  if(closest(n,'a,button,summary,input,#kf,#zb,#zx,.top')||n.tagName==='IMG')return;
+  if(e.clientX/window.innerWidth<0.3)prevP();else nextP();
+});
+bp.addEventListener('click',prevP);
+bn.addEventListener('click',nextP);
+document.getElementById('kfm').addEventListener('click',function(){fs=Math.max(0.9,Math.round((fs-0.1)*10)/10);ls('kfs',String(fs));lay(true);show();});
+document.getElementById('kfp').addEventListener('click',function(){fs=Math.min(2.4,Math.round((fs+0.1)*10)/10);ls('kfs',String(fs));lay(true);show();});
+document.addEventListener('keydown',function(e){
+  var k=e.key;
+  if(k==='ArrowRight'||k==='PageDown'||k===' ')nextP();
+  else if(k==='ArrowLeft'||k==='PageUp')prevP();
+});
+main.addEventListener('scroll',function(){main.scrollLeft=0;main.scrollTop=0;});
+window.addEventListener('resize',sched);window.addEventListener('orientationchange',sched);window.addEventListener('load',sched);
+document.addEventListener('toggle',sched,true);
+kp.addEventListener('load',function(e){if(e.target&&e.target.tagName==='IMG')sched();},true);
+}catch(err){h.className=h.className.replace(/(^|\s)kp(\s|$)/,' ');}
+})();
+</script></body></html>

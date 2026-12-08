@@ -1,0 +1,395 @@
+<!doctype html>
+<html lang="en-GB"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex,nofollow,noarchive,nosnippet">
+<meta name="referrer" content="no-referrer">
+<title>API Design Patterns 23: Importing and Exporting</title>
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/book-digest/style.css">
+<script>
+(function(){var d=document.documentElement,q=location.search,m=null;
+try{var th=localStorage.getItem('theme');if(th=='dark'||th=='light')d.setAttribute('data-theme',th);}catch(e){}
+try{if(/[?&]kindle=1/.test(q)){localStorage.setItem('kmode','1');document.cookie='kmode=1;path=/book-digest;max-age=31536000';}
+else if(/[?&]kindle=0/.test(q)){localStorage.setItem('kmode','0');document.cookie='kmode=0;path=/book-digest;max-age=31536000';}}catch(e){}
+try{m=localStorage.getItem('kmode');}catch(e){}
+if(m===null){var c=document.cookie.match(/(?:^|; )kmode=(\d)/);if(c)m=c[1];}
+if(/[?&]kindle=1/.test(q))m='1';else if(/[?&]kindle=0/.test(q))m='0';
+if(m==='1'||(m!=='0'&&/Kindle|Silk|KF[A-Z]{2,}|Kobo/i.test(navigator.userAgent))){d.className+=' k';d.setAttribute('data-theme','light');}})();
+</script></head><body>
+<div class="top"><a class="btn" href="/book-digest/">&#9776; Index</a><a class="btn" href="/book-digest/api-design-patterns/">Contents</a><span class="ttl">Api Design Patterns</span><span class="sp"></span><a class="btn" href="/book-digest/api-design-patterns/adp-22-filtering/" aria-label="Previous">&lsaquo; Prev</a><a class="btn" href="/book-digest/api-design-patterns/adp-24-versioning-and-compatibility/" aria-label="Next">Next &rsaquo;</a><button class="btn" id="th" type="button" title="Switch between light and dark theme">Dark</button><a class="btn" id="kt" href="?kindle=1" title="Page-turning view for e-readers">Kindle</a></div>
+<main>
+<div id="kpn" hidden data-prev="/book-digest/api-design-patterns/adp-22-filtering/" data-pl="chapter" data-next="/book-digest/api-design-patterns/adp-24-versioning-and-compatibility/" data-nl="chapter"></div><h1 id="api-design-patterns-23-importing-and-exporting">API Design Patterns 23: Importing and Exporting</h1>
+<p>Source: JJ Geewax, <em>API Design Patterns</em>, Manning, 2021, chapter 23. Own-words digest. Previous: <a href="/book-digest/api-design-patterns/adp-22-filtering/">API Design Patterns 22: Filtering</a>. Next: <a href="/book-digest/api-design-patterns/adp-24-versioning-and-compatibility/">API Design Patterns 24: Versioning and Compatibility</a>.</p>
+<div class="callout c-abstract"><div class="callout-title">Takeaways</div><div class="callout-body">
+<ul>
+<li>Custom <strong>import</strong> and <strong>export</strong> methods let the API move data <strong>directly</strong> to and from external storage (S3, Samba), with no client app in between. They work on one resource type and return an <strong>LRO</strong>.</li>
+<li>Requests keep two concerns apart: <strong>where the bytes live</strong> (polymorphic <code>DataSource</code> / <code>DataDestination</code>) and <strong>how bytes become resources</strong> (<code>InputConfig</code> / <code>OutputConfig</code>: format, compression, file naming).</li>
+<li>Export may be a <strong>smear</strong> unless the store offers snapshots. Import behaves like <strong>batch create</strong>: ignore incoming IDs, and duplicates are possible by design.</li>
+<li><strong>Import/export is not backup/restore</strong>: one resource type, no consistency guarantees, no full replacement. Pick self-contained resources (messages, not chat rooms).</li>
+<li>Export failures: retry, and leave partial output alone. Import failures: report validation errors, and avoid duplicates with a transaction or an <code>importRequestId</code>. Filter on export, not on import.</li>
+</ul>
+</div></div>
+<h2 id="23-1-motivation">23.1 Motivation</h2>
+<ul>
+<li>Standard and batch methods all move data <strong>through the client</strong>
+<ul>
+<li>To load serialised messages into a chat room, you write a loader that fetches bytes from storage, parses them and calls create.</li>
+</ul>
+</li>
+<li>The route is the problem:
+<ul>
+<li>storage, then the loader, then the API</li>
+<li>If storage and API sit close together but the loader cannot, the whole data set travels out and back again</li>
+<li>The book likens it to fetching milk from the shop for every glass instead of keeping a carton in the fridge.</li>
+</ul>
+</li>
+<li>Exports suffer the same in reverse, and the waste grows with data size. Letting the API talk to storage directly saves user code, bandwidth and compute.</li>
+</ul>
+<p><img src="/book-digest/api-design-patterns/img/adp-23-route.svg" alt="Figures 23.1 and 23.2: direct transfer" loading="lazy" /></p>
+<h2 id="23-2-overview">23.2 Overview</h2>
+<ul>
+<li>The two custom methods do both jobs: <strong>transport</strong> bytes between API and storage, and <strong>transform</strong> between resources and bytes.</li>
+<li>Both jobs vary enormously:
+<ul>
+<li>storage systems are many and keep changing</li>
+<li>serialisation formats are many and new ones appear</li>
+<li>bytes may also need compressing, encrypting or splitting into files.</li>
+</ul>
+</li>
+<li>So configuration splits into <code>InputConfig</code>/<code>OutputConfig</code> (transformation) and <code>DataSource</code>/<code>DataDestination</code> (transport), loosely coupled so each can grow alone.</li>
+<li>Behavioural questions follow: failures and safe retries, export consistency, how imports interact with existing data, and what to do with IDs.</li>
+</ul>
+<h2 id="23-3-implementation">23.3 Implementation</h2>
+<h3 id="23-3-1-import-and-export-methods">23.3.1 Import and export methods</h3>
+<ul>
+<li>Each method serves <strong>one resource type</strong> and returns an <strong>LRO</strong> (chapter 10), since it may take a long time: <code>POST /{parent=chatRooms/*}/messages:export</code> (<code>ExportMessages</code>) and <code>:import</code> (<code>ImportMessages</code>).</li>
+<li>Not only collections: data can be imported <strong>into one resource</strong>, such as training data for a virtual-assistant model via <code>POST /{id=virtualAssistants/*}:importTrainingData</code>.</li>
+<li>(The book's text calls such imported data points &quot;individually addressable&quot;; from the context it means they are not.)</li>
+</ul>
+<h3 id="23-3-2-interacting-with-storage-systems">23.3.2 Interacting with storage systems</h3>
+<ul>
+<li>Do <strong>not</strong> use one flat config holding every system's options:
+<ul>
+<li>it is unclear which fields each system requires, leading to repeated rejected requests</li>
+<li>it invites reusing a field for two meanings, such as one <code>password</code> serving as both an S3 secret key and a Samba password.</li>
+</ul>
+</li>
+<li>Use a <strong>polymorphic</strong> <code>DataSource</code> with one interface per system (chapter 16), each with a fixed <code>type</code>:
+<ul>
+<li><code>S3DataSource</code>: <code>bucket</code> plus a <strong>glob</strong> selecting objects, such as <code>archive-*.gzip</code> (glob: <a href="https://en.wikipedia.org/wiki/Glob" target="_blank" rel="noopener noreferrer">https://en.wikipedia.org/wiki/Glob</a>)</li>
+<li><code>SambaDataSource</code>: a share URI.</li>
+</ul>
+</li>
+<li>Sources and <strong>destinations</strong> are separate interfaces even where fields overlap
+<ul>
+<li>An S3 destination has a <strong>prefix</strong> (<code>exports/2020/</code>), not a glob</li>
+<li>Keeping them separate lets each change independently.</li>
+</ul>
+</li>
+</ul>
+<h3 id="23-3-3-converting-between-resources-and-bytes">23.3.3 Converting between resources and bytes</h3>
+<ul>
+<li>The API already serialises single resources (usually JSON), but bulk data often needs another shape: newline-separated JSON, or CSV/TSV with a header row (<code>sender, type, content</code>, then one row per message).</li>
+<li>After serialising there may be further steps: compression, encryption with a user key, or splitting into several files.</li>
+<li>These live in per-resource configs:
+<ul>
+<li><code>MessageInputConfig</code>: <code>contentType</code> (json, csv, or auto-detect) and <code>compressionFormat</code> (zip, bz2, none)</li>
+<li><code>MessageOutputConfig</code>: the same, plus <code>filenameTemplate</code> (default <code>messages-part-${number}</code>) and <code>maxFileSizeMb</code>.</li>
+</ul>
+</li>
+<li>The value is not in these particular fields but in the <strong>separation of concerns</strong>: one data source or destination can be reused across many resource types.</li>
+</ul>
+<p><img src="/book-digest/api-design-patterns/img/adp-23-structure.svg" alt="Request structure" loading="lazy" /></p>
+<h3 id="23-3-4-consistency">23.3.4 Consistency</h3>
+<ul>
+<li>Export reads the whole collection, which takes time while others keep writing. The options:
+<ol>
+<li>Use the store's <strong>snapshot or transaction</strong> support for a point-in-time view.</li>
+<li>Accept a <strong>smear</strong>: a best-effort mix of states during the export window. Stores that handle very large data sets are often the ones without snapshots.</li>
+<li><strong>Block writes</strong> during export. This is downtime, but sometimes the only safe choice; Google Cloud Datastore recommends it for consistent exports.</li>
+</ol>
+</li>
+</ul>
+<p><img src="/book-digest/api-design-patterns/img/adp-23-smear.svg" alt="Table 23.1: an export smear" loading="lazy" /></p>
+<ul>
+<li>In the book's example, the user deletes A and C and creates D while the export runs, so the export holds A, B and D, a set that never existed at any single moment.</li>
+<li>Key point: <strong>exporting is not backing up</strong>. Backups imply snapshots and identity preservation; export is ordinary reading, routed straight to storage.</li>
+</ul>
+<h3 id="23-3-5-identifiers-and-collisions">23.3.5 Identifiers and collisions</h3>
+<ul>
+<li>Questions arise: an imported ID already in use; a message exported from <code>chatRooms/1234</code> and imported into <code>chatRooms/5678</code>; an API that disallows chosen IDs.</li>
+<li>The answer follows from the definition: import equals <strong>batch create</strong> from external data, nothing more.
+<ul>
+<li>With server-assigned IDs (the usual case, chapter 6), import <strong>ignores</strong> incoming <code>id</code> fields.</li>
+<li>Export <strong>keeps</strong> IDs, so the data's origin can be traced later.</li>
+</ul>
+</li>
+<li>Importing the same data twice creates duplicates
+<ul>
+<li>That is <strong>by design</strong>, because import is not restore</li>
+<li>Restore would need consistent snapshots and full replacement, which these methods do not promise.</li>
+</ul>
+</li>
+</ul>
+<h3 id="23-3-6-handling-related-resources">23.3.6 Handling related resources</h3>
+<ul>
+<li>Exporting chat rooms would also need their messages, since an empty room is useless. Bending the pattern to cover several types would turn it into something else.</li>
+<li>Like list and batch create, import and export handle <strong>one resource type</strong>. Use them for self-contained resources with no children: <strong>messages</strong>, not chat rooms.</li>
+<li>Wanting a parent with all its children signals a need for <strong>backup and restore</strong>: preserving a state and returning to it, which is a different feature.</li>
+</ul>
+<h3 id="23-3-7-failures-and-retries">23.3.7 Failures and retries</h3>
+<ul>
+<li>Both directions can fail on either side: reading bytes or creating resources on import; reading resources or writing bytes on export.</li>
+</ul>
+<p><img src="/book-digest/api-design-patterns/img/adp-23-failures.svg" alt="Failures and retries" loading="lazy" /></p>
+<ul>
+<li><strong>Export failures</strong> are generally safe to retry; each attempt is independent.
+<ul>
+<li>The new attempt will differ from the old one, but exports promise no consistency anyway.</li>
+<li><strong>Leave partial output alone.</strong>
+<ul>
+<li>The API may lack delete rights on the storage (and best practice is to deny them), and only the owner can judge whether partial data has value</li>
+<li>The book's example: an export of 10 TB that fails on its last resource.</li>
+</ul>
+</li>
+<li>The cost: storage may fill up, and repeated exports may then fail for lack of space. The book accepts this, since deleting user data would be worse.</li>
+</ul>
+</li>
+<li><strong>Import failures</strong> are not simply retryable.
+<ul>
+<li>Validation errors will recur, so report the failing entries in the LRO result instead.</li>
+<li>Transient errors may have left some resources created, so a retry <strong>duplicates</strong> them.</li>
+<li>Fix 1: run the import in a <strong>transaction</strong> and roll back on failure, where the store supports it and the data is not too large.</li>
+<li>Fix 2:
+<ul>
+<li><strong>request deduplication</strong> (chapter 26)</li>
+<li>Each record carries a unique <code>importRequestId</code>, and the API caches seen IDs and skips repeats</li>
+<li>Export could optionally write these IDs to ease re-import</li>
+<li>Without them, and without transactions, retries create duplicates.</li>
+</ul>
+</li>
+</ul>
+</li>
+</ul>
+<h3 id="23-3-8-filtering-and-field-masks">23.3.8 Filtering and field masks</h3>
+<ul>
+<li><strong>Filter output: yes.</strong>
+<ul>
+<li>Export is list routed to storage, so add a <code>filter</code> field (chapter 22) to the export request</li>
+<li>It sits <strong>beside</strong> <code>OutputConfig</code>, not inside it, because selecting resources is a different concern from serialising them.</li>
+</ul>
+</li>
+<li><strong>Filter input: generally no.</strong>
+<ul>
+<li>It would mean fetching, decompressing and decoding everything first</li>
+<li>Filters on output-only fields (<code>createTime</code>) would even need the API's business logic to run</li>
+<li>Even if it works today it may not tomorrow, so users should transform and filter data <strong>before</strong> importing.</li>
+</ul>
+</li>
+</ul>
+<h3 id="23-3-9-final-api-definition">23.3.9 Final API definition</h3>
+<ul>
+<li>Listing 23.9 defines <code>ExportMessages</code> and <code>ImportMessages</code> with:
+<ul>
+<li>requests holding <code>parent</code>, a config, a source or destination, and (export only) <code>filter</code></li>
+<li>responses and LRO metadata reporting counts such as <code>messagesExported</code></li>
+<li>Samba and S3 sources and destinations (Samba is SMB/CIFS file sharing; S3 is <a href="https://aws.amazon.com/s3/" target="_blank" rel="noopener noreferrer">https://aws.amazon.com/s3/</a>).</li>
+</ul>
+</li>
+</ul>
+<pre class="hl"><code><span class="c1">// Export request shape (sketch after listing 23.9)</span>
+<span class="kd">interface</span><span class="w"> </span><span class="nx">ExportMessagesRequest</span>
+<span class="p">{</span>
+<span class="w">  </span><span class="nx">parent</span><span class="o">:</span><span class="w"> </span><span class="kt">string</span><span class="p">;</span>
+<span class="w">  </span><span class="nx">outputConfig</span><span class="o">:</span><span class="w"> </span><span class="kt">MessageOutputConfig</span><span class="p">;</span><span class="w">  </span><span class="c1">// how to serialise</span>
+<span class="w">  </span><span class="nx">dataDestination</span><span class="o">:</span><span class="w"> </span><span class="kt">DataDestination</span><span class="p">;</span><span class="w">   </span><span class="c1">// where bytes go</span>
+<span class="w">  </span><span class="nx">filter</span><span class="o">:</span><span class="w"> </span><span class="kt">string</span><span class="p">;</span><span class="w">                     </span><span class="c1">// which messages</span>
+<span class="p">}</span>
+</code></pre>
+<ul>
+<li>(Listing 23.9's <code>S3Source</code> names its glob field <code>mask</code>, where listing 23.3 calls it <code>glob</code>. The book's Samba link, <a href="https://en.wikipedia.org/wiki/Samba" target="_blank" rel="noopener noreferrer">https://en.wikipedia.org/wiki/Samba</a>, opens the dance article; the software is at <a href="https://en.wikipedia.org/wiki/Samba_(software)." target="_blank" rel="noopener noreferrer">https://en.wikipedia.org/wiki/Samba_(software).</a>)</li>
+</ul>
+<h2 id="23-4-trade-offs">23.4 Trade-offs</h2>
+<ul>
+<li>The pattern is deliberately narrow: a <strong>data mover</strong> between API and storage, with no business logic.
+<ul>
+<li>It does <strong>not</strong> handle multiple related types or parent-child sets. Once data must be joined or manipulated, the &quot;middleman&quot; has become real business logic.</li>
+<li>It is easily <strong>confused with backup/restore</strong>. It offers no atomic preservation and no full restoration, which can surprise users who expect them.</li>
+</ul>
+</li>
+</ul>
+<h2 id="23-5-exercises">23.5 Exercises</h2>
+<ol>
+<li>Why separate the transport and transformation configuration interfaces?</li>
+<li>How can a smeared import or export be avoided, and what is best practice?</li>
+<li>Should exported data include IDs? Should re-imported resources keep them?</li>
+<li>After a failed export, should already-written data be deleted? Why?</li>
+<li>How could a service support importing and exporting with children and related resources, and how would IDs work?</li>
+</ol>
+<h2 id="summary-points">Summary points</h2>
+<ul>
+<li>Import and export move data directly between an API and external storage, without client code in between.</li>
+<li>Configuration splits into transport (sources and destinations) and transformation (input and output configs).</li>
+<li>Each method handles a single resource type and returns an LRO.</li>
+<li>Exports may be smears; imports behave like batch create and ignore IDs.</li>
+<li>These methods are not backup and restore.</li>
+</ul>
+<details class="callout c-note"><summary>Terms to carry forward</summary><div class="callout-body">
+<ul>
+<li><strong>DataSource / DataDestination</strong>: polymorphic storage-connection settings.</li>
+<li><strong>InputConfig / OutputConfig</strong>: serialisation, compression and file layout.</li>
+<li><strong>Smear</strong>: an export mixing states from different moments.</li>
+<li><strong>importRequestId</strong>: a per-record key for deduplicating retried imports.</li>
+</ul>
+</div></details>
+<h2 id="q-a">Q&amp;A</h2>
+<h2 id="source">Source</h2>
+<ul>
+<li>JJ Geewax, <em>API Design Patterns</em> (Manning, 2021), chapter 23
+<ul>
+<li>read at <code>https://learning.oreilly.com/library/view/api-design-patterns/9781617295850/Text/23.htm</code> through the user's O'Reilly login.</li>
+</ul>
+</li>
+<li>Figures 23.1 and 23.2 redrawn; table 23.1 redrawn; listings summarised in condensed form.</li>
+<li>Glob patterns — <a href="https://en.wikipedia.org/wiki/Glob" target="_blank" rel="noopener noreferrer">https://en.wikipedia.org/wiki/Glob</a></li>
+<li>Amazon S3 — <a href="https://aws.amazon.com/s3/" target="_blank" rel="noopener noreferrer">https://aws.amazon.com/s3/</a></li>
+<li>Samba (software) — <a href="https://en.wikipedia.org/wiki/Samba_(software)" target="_blank" rel="noopener noreferrer">https://en.wikipedia.org/wiki/Samba_(software)</a></li>
+</ul>
+<h2 id="related">Related</h2>
+<ul>
+<li><a href="/book-digest/api-design-patterns/adp-10-long-running-operations/">API Design Patterns 10: Long-Running Operations</a></li>
+<li><a href="/book-digest/api-design-patterns/adp-16-polymorphism/">API Design Patterns 16: Polymorphism</a></li>
+<li><a href="/book-digest/api-design-patterns/adp-18-batch-operations/">API Design Patterns 18: Batch Operations</a></li>
+<li><a href="/book-digest/api-design-patterns/adp-22-filtering/">API Design Patterns 22: Filtering</a></li>
+<li><a href="/book-digest/api-design-patterns/adp-26-request-deduplication/">API Design Patterns 26: Request Deduplication</a></li>
+</ul>
+<nav class="pager"><a href="/book-digest/api-design-patterns/adp-22-filtering/">&larr; API Design Patterns 22: Filtering</a><a href="/book-digest/api-design-patterns/">Contents</a><a href="/book-digest/api-design-patterns/adp-24-versioning-and-compatibility/">API Design Patterns 24: Versioning and Compatibility &rarr;</a></nav></main>
+<style>
+main img{cursor:zoom-in}
+#zb{position:fixed;inset:0;background:rgba(0,0,0,.92);z-index:9999;display:none;touch-action:none;overflow:hidden}
+#zb img{position:absolute;left:0;top:0;transform-origin:0 0;max-width:none;background:#fff;border-radius:6px;user-select:none;-webkit-user-drag:none;cursor:grab}
+#zx{position:fixed;top:10px;right:12px;z-index:10000;display:none;font:600 15px system-ui;color:#fff;background:rgba(255,255,255,.18);border:0;border-radius:20px;padding:8px 14px}
+</style>
+<div id="zb"></div><button id="zx" aria-label="Close">Close</button>
+<script>
+(function(){
+var zb=document.getElementById('zb'),zx=document.getElementById('zx'),im=null,s=1,x=0,y=0,mn=1,P={},d0=0,s0=1,last=0,moved=false;
+function ap(){im.style.transform='translate('+x+'px,'+y+'px) scale('+s+')';}
+function fit(){var W=zb.clientWidth,H=zb.clientHeight,w=im.naturalWidth||W,h=im.naturalHeight||H;mn=Math.min(W/w,H/h,1);im.style.width=w+'px';im.style.height=h+'px';s=mn;x=(W-w*s)/2;y=(H-h*s)/2;ap();}
+function clamp(){var W=zb.clientWidth,H=zb.clientHeight,w=im.naturalWidth*s,h=im.naturalHeight*s;x=w<=W?(W-w)/2:Math.min(0,Math.max(W-w,x));y=h<=H?(H-h)/2:Math.min(0,Math.max(H-h,y));}
+function zoomAt(cx,cy,ns){ns=Math.max(mn,Math.min(ns,mn*8));x=cx-(cx-x)*ns/s;y=cy-(cy-y)*ns/s;s=ns;clamp();ap();}
+function open(src,alt){im=new Image();im.alt=alt||'';im.draggable=false;zb.innerHTML='';zb.appendChild(im);zb.style.display='block';zx.style.display='block';document.body.style.overflow='hidden';im.onload=fit;im.src=src;if(im.complete&&im.naturalWidth)fit();}
+function close(){zb.style.display='none';zx.style.display='none';zb.innerHTML='';document.body.style.overflow='';P={};}
+document.addEventListener('click',function(e){var t=e.target;if(t.tagName==='IMG'&&t.closest('main')&&zb.style.display!=='block'){e.preventDefault();open(t.currentSrc||t.src,t.alt);}});
+zx.addEventListener('click',close);
+document.addEventListener('keydown',function(e){if(e.key==='Escape')close();});
+zb.addEventListener('wheel',function(e){e.preventDefault();zoomAt(e.clientX,e.clientY,s*(e.deltaY<0?1.15:1/1.15));},{passive:false});
+zb.addEventListener('pointerdown',function(e){zb.setPointerCapture(e.pointerId);P[e.pointerId]={x:e.clientX,y:e.clientY};moved=false;var k=Object.keys(P);if(k.length===2){var a=P[k[0]],b=P[k[1]];d0=Math.hypot(a.x-b.x,a.y-b.y);s0=s;}});
+zb.addEventListener('pointermove',function(e){if(!P[e.pointerId])return;var k=Object.keys(P),o=P[e.pointerId];if(k.length===1){x+=e.clientX-o.x;y+=e.clientY-o.y;if(Math.abs(e.clientX-o.x)+Math.abs(e.clientY-o.y)>2)moved=true;P[e.pointerId]={x:e.clientX,y:e.clientY};clamp();ap();}else if(k.length===2){P[e.pointerId]={x:e.clientX,y:e.clientY};var a=P[k[0]],b=P[k[1]];moved=true;zoomAt((a.x+b.x)/2,(a.y+b.y)/2,s0*Math.hypot(a.x-b.x,a.y-b.y)/d0);}});
+function up(e){if(!P[e.pointerId])return;var wasOne=Object.keys(P).length===1;delete P[e.pointerId];if(wasOne&&!moved){var n=Date.now();if(n-last<300){zoomAt(e.clientX,e.clientY,s>mn*1.5?mn:mn*3);last=0;}else last=n;}}
+zb.addEventListener('pointerup',up);zb.addEventListener('pointercancel',function(e){delete P[e.pointerId];});
+})();
+</script>
+<script>
+(function(){var d=document.documentElement,b=document.getElementById('th');if(!b)return;
+var mq=window.matchMedia?matchMedia('(prefers-color-scheme: dark)'):null;
+function cur(){return d.getAttribute('data-theme')||(mq&&mq.matches?'dark':'light');}
+function lab(){b.textContent=cur()==='dark'?'Light':'Dark';}
+b.addEventListener('click',function(){var n=cur()==='dark'?'light':'dark';d.setAttribute('data-theme',n);try{localStorage.setItem('theme',n);}catch(e){}lab();});
+if(mq&&mq.addEventListener)mq.addEventListener('change',lab);lab();})();
+</script>
+<script>
+(function(){
+var h=document.documentElement;
+if(!/(^|\s)k(\s|$)/.test(h.className))return;
+try{
+var main=document.querySelector('main');if(!main)return;
+var G=32,W=0,PH=0,pg=0,np=1,fs=1.25,KEY='kpg:'+location.pathname,tm=null;
+function ls(k,v){try{if(v===undefined)return localStorage.getItem(k);localStorage.setItem(k,v);}catch(e){}return null;}
+var s0=parseFloat(ls('kfs'));if(s0>0.8&&s0<2.6)fs=s0;
+var kpn=main.querySelector('#kpn'),dP=kpn?kpn.getAttribute('data-prev'):'',dN=kpn?kpn.getAttribute('data-next'):'',lP=kpn?kpn.getAttribute('data-pl'):'',lN=kpn?kpn.getAttribute('data-nl'):'';
+var kp=document.createElement('div');kp.id='kp';
+while(main.firstChild)kp.appendChild(main.firstChild);
+main.appendChild(kp);
+var f=document.createElement('div');f.id='kf';
+// One bar at the top, so the whole screen below it is for reading: the site's own links (Index, Contents) first, then the page controls
+var nav='',tl=document.querySelectorAll('.top a.btn');
+for(var t=0;t<tl.length;t++){if(tl[t].id==='kt'||tl[t].getAttribute('aria-label'))continue;nav+='<a href="'+tl[t].getAttribute('href')+'">'+(tl[t].textContent||'').replace(/^\s*\u2630\s*/,'')+'</a>';}
+f.innerHTML=nav+'<button id="kfm" type="button">A&minus;</button><button id="kfp" type="button">A+</button><button id="kpv" type="button">&lsaquo; Back</button><span id="kn">1 / 1</span><button id="knx" type="button">Next &rsaquo;</button><a href="?kindle=0">Exit</a>';
+main.parentNode.insertBefore(f,main);
+h.className+=' kp';
+var kn=document.getElementById('kn'),bp=document.getElementById('kpv'),bn=document.getElementById('knx');
+function lay(keep){
+  var fr=np>1?pg/(np-1):0;
+  document.body.style.height=window.innerHeight+'px';
+  document.body.style.fontSize=fs+'em';
+  var cs=getComputedStyle(main);
+  W=Math.floor(main.clientWidth-parseFloat(cs.paddingLeft)-parseFloat(cs.paddingRight));
+  PH=Math.floor(main.clientHeight-parseFloat(cs.paddingTop)-parseFloat(cs.paddingBottom));
+  if(W<100||PH<100)return;
+  kp.style.width=W+'px';kp.style.height=PH+'px';
+  kp.style.webkitColumnWidth=W+'px';kp.style.columnWidth=W+'px';
+  kp.style.webkitColumnGap=G+'px';kp.style.columnGap=G+'px';
+  var im=kp.getElementsByTagName('img');
+  for(var i=0;i<im.length;i++)im[i].style.maxHeight=(PH-12)+'px';
+  var r0=kp.getBoundingClientRect().left,le=kp.lastElementChild,rt=le?le.getBoundingClientRect().right-r0:0;
+  var w=Math.max(kp.scrollWidth,rt);
+  np=Math.max(1,Math.ceil((w+G-4)/(W+G)));
+  pg=keep===false?pg:Math.round(fr*(np-1));
+  pg=Math.max(0,Math.min(np-1,pg));
+}
+function show(){
+  var tx='translateX('+(-pg*(W+G))+'px)';
+  kp.style.webkitTransform=tx;kp.style.transform=tx;
+  kn.textContent=(pg+1)+' / '+np;
+  bp.disabled=pg<=0&&!dP;bn.disabled=pg>=np-1&&!dN;
+  bp.innerHTML=(pg<=0&&dP)?'&lsaquo; Previous '+lP:'&lsaquo; Back';
+  bn.innerHTML=(pg>=np-1&&dN)?'Next '+lN+' &rsaquo;':'Next &rsaquo;';
+  main.scrollLeft=0;main.scrollTop=0;window.scrollTo(0,0);
+  ls(KEY,np>1?String(pg/(np-1)):'0');
+}
+function go(n){pg=Math.max(0,Math.min(np-1,n));show();}
+// At the last page Next goes on to the next chapter (or the next book); at the first page Back goes to the end of the previous one
+function leave(href,toEnd){try{var u=document.createElement('a');u.href=href;ls('kpg:'+u.pathname,toEnd?'1':'0');}catch(e){}location.href=href;}
+function nextP(){if(pg<np-1)go(pg+1);else if(dN)leave(dN,false);}
+function prevP(){if(pg>0)go(pg-1);else if(dP)leave(dP,true);}
+function sched(){clearTimeout(tm);tm=setTimeout(function(){lay(true);show();},60);}
+function toId(id){
+  var el=id&&document.getElementById(id);if(!el)return false;
+  var d=el.getBoundingClientRect().left-kp.getBoundingClientRect().left;
+  go(Math.floor((d+2)/(W+G)));return true;
+}
+function closest(n,sel){
+  var m=Element.prototype.matches||Element.prototype.webkitMatchesSelector||Element.prototype.msMatchesSelector;
+  while(n&&n.nodeType===1){if(m.call(n,sel))return n;n=n.parentNode;}
+  return null;
+}
+lay(false);
+var hid=location.hash?decodeURIComponent(location.hash.slice(1)):'';
+if(!(hid&&toId(hid))){
+  var sv=parseFloat(ls(KEY));
+  if(sv>=0&&sv<=1)pg=Math.round(sv*(np-1));
+  show();
+}
+document.addEventListener('click',function(e){
+  var n=e.target,a=closest(n,'a[href^="#"]');
+  if(a&&closest(a,'#kp')){e.preventDefault();toId(decodeURIComponent(a.getAttribute('href').slice(1)));return;}
+  if(closest(n,'a,button,summary,input,#kf,#zb,#zx,.top')||n.tagName==='IMG')return;
+  if(e.clientX/window.innerWidth<0.3)prevP();else nextP();
+});
+bp.addEventListener('click',prevP);
+bn.addEventListener('click',nextP);
+document.getElementById('kfm').addEventListener('click',function(){fs=Math.max(0.9,Math.round((fs-0.1)*10)/10);ls('kfs',String(fs));lay(true);show();});
+document.getElementById('kfp').addEventListener('click',function(){fs=Math.min(2.4,Math.round((fs+0.1)*10)/10);ls('kfs',String(fs));lay(true);show();});
+document.addEventListener('keydown',function(e){
+  var k=e.key;
+  if(k==='ArrowRight'||k==='PageDown'||k===' ')nextP();
+  else if(k==='ArrowLeft'||k==='PageUp')prevP();
+});
+main.addEventListener('scroll',function(){main.scrollLeft=0;main.scrollTop=0;});
+window.addEventListener('resize',sched);window.addEventListener('orientationchange',sched);window.addEventListener('load',sched);
+document.addEventListener('toggle',sched,true);
+kp.addEventListener('load',function(e){if(e.target&&e.target.tagName==='IMG')sched();},true);
+}catch(err){h.className=h.className.replace(/(^|\s)kp(\s|$)/,' ');}
+})();
+</script></body></html>

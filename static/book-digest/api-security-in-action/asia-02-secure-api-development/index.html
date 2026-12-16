@@ -1,0 +1,549 @@
+<!doctype html>
+<html lang="en-GB"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex,nofollow,noarchive,nosnippet">
+<meta name="referrer" content="no-referrer">
+<title>API Security in Action 2: Secure API Development</title>
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/book-digest/style.css">
+<script>
+(function(){var d=document.documentElement,q=location.search,m=null;
+try{var th=localStorage.getItem('theme');if(th=='dark'||th=='light')d.setAttribute('data-theme',th);}catch(e){}
+try{if(/[?&]kindle=1/.test(q)){localStorage.setItem('kmode','1');document.cookie='kmode=1;path=/book-digest;max-age=31536000';}
+else if(/[?&]kindle=0/.test(q)){localStorage.setItem('kmode','0');document.cookie='kmode=0;path=/book-digest;max-age=31536000';}}catch(e){}
+try{m=localStorage.getItem('kmode');}catch(e){}
+if(m===null){var c=document.cookie.match(/(?:^|; )kmode=(\d)/);if(c)m=c[1];}
+if(/[?&]kindle=1/.test(q))m='1';else if(/[?&]kindle=0/.test(q))m='0';
+if(m==='1'||(m!=='0'&&/Kindle|Silk|KF[A-Z]{2,}|Kobo/i.test(navigator.userAgent))){d.className+=' k';d.setAttribute('data-theme','light');}})();
+</script></head><body>
+<div class="top"><a class="btn" href="/book-digest/">&#9776; Index</a><a class="btn" href="/book-digest/api-security-in-action/">Contents</a><span class="ttl">Api Security In Action</span><span class="sp"></span><a class="btn" href="/book-digest/api-security-in-action/asia-01-what-is-api-security/" aria-label="Previous">&lsaquo; Prev</a><a class="btn" href="/book-digest/api-security-in-action/asia-03-securing-the-natter-api/" aria-label="Next">Next &rsaquo;</a><button class="btn" id="th" type="button" title="Switch between light and dark theme">Dark</button><a class="btn" id="kt" href="?kindle=1" title="Page-turning view for e-readers">Kindle</a></div>
+<main>
+<div id="kpn" hidden data-prev="/book-digest/api-security-in-action/asia-01-what-is-api-security/" data-pl="chapter" data-next="/book-digest/api-security-in-action/asia-03-securing-the-natter-api/" data-nl="chapter"></div><h1 id="api-security-in-action-2-secure-api-development">API Security in Action 2: Secure API Development</h1>
+<p>Source: Neil Madden, <em>API Security in Action</em> (Manning, 2021), chapter 2. Previous: <a href="/book-digest/api-security-in-action/asia-01-what-is-api-security/">API Security in Action 1: What Is API Security?</a>. Next: <a href="/book-digest/api-security-in-action/asia-03-securing-the-natter-api/">API Security in Action 3: Securing the Natter API</a>.</p>
+<div class="callout c-abstract"><div class="callout-title">Takeaways</div><div class="callout-body">
+<ul>
+<li>The book's running example is <strong>Natter</strong>, a small social-network API (Java 11, Spark Java, H2, Dalesbred); this chapter builds its &quot;create space&quot; operation and then attacks it.</li>
+<li><strong>SQL injection</strong> happens because the database cannot tell concatenated user input from SQL. <strong>Prepared statements</strong> fix it completely when used consistently, and a <strong>least-privilege database user</strong> limits the damage of any miss.</li>
+<li><strong>Validate input with allowlists</strong> (length checks, a strict username regex) before it reaches the database, and write regexes that cannot be forced into <strong>ReDoS</strong> backtracking.</li>
+<li>A JSON API can still deliver <strong>reflected XSS</strong> to browsers. Require <code>application/json</code> on input, build output with a JSON library, set the correct <code>Content-Type</code>, and never echo raw input in errors.</li>
+<li>Add <strong>standard security headers</strong> to every response, error responses included; for an API Madden recommends a minimal <strong>CSP</strong>: <code>default-src 'none'; frame-ancestors 'none'; sandbox</code>.</li>
+</ul>
+</div></div>
+<h2 id="2-1-the-natter-api">2.1 The Natter API</h2>
+<p><img src="/book-digest/api-security-in-action/img/asia-02-natter.svg" alt="Natter" loading="lazy" /></p>
+<ul>
+<li><strong>Natter</strong> is a social network for small gatherings (coffee mornings, book groups), built around invite-only <strong>social spaces</strong>. Whoever creates a space becomes its first moderator.</li>
+<li>It exposes two REST APIs over JSON/HTTP, sharing one database reached over SQL/JDBC:
+<ul>
+<li><code>POST /spaces</code> creates a space and returns its id.</li>
+<li><code>POST /spaces/&lt;spaceId&gt;/messages</code> posts a message.</li>
+<li><code>GET /spaces/&lt;spaceId&gt;/messages?since=&lt;timestamp&gt;</code> lists recent messages.</li>
+<li><code>GET /spaces/&lt;spaceId&gt;/messages/&lt;messageId&gt;</code> reads one message.</li>
+<li>The <strong>moderation API</strong> has one operation: <code>DELETE</code> on a message URI.</li>
+</ul>
+</li>
+<li>The stack:
+<ul>
+<li>Java 11 with <strong>Spark Java</strong> (a web framework, not Apache Spark)</li>
+<li>Maven for builds</li>
+<li><strong>H2</strong> in-memory database (version 1.4.197; 1.4.200 breaks the examples)</li>
+<li><strong>Dalesbred</strong> as a thin layer over JDBC, without a full ORM</li>
+<li><a href="http://json.org" target="_blank" rel="noopener noreferrer">json.org</a> for JSON</li>
+</ul>
+</li>
+<li>Code is written for clarity, not production. The full source is at <a href="https://github.com/NeilMadden/apisecurityinaction" target="_blank" rel="noopener noreferrer">https://github.com/NeilMadden/apisecurityinaction</a> (the <code>chapter02-end</code> branch completes this chapter's exercises).</li>
+</ul>
+<h3 id="2-1-4-the-schema">2.1.4 The schema</h3>
+<ul>
+<li>Two tables, with ids drawn from SQL <strong>sequences</strong>. Messages are indexed by time so clients can fetch &quot;everything since I last looked&quot;:</li>
+</ul>
+<pre class="hl"><code><span class="c1">-- schema.sql</span>
+<span class="k">CREATE</span><span class="w"> </span><span class="k">TABLE</span><span class="w"> </span><span class="n">spaces</span><span class="p">(</span>
+<span class="w">    </span><span class="n">space_id</span><span class="w"> </span><span class="nb">INT</span><span class="w"> </span><span class="k">PRIMARY</span><span class="w"> </span><span class="k">KEY</span><span class="p">,</span>
+<span class="w">    </span><span class="n">name</span><span class="w"> </span><span class="nb">VARCHAR</span><span class="p">(</span><span class="mi">255</span><span class="p">)</span><span class="w"> </span><span class="k">NOT</span><span class="w"> </span><span class="k">NULL</span><span class="p">,</span>
+<span class="w">    </span><span class="k">owner</span><span class="w"> </span><span class="nb">VARCHAR</span><span class="p">(</span><span class="mi">30</span><span class="p">)</span><span class="w"> </span><span class="k">NOT</span><span class="w"> </span><span class="k">NULL</span>
+<span class="p">);</span>
+<span class="k">CREATE</span><span class="w"> </span><span class="n">SEQUENCE</span><span class="w"> </span><span class="n">space_id_seq</span><span class="p">;</span>
+<span class="k">CREATE</span><span class="w"> </span><span class="k">TABLE</span><span class="w"> </span><span class="n">messages</span><span class="p">(</span>
+<span class="w">    </span><span class="n">space_id</span><span class="w"> </span><span class="nb">INT</span><span class="w"> </span><span class="k">NOT</span><span class="w"> </span><span class="k">NULL</span><span class="w"> </span><span class="k">REFERENCES</span><span class="w"> </span><span class="n">spaces</span><span class="p">(</span><span class="n">space_id</span><span class="p">),</span>
+<span class="w">    </span><span class="n">msg_id</span><span class="w"> </span><span class="nb">INT</span><span class="w"> </span><span class="k">PRIMARY</span><span class="w"> </span><span class="k">KEY</span><span class="p">,</span>
+<span class="w">    </span><span class="n">author</span><span class="w"> </span><span class="nb">VARCHAR</span><span class="p">(</span><span class="mi">30</span><span class="p">)</span><span class="w"> </span><span class="k">NOT</span><span class="w"> </span><span class="k">NULL</span><span class="p">,</span>
+<span class="w">    </span><span class="n">msg_time</span><span class="w"> </span><span class="k">TIMESTAMP</span><span class="w"> </span><span class="k">NOT</span><span class="w"> </span><span class="k">NULL</span><span class="w"> </span><span class="k">DEFAULT</span><span class="w"> </span><span class="k">CURRENT_TIMESTAMP</span><span class="p">,</span>
+<span class="w">    </span><span class="n">msg_text</span><span class="w"> </span><span class="nb">VARCHAR</span><span class="p">(</span><span class="mi">1024</span><span class="p">)</span><span class="w"> </span><span class="k">NOT</span><span class="w"> </span><span class="k">NULL</span>
+<span class="p">);</span>
+<span class="k">CREATE</span><span class="w"> </span><span class="n">SEQUENCE</span><span class="w"> </span><span class="n">msg_id_seq</span><span class="p">;</span>
+<span class="k">CREATE</span><span class="w"> </span><span class="k">INDEX</span><span class="w"> </span><span class="n">msg_timestamp_idx</span><span class="w"> </span><span class="k">ON</span><span class="w"> </span><span class="n">messages</span><span class="p">(</span><span class="n">msg_time</span><span class="p">);</span>
+<span class="k">CREATE</span><span class="w"> </span><span class="k">UNIQUE</span><span class="w"> </span><span class="k">INDEX</span><span class="w"> </span><span class="n">space_name_idx</span><span class="w"> </span><span class="k">ON</span><span class="w"> </span><span class="n">spaces</span><span class="p">(</span><span class="n">name</span><span class="p">);</span>
+</code></pre>
+<ul>
+<li><code>Main</code> creates an H2 <code>JdbcConnectionPool</code>, wraps it in a Dalesbred <code>Database</code>, and loads <code>schema.sql</code> from the classpath.</li>
+</ul>
+<h2 id="2-2-developing-the-rest-api">2.2 Developing the REST API</h2>
+<ul>
+<li>Core logic lives in <strong>controller</strong> objects (the &quot;C&quot; of MVC), while <code>Main</code> maps HTTP routes to controller methods
+<ul>
+<li>Security mechanisms arrive in chapter 3 as <strong>filters</strong> in <code>Main</code>, so they stay separate from business logic and are easier to review.</li>
+</ul>
+</li>
+<li>An API operation has three phases (fig 2.3):
+<ol>
+<li>Parse the input and extract variables.</li>
+<li>Run the operation inside a database transaction.</li>
+<li>Prepare the response; for <code>createSpace</code> that is <code>201 Created</code> with the new URI in the <code>Location</code> header.</li>
+</ol>
+</li>
+<li>Madden's first version of <code>createSpace</code> deliberately contains an injection bug (he marks it with a warning comment):</li>
+</ul>
+<pre class="hl"><code><span class="c1">// SpaceController.java (vulnerable first version, do not copy)</span>
+<span class="n">database</span><span class="p">.</span><span class="na">updateUnique</span><span class="p">(</span>
+<span class="w">    </span><span class="s">"INSERT INTO spaces(space_id, name, owner) "</span><span class="w"> </span><span class="o">+</span>
+<span class="w">    </span><span class="s">"VALUES("</span><span class="w"> </span><span class="o">+</span><span class="w"> </span><span class="n">spaceId</span><span class="w"> </span><span class="o">+</span><span class="w"> </span><span class="s">", '"</span><span class="w"> </span><span class="o">+</span><span class="w"> </span><span class="n">spaceName</span><span class="w"> </span><span class="o">+</span>
+<span class="w">    </span><span class="s">"', '"</span><span class="w"> </span><span class="o">+</span><span class="w"> </span><span class="n">owner</span><span class="w"> </span><span class="o">+</span><span class="w"> </span><span class="s">"');"</span><span class="p">);</span>
+</code></pre>
+<h2 id="2-3-wiring-up-the-endpoints">2.3 Wiring up the endpoints</h2>
+<ul>
+<li>A Spark <strong>route</strong> maps a request to a controller method, for example <code>post(&quot;/spaces&quot;, spaceController::createSpace)</code>
+<ul>
+<li>An <code>after</code> filter sets <code>Content-Type: application/json</code>, and custom JSON bodies replace the default 404 and 500 pages.</li>
+</ul>
+</li>
+<li>Spark's filter order (fig 2.4):
+<ul>
+<li><code>before</code> runs before the handler (validation, defaults).</li>
+<li><code>after</code> runs after a normal handler, but not when it throws.</li>
+<li>On an exception, the matching <strong>exception handler</strong> runs instead.</li>
+<li><code>afterAfter</code> always runs last, on every response, so it is the place for headers that must appear everywhere.</li>
+</ul>
+</li>
+</ul>
+<h2 id="2-4-injection-attacks">2.4 Injection attacks</h2>
+<ul>
+<li><strong>Injection</strong>
+<ul>
+<li>occurs whenever unvalidated input is included in dynamic code or a query: SQL, LDAP, OS commands, outbound HTTP requests, or generated HTML</li>
+<li>Even with no code involved, <code>\r\n</code> in a header value can inject extra HTTP headers, and the same characters in logs can forge log lines.</li>
+</ul>
+</li>
+<li>In the vulnerable insert, a single quote in the space name breaks the SQL and produces a 500 error. A crafted owner name does worse:
+<ol>
+<li>It closes the open quote and ends the <code>INSERT</code>.</li>
+<li>It appends a <code>DROP TABLE spaces</code> statement.</li>
+<li>It starts a SQL comment so the leftover quote and parenthesis are ignored.</li>
+</ol>
+</li>
+<li>The database sees two valid statements and deletes the table: the classic XKCD &quot;Exploits of a Mom&quot; scenario (<a href="https://www.xkcd.com/327/" target="_blank" rel="noopener noreferrer">https://www.xkcd.com/327/</a>).</li>
+</ul>
+<p><img src="/book-digest/api-security-in-action/img/asia-02-injection.svg" alt="Injection vs prepared statement" loading="lazy" /></p>
+<h3 id="2-4-1-preventing-injection">2.4.1 Preventing injection</h3>
+<ul>
+<li><strong>Escaping</strong> special characters is fragile, because every database escapes differently and the rules change between releases.</li>
+<li><strong>Strict validation</strong> helps but cannot always work: rejecting single quotes would reject a genuine name like Mary O'Neill.</li>
+<li><strong>Prepared statements</strong>
+<ul>
+<li>are the answer</li>
+<li>The SQL is compiled with placeholders and the values travel separately, so input can never become code</li>
+<li>If used consistently they eliminate SQL injection, and they can be faster because the database compiles the query once</li>
+<li>With an ORM, confirm it uses them underneath; with a non-SQL database, look for parameterised calls.</li>
+</ul>
+</li>
+</ul>
+<pre class="hl"><code><span class="c1">// SpaceController.java (fixed with a prepared statement)</span>
+<span class="n">database</span><span class="p">.</span><span class="na">updateUnique</span><span class="p">(</span>
+<span class="w">    </span><span class="s">"INSERT INTO spaces(space_id, name, owner) "</span><span class="w"> </span><span class="o">+</span>
+<span class="w">    </span><span class="s">"VALUES(?, ?, ?);"</span><span class="p">,</span><span class="w"> </span><span class="n">spaceId</span><span class="p">,</span><span class="w"> </span><span class="n">spaceName</span><span class="p">,</span><span class="w"> </span><span class="n">owner</span><span class="p">);</span>
+</code></pre>
+<h3 id="2-4-2-least-privilege-for-the-database-user">2.4.2 Least privilege for the database user</h3>
+<ul>
+<li>The API never needs to drop tables, so it should not be able to. The <strong>principle of least authority (POLA)</strong> grants each user and process only the permissions its job requires.</li>
+<li>Granting is safer than revoking (you might forget to revoke something). Create a restricted user, then reconnect as that user after the schema has loaded:</li>
+</ul>
+<pre class="hl"><code><span class="c1">-- schema.sql (appended)</span>
+<span class="k">CREATE</span><span class="w"> </span><span class="k">USER</span><span class="w"> </span><span class="n">natter_api_user</span><span class="w"> </span><span class="n">PASSWORD</span><span class="w"> </span><span class="s1">'password'</span><span class="p">;</span>
+<span class="k">GRANT</span><span class="w"> </span><span class="k">SELECT</span><span class="p">,</span><span class="w"> </span><span class="k">INSERT</span><span class="w"> </span><span class="k">ON</span><span class="w"> </span><span class="n">spaces</span><span class="p">,</span><span class="w"> </span><span class="n">messages</span><span class="w"> </span><span class="k">TO</span><span class="w"> </span><span class="n">natter_api_user</span><span class="p">;</span>
+</code></pre>
+<ul>
+<li>Now, even with the injection bug restored, the <code>DROP TABLE</code> fails with &quot;Not enough rights&quot;. Use real passwords in practice; chapter 10 covers injecting secrets.</li>
+</ul>
+<h2 id="2-5-input-validation">2.5 Input validation</h2>
+<ul>
+<li>Many flaws come from input that breaks the developer's assumptions
+<ul>
+<li>In C or C++ an oversized input causes a <strong>buffer overflow</strong>, which can become <strong>remote code execution (RCE)</strong></li>
+<li>Java is memory-safe, but still not immune.</li>
+</ul>
+</li>
+<li><strong>Insecure deserialisation</strong>
+<ul>
+<li>causes RCE in Java: some libraries run code in constructors of deserialised classes</li>
+<li>Java's own <code>Serializable</code> is affected, and so was Jackson Databind (CVE-2017-7525, via a feature that is off by default)</li>
+<li>The fix is to <strong>allowlist</strong> which classes may be deserialised; see the OWASP Deserialization Cheat Sheet.</li>
+</ul>
+</li>
+<li>Prefer well-established formats and libraries
+<ul>
+<li>Even JSON parsers disagree on edge cases, and the <strong>LANGSEC</strong> movement (<a href="http://langsec.org" target="_blank" rel="noopener noreferrer">http://langsec.org</a>) argues for simple, unambiguous formats with generated parsers.</li>
+</ul>
+</li>
+<li>Do not rely on database constraints for validation:
+<ul>
+<li>a too-long owner name produces a 500 error, wastes database work, and cannot express rules such as &quot;must exist in LDAP&quot;</li>
+<li>Validate first:</li>
+</ul>
+</li>
+</ul>
+<pre class="hl"><code><span class="c1">// SpaceController.java (input validation)</span>
+<span class="kd">var</span><span class="w"> </span><span class="n">spaceName</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">json</span><span class="p">.</span><span class="na">getString</span><span class="p">(</span><span class="s">"name"</span><span class="p">);</span>
+<span class="k">if</span><span class="w"> </span><span class="p">(</span><span class="n">spaceName</span><span class="p">.</span><span class="na">length</span><span class="p">()</span><span class="w"> </span><span class="o">&gt;</span><span class="w"> </span><span class="mi">255</span><span class="p">)</span><span class="w"> </span><span class="p">{</span>
+<span class="w">    </span><span class="k">throw</span><span class="w"> </span><span class="k">new</span><span class="w"> </span><span class="n">IllegalArgumentException</span><span class="p">(</span><span class="s">"space name too long"</span><span class="p">);</span>
+<span class="p">}</span>
+<span class="kd">var</span><span class="w"> </span><span class="n">owner</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">json</span><span class="p">.</span><span class="na">getString</span><span class="p">(</span><span class="s">"owner"</span><span class="p">);</span>
+<span class="k">if</span><span class="w"> </span><span class="p">(</span><span class="o">!</span><span class="n">owner</span><span class="p">.</span><span class="na">matches</span><span class="p">(</span><span class="s">"[a-zA-Z][a-zA-Z0-9]{1,29}"</span><span class="p">))</span><span class="w"> </span><span class="p">{</span>
+<span class="w">    </span><span class="k">throw</span><span class="w"> </span><span class="k">new</span><span class="w"> </span><span class="n">IllegalArgumentException</span><span class="p">(</span><span class="s">"invalid username"</span><span class="p">);</span>
+<span class="p">}</span>
+</code></pre>
+<ul>
+<li>That regex accepts a letter followed by 1 to 29 letters or digits (2 to 30 characters). International usernames or emails would need a broader rule.</li>
+<li><strong>Define what is acceptable, not what is forbidden</strong>:
+<ul>
+<li>an <strong>allowlist</strong> names valid input and rejects everything else, while a <strong>blocklist</strong> fails on any malicious input you did not anticipate</li>
+<li>For large alphabets such as Unicode, allow classes (&quot;decimal digit&quot;) rather than single values.</li>
+</ul>
+</li>
+<li><strong>ReDoS</strong>
+<ul>
+<li>happens when a regex such as <code>^(a|aa)+$</code> meets a string like <code>aaaaaaaaaaaaab</code> and backtracks through every way of matching it</li>
+<li>Design each repeated part so input can match only one alternative, or use plain string operations</li>
+<li>Java is vulnerable, though Madden notes Java 11 appears less so.</li>
+</ul>
+</li>
+<li>Exception handlers turn bad input into a useful status: <code>IllegalArgumentException</code> and <code>JSONException</code> become <strong>400 Bad Request</strong>, and Dalesbred's <code>EmptyResultException</code> becomes <strong>404</strong>.</li>
+</ul>
+<h2 id="2-6-producing-safe-output">2.6 Producing safe output</h2>
+<ul>
+<li>The first error response had three problems:
+<ol>
+<li>It leaked the Java exception class, and the <code>Server</code> header leaked the Jetty version.</li>
+<li>It echoed the invalid input back without escaping it.</li>
+<li>It was served as <code>text/html</code> instead of JSON.</li>
+</ol>
+</li>
+<li>Points 1 and 2 hand attackers fingerprinting data and a reflection point; points 2 and 3 together make an XSS.</li>
+</ul>
+<h3 id="xss-and-the-same-origin-policy">XSS and the same-origin policy</h3>
+<ul>
+<li><strong>Persistent XSS</strong>
+<ul>
+<li>stores the script on the server</li>
+<li><strong>reflected XSS</strong> bounces it off a single request</li>
+<li><strong>DOM-based XSS</strong>
+<ul>
+<li>attacks client-side code</li>
+<li>Under the <strong>same-origin policy</strong>, an injected script runs with the site's full power: it can read cookies, read and change data, and send requests as the user</li>
+<li>Single-page apps call APIs directly, so APIs must not emit output a browser could run.</li>
+</ul>
+</li>
+</ul>
+</li>
+</ul>
+<h3 id="2-6-1-how-the-attack-works">2.6.1 How the attack works</h3>
+<p><img src="/book-digest/api-security-in-action/img/asia-02-xss.svg" alt="Reflected XSS" loading="lazy" /></p>
+<ul>
+<li>An attacker's page auto-submits a hidden form to the API with <code>enctype=&quot;text/plain&quot;</code>
+<ul>
+<li>Its field name and value are crafted so the browser's <code>name=value</code> body happens to be valid JSON with a script in the <code>owner</code> field.</li>
+</ul>
+</li>
+<li>The API rejects the owner and echoes it in a <code>text/html</code> error, so the browser runs the script.</li>
+<li>To demonstrate this Madden disables the browser's XSS auditor with <code>X-XSS-Protection: 0</code>
+<ul>
+<li>Chrome and Edge have since removed that auditor, and OWASP now recommends setting <code>0</code> because the auditor caused vulnerabilities of its own.</li>
+</ul>
+</li>
+<li>The lesson: valid JSON in and out did <strong>not</strong> stop XSS. The wrong <code>Content-Type</code> did the damage.</li>
+</ul>
+<h3 id="2-6-2-preventing-xss-from-an-api">2.6.2 Preventing XSS from an API</h3>
+<ul>
+<li>Four rules:
+<ul>
+<li><strong>Be strict in what you accept</strong>: require <code>Content-Type: application/json</code> on input. An HTML form cannot send that type, which blocks the form trick.</li>
+<li><strong>Build output with a JSON library</strong>, never by concatenating strings.</li>
+<li><strong>Set the correct <code>Content-Type</code> on every response</strong>, especially defaults and errors, which often default to HTML.</li>
+<li><strong>Never copy the <code>Accept</code> header into <code>Content-Type</code></strong>; state the type you actually produced.</li>
+</ul>
+</li>
+<li>Security headers worth sending on every API response (table 2.1):</li>
+</ul>
+<table>
+<thead>
+<tr>
+<th>Header</th>
+<th>Value</th>
+<th>Why</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>X-XSS-Protection</code></td>
+<td><code>0</code></td>
+<td>Browser XSS filters introduced vulnerabilities, so disable them</td>
+</tr>
+<tr>
+<td><code>X-Content-Type-Options</code></td>
+<td><code>nosniff</code></td>
+<td>Stops the browser guessing JSON is HTML or script</td>
+</tr>
+<tr>
+<td><code>X-Frame-Options</code></td>
+<td><code>DENY</code></td>
+<td>Blocks framing (drag-and-drop clickjacking of JSON); older browsers</td>
+</tr>
+<tr>
+<td><code>Cache-Control</code></td>
+<td><code>no-store</code></td>
+<td>Keeps sensitive data out of browser and proxy caches; <code>Pragma: no-cache</code> for HTTP/1.0</td>
+</tr>
+</tbody>
+</table>
+<ul>
+<li><strong>Content-Security-Policy</strong> limits what an injected script could do. Most directives do not apply to JSON, so Madden recommends a minimal CSP for API responses:</li>
+</ul>
+<table>
+<thead>
+<tr>
+<th>Directive</th>
+<th>Value</th>
+<th>Purpose</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>default-src</code></td>
+<td><code>'none'</code></td>
+<td>Load no scripts or resources</td>
+</tr>
+<tr>
+<td><code>frame-ancestors</code></td>
+<td><code>'none'</code></td>
+<td>Never framed; replaces <code>X-Frame-Options</code></td>
+</tr>
+<tr>
+<td><code>sandbox</code></td>
+<td>(none)</td>
+<td>Disable scripts and other active content</td>
+</tr>
+</tbody>
+</table>
+<ul>
+<li>Set caching safely by default in a <code>before()</code> filter (<code>no-store</code>), and let specific endpoints relax it.</li>
+</ul>
+<h3 id="2-6-3-implementing-the-protections">2.6.3 Implementing the protections</h3>
+<p><img src="/book-digest/api-security-in-action/img/asia-02-hardening.svg" alt="Hardening" loading="lazy" /></p>
+<ul>
+<li>A <code>before()</code> filter rejects a <code>POST</code> without <code>application/json</code> with <strong>415 Unsupported Media Type</strong>
+<ul>
+<li>apply the same rule to <code>PUT</code> and <code>PATCH</code> if the API accepts them. Responses declare <code>charset=utf-8</code> to block JSON-theft tricks that rely on other encodings such as UTF-16BE (see <a href="https://portswigger.net/blog/json-hijacking-for-the-modern-web" target="_blank" rel="noopener noreferrer">https://portswigger.net/blog/json-hijacking-for-the-modern-web</a>).</li>
+</ul>
+</li>
+<li>An <code>afterAfter()</code> filter adds every header, so error responses get them too:</li>
+</ul>
+<pre class="hl"><code><span class="c1">// Main.java (listing 2.11, hardening filters)</span>
+<span class="n">before</span><span class="p">((</span><span class="n">request</span><span class="p">,</span><span class="w"> </span><span class="n">response</span><span class="p">)</span><span class="w"> </span><span class="o">-&gt;</span><span class="w"> </span><span class="p">{</span>
+<span class="w">    </span><span class="k">if</span><span class="w"> </span><span class="p">(</span><span class="n">request</span><span class="p">.</span><span class="na">requestMethod</span><span class="p">().</span><span class="na">equals</span><span class="p">(</span><span class="s">"POST"</span><span class="p">)</span><span class="w"> </span><span class="o">&amp;&amp;</span>
+<span class="w">            </span><span class="o">!</span><span class="s">"application/json"</span><span class="p">.</span><span class="na">equals</span><span class="p">(</span><span class="n">request</span><span class="p">.</span><span class="na">contentType</span><span class="p">()))</span><span class="w"> </span><span class="p">{</span>
+<span class="w">        </span><span class="n">halt</span><span class="p">(</span><span class="mi">415</span><span class="p">,</span><span class="w"> </span><span class="k">new</span><span class="w"> </span><span class="n">JSONObject</span><span class="p">()</span>
+<span class="w">            </span><span class="p">.</span><span class="na">put</span><span class="p">(</span><span class="s">"error"</span><span class="p">,</span><span class="w"> </span><span class="s">"Only application/json supported"</span><span class="p">)</span>
+<span class="w">            </span><span class="p">.</span><span class="na">toString</span><span class="p">());</span>
+<span class="w">    </span><span class="p">}</span>
+<span class="p">});</span>
+
+<span class="n">afterAfter</span><span class="p">((</span><span class="n">request</span><span class="p">,</span><span class="w"> </span><span class="n">response</span><span class="p">)</span><span class="w"> </span><span class="o">-&gt;</span><span class="w"> </span><span class="p">{</span>
+<span class="w">    </span><span class="n">response</span><span class="p">.</span><span class="na">type</span><span class="p">(</span><span class="s">"application/json;charset=utf-8"</span><span class="p">);</span>
+<span class="w">    </span><span class="n">response</span><span class="p">.</span><span class="na">header</span><span class="p">(</span><span class="s">"X-Content-Type-Options"</span><span class="p">,</span><span class="w"> </span><span class="s">"nosniff"</span><span class="p">);</span>
+<span class="w">    </span><span class="n">response</span><span class="p">.</span><span class="na">header</span><span class="p">(</span><span class="s">"X-Frame-Options"</span><span class="p">,</span><span class="w"> </span><span class="s">"DENY"</span><span class="p">);</span>
+<span class="w">    </span><span class="n">response</span><span class="p">.</span><span class="na">header</span><span class="p">(</span><span class="s">"X-XSS-Protection"</span><span class="p">,</span><span class="w"> </span><span class="s">"0"</span><span class="p">);</span>
+<span class="w">    </span><span class="n">response</span><span class="p">.</span><span class="na">header</span><span class="p">(</span><span class="s">"Cache-Control"</span><span class="p">,</span><span class="w"> </span><span class="s">"no-store"</span><span class="p">);</span>
+<span class="w">    </span><span class="n">response</span><span class="p">.</span><span class="na">header</span><span class="p">(</span><span class="s">"Content-Security-Policy"</span><span class="p">,</span>
+<span class="w">        </span><span class="s">"default-src 'none'; frame-ancestors 'none'; sandbox"</span><span class="p">);</span>
+<span class="w">    </span><span class="n">response</span><span class="p">.</span><span class="na">header</span><span class="p">(</span><span class="s">"Server"</span><span class="p">,</span><span class="w"> </span><span class="s">""</span><span class="p">);</span>
+<span class="p">});</span>
+</code></pre>
+<ul>
+<li>Error bodies use <code>ex.getMessage()</code> built with <code>JSONObject</code> (no class names), and validation messages no longer echo the input (&quot;invalid username&quot;)
+<ul>
+<li>A header can be removed by accident, so do not rely on headers alone</li>
+<li>If input must appear in an error, sanitise it with the OWASP Java HTML Sanitizer or JSON Sanitizer (<a href="https://github.com/OWASP/java-html-sanitizer" target="_blank" rel="noopener noreferrer">https://github.com/OWASP/java-html-sanitizer</a>).</li>
+</ul>
+</li>
+<li>Madden uses <strong>allowlist/blocklist</strong> rather than whitelist/blacklist, citing the UK NCSC's terminology guidance (<a href="https://www.ncsc.gov.uk/blog-post/terminology-its-not-black-and-white" target="_blank" rel="noopener noreferrer">https://www.ncsc.gov.uk/blog-post/terminology-its-not-black-and-white</a>).</li>
+</ul>
+<details class="callout c-note"><summary>Pop quiz answers (from the chapter)</summary><div class="callout-body">
+<ul>
+<li>CSRF was not in the 2017 OWASP Top 10, because framework defences reduced it; chapter 4 covers it.</li>
+<li>The input <code>john' UNION SELECT password FROM users; --</code> returns John's messages <strong>and every user's password</strong>: a <strong>UNION</strong> injection can read other tables.</li>
+<li><code>byte[] msg = new byte[buf.getInt()]</code> lets an attacker request huge arrays (up to 2 GB for an <code>int</code>) and <strong>exhaust memory</strong>; invalid values only raise exceptions in memory-safe Java.</li>
+<li><code>X-Content-Type-Options: nosniff</code> makes browsers respect <code>Content-Type</code>.</li>
+<li>Never include unsanitised input in errors, and never copy <code>Accept</code> into <code>Content-Type</code>.</li>
+</ul>
+</div></details>
+<h2 id="summary-points">Summary points</h2>
+<ul>
+<li>Use prepared statements everywhere, and run the API as a least-privilege database user.</li>
+<li>Validate with allowlists and ReDoS-safe patterns before input reaches the database.</li>
+<li>Protect browser clients even from a JSON API: strict input type, library-built output, correct <code>Content-Type</code>, security headers and a minimal CSP on <strong>every</strong> response, including errors.</li>
+</ul>
+<details class="callout c-note"><summary>Terms to carry forward</summary><div class="callout-body">
+<ul>
+<li><strong>Prepared statement</strong>: SQL with placeholders; values are bound separately.</li>
+<li><strong>POLA</strong>: the principle of least authority (least privilege).</li>
+<li><strong>Allowlist / blocklist</strong>: define what is valid vs what is invalid.</li>
+<li><strong>ReDoS</strong>: a regex forced into catastrophic backtracking.</li>
+<li><strong>afterAfter filter</strong>: a Spark filter that runs on every response, errors included.</li>
+</ul>
+</div></details>
+<h2 id="q-a">Q&amp;A</h2>
+<h2 id="source">Source</h2>
+<ul>
+<li>Neil Madden, <em>API Security in Action</em> (Manning, 2021), chapter 2. O'Reilly: <a href="https://learning.oreilly.com/library/view/api-security-in/9781617296024/" target="_blank" rel="noopener noreferrer">https://learning.oreilly.com/library/view/api-security-in/9781617296024/</a></li>
+<li>Book code: <a href="https://github.com/NeilMadden/apisecurityinaction" target="_blank" rel="noopener noreferrer">https://github.com/NeilMadden/apisecurityinaction</a></li>
+<li>OWASP Top 10: <a href="https://owasp.org/www-project-top-ten/" target="_blank" rel="noopener noreferrer">https://owasp.org/www-project-top-ten/</a> ; OWASP Deserialization Cheat Sheet: <a href="https://cheatsheetseries.owasp.org/cheatsheets/Deserialization_Cheat_Sheet.html" target="_blank" rel="noopener noreferrer">https://cheatsheetseries.owasp.org/cheatsheets/Deserialization_Cheat_Sheet.html</a></li>
+<li>Jackson CVE-2017-7525 write-up: <a href="https://adamcaudill.com/2017/10/04/exploiting-jackson-rce-cve-2017-7525/" target="_blank" rel="noopener noreferrer">https://adamcaudill.com/2017/10/04/exploiting-jackson-rce-cve-2017-7525/</a></li>
+<li>XSS auditor removal: <a href="https://scotthelme.co.uk/edge-to-remove-xss-auditor/" target="_blank" rel="noopener noreferrer">https://scotthelme.co.uk/edge-to-remove-xss-auditor/</a></li>
+<li>Diagrams redrawn from figures 2.1, 2.4, 2.5, 2.7 and 2.8.</li>
+</ul>
+<h2 id="related">Related</h2>
+<ul>
+<li><a href="/book-digest/web-application-security/was-28-defending-against-xss-attacks/">Web Application Security 28: Defending Against XSS Attacks</a></li>
+<li><a href="/book-digest/web-application-security/was-22-secure-application-configuration/">Web Application Security 22: Secure Application Configuration</a></li>
+<li><a href="/book-digest/web-application-security/was-31-defending-against-injection/">Web Application Security 31: Defending Against Injection</a></li>
+<li><a href="/book-digest/api-security-in-action/asia-01-what-is-api-security/">API Security in Action 1: What Is API Security?</a></li>
+</ul>
+<nav class="pager"><a href="/book-digest/api-security-in-action/asia-01-what-is-api-security/">&larr; API Security in Action 1: What Is API Security?</a><a href="/book-digest/api-security-in-action/">Contents</a><a href="/book-digest/api-security-in-action/asia-03-securing-the-natter-api/">API Security in Action 3: Securing the Natter API &rarr;</a></nav></main>
+<style>
+main img{cursor:zoom-in}
+#zb{position:fixed;inset:0;background:rgba(0,0,0,.92);z-index:9999;display:none;touch-action:none;overflow:hidden}
+#zb img{position:absolute;left:0;top:0;transform-origin:0 0;max-width:none;background:#fff;border-radius:6px;user-select:none;-webkit-user-drag:none;cursor:grab}
+#zx{position:fixed;top:10px;right:12px;z-index:10000;display:none;font:600 15px system-ui;color:#fff;background:rgba(255,255,255,.18);border:0;border-radius:20px;padding:8px 14px}
+</style>
+<div id="zb"></div><button id="zx" aria-label="Close">Close</button>
+<script>
+(function(){
+var zb=document.getElementById('zb'),zx=document.getElementById('zx'),im=null,s=1,x=0,y=0,mn=1,P={},d0=0,s0=1,last=0,moved=false;
+function ap(){im.style.transform='translate('+x+'px,'+y+'px) scale('+s+')';}
+function fit(){var W=zb.clientWidth,H=zb.clientHeight,w=im.naturalWidth||W,h=im.naturalHeight||H;mn=Math.min(W/w,H/h,1);im.style.width=w+'px';im.style.height=h+'px';s=mn;x=(W-w*s)/2;y=(H-h*s)/2;ap();}
+function clamp(){var W=zb.clientWidth,H=zb.clientHeight,w=im.naturalWidth*s,h=im.naturalHeight*s;x=w<=W?(W-w)/2:Math.min(0,Math.max(W-w,x));y=h<=H?(H-h)/2:Math.min(0,Math.max(H-h,y));}
+function zoomAt(cx,cy,ns){ns=Math.max(mn,Math.min(ns,mn*8));x=cx-(cx-x)*ns/s;y=cy-(cy-y)*ns/s;s=ns;clamp();ap();}
+function open(src,alt){im=new Image();im.alt=alt||'';im.draggable=false;zb.innerHTML='';zb.appendChild(im);zb.style.display='block';zx.style.display='block';document.body.style.overflow='hidden';im.onload=fit;im.src=src;if(im.complete&&im.naturalWidth)fit();}
+function close(){zb.style.display='none';zx.style.display='none';zb.innerHTML='';document.body.style.overflow='';P={};}
+document.addEventListener('click',function(e){var t=e.target;if(t.tagName==='IMG'&&t.closest('main')&&zb.style.display!=='block'){e.preventDefault();open(t.currentSrc||t.src,t.alt);}});
+zx.addEventListener('click',close);
+document.addEventListener('keydown',function(e){if(e.key==='Escape')close();});
+zb.addEventListener('wheel',function(e){e.preventDefault();zoomAt(e.clientX,e.clientY,s*(e.deltaY<0?1.15:1/1.15));},{passive:false});
+zb.addEventListener('pointerdown',function(e){zb.setPointerCapture(e.pointerId);P[e.pointerId]={x:e.clientX,y:e.clientY};moved=false;var k=Object.keys(P);if(k.length===2){var a=P[k[0]],b=P[k[1]];d0=Math.hypot(a.x-b.x,a.y-b.y);s0=s;}});
+zb.addEventListener('pointermove',function(e){if(!P[e.pointerId])return;var k=Object.keys(P),o=P[e.pointerId];if(k.length===1){x+=e.clientX-o.x;y+=e.clientY-o.y;if(Math.abs(e.clientX-o.x)+Math.abs(e.clientY-o.y)>2)moved=true;P[e.pointerId]={x:e.clientX,y:e.clientY};clamp();ap();}else if(k.length===2){P[e.pointerId]={x:e.clientX,y:e.clientY};var a=P[k[0]],b=P[k[1]];moved=true;zoomAt((a.x+b.x)/2,(a.y+b.y)/2,s0*Math.hypot(a.x-b.x,a.y-b.y)/d0);}});
+function up(e){if(!P[e.pointerId])return;var wasOne=Object.keys(P).length===1;delete P[e.pointerId];if(wasOne&&!moved){var n=Date.now();if(n-last<300){zoomAt(e.clientX,e.clientY,s>mn*1.5?mn:mn*3);last=0;}else last=n;}}
+zb.addEventListener('pointerup',up);zb.addEventListener('pointercancel',function(e){delete P[e.pointerId];});
+})();
+</script>
+<script>
+(function(){var d=document.documentElement,b=document.getElementById('th');if(!b)return;
+var mq=window.matchMedia?matchMedia('(prefers-color-scheme: dark)'):null;
+function cur(){return d.getAttribute('data-theme')||(mq&&mq.matches?'dark':'light');}
+function lab(){b.textContent=cur()==='dark'?'Light':'Dark';}
+b.addEventListener('click',function(){var n=cur()==='dark'?'light':'dark';d.setAttribute('data-theme',n);try{localStorage.setItem('theme',n);}catch(e){}lab();});
+if(mq&&mq.addEventListener)mq.addEventListener('change',lab);lab();})();
+</script>
+<script>
+(function(){
+var h=document.documentElement;
+if(!/(^|\s)k(\s|$)/.test(h.className))return;
+try{
+var main=document.querySelector('main');if(!main)return;
+var G=32,W=0,PH=0,pg=0,np=1,fs=1.25,KEY='kpg:'+location.pathname,tm=null;
+function ls(k,v){try{if(v===undefined)return localStorage.getItem(k);localStorage.setItem(k,v);}catch(e){}return null;}
+var s0=parseFloat(ls('kfs'));if(s0>0.8&&s0<2.6)fs=s0;
+var kpn=main.querySelector('#kpn'),dP=kpn?kpn.getAttribute('data-prev'):'',dN=kpn?kpn.getAttribute('data-next'):'',lP=kpn?kpn.getAttribute('data-pl'):'',lN=kpn?kpn.getAttribute('data-nl'):'';
+var kp=document.createElement('div');kp.id='kp';
+while(main.firstChild)kp.appendChild(main.firstChild);
+main.appendChild(kp);
+var f=document.createElement('div');f.id='kf';
+// One bar at the top, so the whole screen below it is for reading: the site's own links (Index, Contents) first, then the page controls
+var nav='',tl=document.querySelectorAll('.top a.btn');
+for(var t=0;t<tl.length;t++){if(tl[t].id==='kt'||tl[t].getAttribute('aria-label'))continue;nav+='<a href="'+tl[t].getAttribute('href')+'">'+(tl[t].textContent||'').replace(/^\s*\u2630\s*/,'')+'</a>';}
+f.innerHTML=nav+'<button id="kfm" type="button">A&minus;</button><button id="kfp" type="button">A+</button><button id="kpv" type="button">&lsaquo; Back</button><span id="kn">1 / 1</span><button id="knx" type="button">Next &rsaquo;</button><a href="?kindle=0">Exit</a>';
+main.parentNode.insertBefore(f,main);
+h.className+=' kp';
+var kn=document.getElementById('kn'),bp=document.getElementById('kpv'),bn=document.getElementById('knx');
+function lay(keep){
+  var fr=np>1?pg/(np-1):0;
+  document.body.style.height=window.innerHeight+'px';
+  document.body.style.fontSize=fs+'em';
+  var cs=getComputedStyle(main);
+  W=Math.floor(main.clientWidth-parseFloat(cs.paddingLeft)-parseFloat(cs.paddingRight));
+  PH=Math.floor(main.clientHeight-parseFloat(cs.paddingTop)-parseFloat(cs.paddingBottom));
+  if(W<100||PH<100)return;
+  kp.style.width=W+'px';kp.style.height=PH+'px';
+  kp.style.webkitColumnWidth=W+'px';kp.style.columnWidth=W+'px';
+  kp.style.webkitColumnGap=G+'px';kp.style.columnGap=G+'px';
+  var im=kp.getElementsByTagName('img');
+  for(var i=0;i<im.length;i++)im[i].style.maxHeight=(PH-12)+'px';
+  var r0=kp.getBoundingClientRect().left,le=kp.lastElementChild,rt=le?le.getBoundingClientRect().right-r0:0;
+  var w=Math.max(kp.scrollWidth,rt);
+  np=Math.max(1,Math.ceil((w+G-4)/(W+G)));
+  pg=keep===false?pg:Math.round(fr*(np-1));
+  pg=Math.max(0,Math.min(np-1,pg));
+}
+function show(){
+  var tx='translateX('+(-pg*(W+G))+'px)';
+  kp.style.webkitTransform=tx;kp.style.transform=tx;
+  kn.textContent=(pg+1)+' / '+np;
+  bp.disabled=pg<=0&&!dP;bn.disabled=pg>=np-1&&!dN;
+  bp.innerHTML=(pg<=0&&dP)?'&lsaquo; Previous '+lP:'&lsaquo; Back';
+  bn.innerHTML=(pg>=np-1&&dN)?'Next '+lN+' &rsaquo;':'Next &rsaquo;';
+  main.scrollLeft=0;main.scrollTop=0;window.scrollTo(0,0);
+  ls(KEY,np>1?String(pg/(np-1)):'0');
+}
+function go(n){pg=Math.max(0,Math.min(np-1,n));show();}
+// At the last page Next goes on to the next chapter (or the next book); at the first page Back goes to the end of the previous one
+function leave(href,toEnd){try{var u=document.createElement('a');u.href=href;ls('kpg:'+u.pathname,toEnd?'1':'0');}catch(e){}location.href=href;}
+function nextP(){if(pg<np-1)go(pg+1);else if(dN)leave(dN,false);}
+function prevP(){if(pg>0)go(pg-1);else if(dP)leave(dP,true);}
+function sched(){clearTimeout(tm);tm=setTimeout(function(){lay(true);show();},60);}
+function toId(id){
+  var el=id&&document.getElementById(id);if(!el)return false;
+  var d=el.getBoundingClientRect().left-kp.getBoundingClientRect().left;
+  go(Math.floor((d+2)/(W+G)));return true;
+}
+function closest(n,sel){
+  var m=Element.prototype.matches||Element.prototype.webkitMatchesSelector||Element.prototype.msMatchesSelector;
+  while(n&&n.nodeType===1){if(m.call(n,sel))return n;n=n.parentNode;}
+  return null;
+}
+lay(false);
+var hid=location.hash?decodeURIComponent(location.hash.slice(1)):'';
+if(!(hid&&toId(hid))){
+  var sv=parseFloat(ls(KEY));
+  if(sv>=0&&sv<=1)pg=Math.round(sv*(np-1));
+  show();
+}
+document.addEventListener('click',function(e){
+  var n=e.target,a=closest(n,'a[href^="#"]');
+  if(a&&closest(a,'#kp')){e.preventDefault();toId(decodeURIComponent(a.getAttribute('href').slice(1)));return;}
+  if(closest(n,'a,button,summary,input,#kf,#zb,#zx,.top')||n.tagName==='IMG')return;
+  if(e.clientX/window.innerWidth<0.3)prevP();else nextP();
+});
+bp.addEventListener('click',prevP);
+bn.addEventListener('click',nextP);
+document.getElementById('kfm').addEventListener('click',function(){fs=Math.max(0.9,Math.round((fs-0.1)*10)/10);ls('kfs',String(fs));lay(true);show();});
+document.getElementById('kfp').addEventListener('click',function(){fs=Math.min(2.4,Math.round((fs+0.1)*10)/10);ls('kfs',String(fs));lay(true);show();});
+document.addEventListener('keydown',function(e){
+  var k=e.key;
+  if(k==='ArrowRight'||k==='PageDown'||k===' ')nextP();
+  else if(k==='ArrowLeft'||k==='PageUp')prevP();
+});
+main.addEventListener('scroll',function(){main.scrollLeft=0;main.scrollTop=0;});
+window.addEventListener('resize',sched);window.addEventListener('orientationchange',sched);window.addEventListener('load',sched);
+document.addEventListener('toggle',sched,true);
+kp.addEventListener('load',function(e){if(e.target&&e.target.tagName==='IMG')sched();},true);
+}catch(err){h.className=h.className.replace(/(^|\s)kp(\s|$)/,' ');}
+})();
+</script></body></html>

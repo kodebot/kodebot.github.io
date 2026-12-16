@@ -1,0 +1,436 @@
+<!doctype html>
+<html lang="en-GB"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex,nofollow,noarchive,nosnippet">
+<meta name="referrer" content="no-referrer">
+<title>API Security in Action 8: Identity-based access control</title>
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/book-digest/style.css">
+<script>
+(function(){var d=document.documentElement,q=location.search,m=null;
+try{var th=localStorage.getItem('theme');if(th=='dark'||th=='light')d.setAttribute('data-theme',th);}catch(e){}
+try{if(/[?&]kindle=1/.test(q)){localStorage.setItem('kmode','1');document.cookie='kmode=1;path=/book-digest;max-age=31536000';}
+else if(/[?&]kindle=0/.test(q)){localStorage.setItem('kmode','0');document.cookie='kmode=0;path=/book-digest;max-age=31536000';}}catch(e){}
+try{m=localStorage.getItem('kmode');}catch(e){}
+if(m===null){var c=document.cookie.match(/(?:^|; )kmode=(\d)/);if(c)m=c[1];}
+if(/[?&]kindle=1/.test(q))m='1';else if(/[?&]kindle=0/.test(q))m='0';
+if(m==='1'||(m!=='0'&&/Kindle|Silk|KF[A-Z]{2,}|Kobo/i.test(navigator.userAgent))){d.className+=' k';d.setAttribute('data-theme','light');}})();
+</script></head><body>
+<div class="top"><a class="btn" href="/book-digest/">&#9776; Index</a><a class="btn" href="/book-digest/api-security-in-action/">Contents</a><span class="ttl">Api Security In Action</span><span class="sp"></span><a class="btn" href="/book-digest/api-security-in-action/asia-07-oauth2-and-openid-connect/" aria-label="Previous">&lsaquo; Prev</a><a class="btn" href="/book-digest/api-security-in-action/asia-09-capability-based-security-and-macaroons/" aria-label="Next">Next &rsaquo;</a><button class="btn" id="th" type="button" title="Switch between light and dark theme">Dark</button><a class="btn" id="kt" href="?kindle=1" title="Page-turning view for e-readers">Kindle</a></div>
+<main>
+<div id="kpn" hidden data-prev="/book-digest/api-security-in-action/asia-07-oauth2-and-openid-connect/" data-pl="chapter" data-next="/book-digest/api-security-in-action/asia-09-capability-based-security-and-macaroons/" data-nl="chapter"></div><h1 id="api-security-in-action-8-identity-based-access-control">API Security in Action 8: Identity-based access control</h1>
+<p>Source: Neil Madden, <em>API Security in Action</em> (Manning, 2021), chapter 8. Previous: <a href="/book-digest/api-security-in-action/asia-07-oauth2-and-openid-connect/">API Security in Action 7: OAuth2 and OpenID Connect</a>. Next: <a href="/book-digest/api-security-in-action/asia-09-capability-based-security-and-macaroons/">API Security in Action 9: Capability-based security and macaroons</a>.</p>
+<div class="callout c-abstract"><div class="callout-title">Takeaways</div><div class="callout-body">
+<ul>
+<li><strong>Identity-based access control (IBAC)</strong> decides what you can do from <strong>who you are</strong>: authenticate first, then authorise. Per-user ACLs scale badly: a million users and a million objects could need a billion entries, and stale grants break least privilege.</li>
+<li><strong>Groups</strong> organise <strong>users</strong>. Collect group membership during <strong>authentication</strong> (from LDAP, or ID-token claims) to keep authentication and authorisation layered.</li>
+<li><strong>RBAC</strong> organises <strong>permissions</strong> into roles that are usually application-specific, and never assigns permissions directly to users. Defining roles and assigning them are separate duties. NIST RBAC <strong>sessions</strong> activate only some of a user's roles.</li>
+<li><strong>ABAC</strong> decides per request from four attribute categories: <strong>subject, resource, action, environment</strong>. Pick a combining strategy (the safest is default deny with deny overriding); Natter layers default permit with deny overriding on top of RBAC.</li>
+<li><strong>XACML</strong> defines the reference architecture: <strong>PEP, PDP, PIP, PAP</strong>. Its policy language has faded; OPA is a modern engine. Keep ABAC layered on RBAC, tested, versioned and measured.</li>
+</ul>
+</div></div>
+<h2 id="8-1-users-and-groups">8.1 Users and groups</h2>
+<p><img src="/book-digest/api-security-in-action/img/asia-08-groups-rbac.svg" alt="Groups and RBAC" loading="lazy" /></p>
+<ul>
+<li>A <strong>group</strong> is a set of users with a many-to-many relationship to them. Groups can nest; for example, project managers ⊂ employees.</li>
+<li>Assigning permissions to a group keeps them consistent: a new software engineer joins the &quot;software engineers&quot; group rather than collecting individual grants.</li>
+<li><strong>UNIX</strong> compresses each file's permissions into owner, group and other. The cost is that an owner may have to grant to a larger existing group than intended.</li>
+<li>In Natter, a <code>group_members(group_id, user_id)</code> table is read at <strong>authentication</strong> time and stored in a <code>groups</code> request attribute. The permission check then has two shapes:
+<ul>
+<li>a single <code>user_or_group_id</code> column, or a <code>UNION ALL</code> view over user and group permission tables;</li>
+<li>a dynamic query built with Dalesbred's <code>QueryBuilder</code>, using <strong>placeholders only</strong> (or temporary tables) to stay safe from SQL injection.</li>
+</ul>
+</li>
+<li>A single JOIN query would be faster but <strong>breaks the layering</strong>. With LDAP or OIDC, groups arrive as authentication attributes (such as ID-token claims), not from the API's own database.</li>
+</ul>
+<h3 id="8-1-1-ldap-groups">8.1.1 LDAP groups</h3>
+<ul>
+<li>LDAP group types:
+<ul>
+<li><strong>Static</strong>: <code>groupOfNames</code> / <code>groupOfUniqueNames</code> with <code>member</code> / <code>uniqueMember</code>. The unique variant forbids duplicate members.</li>
+<li><strong>Dynamic</strong>: <code>groupOfURLs</code>, where LDAP search URLs define membership. This suits huge groups but costs search time.</li>
+<li><strong>Virtual static</strong> (non-standard): looks static but queries a dynamic group.</li>
+</ul>
+</li>
+<li>To find a user's groups, a privileged connection user runs a JNDI search such as <code>(&amp;(objectClass=groupOfNames)(member=uid={0},ou=people,dc=example,dc=com))</code>. <strong><code>{0}</code> parameters</strong> make JNDI escape input, preventing <strong>LDAP injection</strong>
+<ul>
+<li>read <code>cn</code> from each result.</li>
+</ul>
+</li>
+<li>It is faster to read a virtual <code>isMemberOf</code>-style attribute on the user entry, which is non-standard and server-specific. Cache searches briefly.</li>
+</ul>
+<h2 id="8-2-role-based-access-control">8.2 Role-based access control</h2>
+<ul>
+<li>Groups still leave three problems:
+<ul>
+<li>Permissions can still go to individuals, so audits must check everyone.</li>
+<li>Organisation-wide groups (all &quot;software engineers&quot;) may not match the API's needs, such as backend versus QA.</li>
+<li>Groups carry many fine-grained permissions that are hard to review.</li>
+</ul>
+</li>
+<li><strong>RBAC</strong> inserts a <strong>role</strong> between users and permissions. Assigning &quot;moderator&quot; is easier than remembering a moderator's permissions, and changing a role updates everyone holding it.</li>
+<li>How roles differ from groups:
+<ul>
+<li>groups organise <strong>users</strong>, roles organise <strong>permissions</strong>;</li>
+<li>groups are usually <strong>central</strong>, roles <strong>per application</strong>;</li>
+<li>RBAC <strong>never</strong> assigns permissions to individuals, which simplifies reviews;</li>
+<li>defining roles and assigning them are separate, a <strong>separation of duties</strong>;</li>
+<li>roles can be <strong>dynamic</strong>, like a duty officer for one shift.</li>
+</ul>
+</li>
+<li>RBAC is nearly always <strong>mandatory</strong> access control, with DAC (OAuth2) layered on top
+<ul>
+<li>The <strong>NIST RBAC</strong> model (<a href="http://mng.bz/v9eJ" target="_blank" rel="noopener noreferrer">http://mng.bz/v9eJ</a>) has <strong>sessions</strong> that activate a subset of a user's roles, like scoped tokens: a CFO posts an official statement only through the CFO role</li>
+<li>This supports least privilege.</li>
+</ul>
+</li>
+</ul>
+<h3 id="8-2-1-mapping-roles-to-permissions">8.2.1 Mapping roles to permissions</h3>
+<ul>
+<li>There are two styles:
+<ul>
+<li><strong>Annotate operations with roles</strong>, as in Java EE / JAX-RS.</li>
+<li>Keep <strong>explicit permissions</strong> and map roles onto them, which lets admins define new roles and see a role's permissions without reading code.</li>
+</ul>
+</li>
+</ul>
+<pre class="hl"><code><span class="c1">// SpaceMembersResource.java (listing 8.4)</span>
+<span class="nd">@DeclareRoles</span><span class="p">({</span><span class="s">"owner"</span><span class="p">,</span><span class="w"> </span><span class="s">"moderator"</span><span class="p">,</span><span class="w"> </span><span class="s">"member"</span><span class="p">})</span>
+<span class="nd">@Path</span><span class="p">(</span><span class="s">"/spaces/{spaceId}/members"</span><span class="p">)</span>
+<span class="kd">public</span><span class="w"> </span><span class="kd">class</span> <span class="nc">SpaceMembersResource</span><span class="w"> </span><span class="p">{</span>
+
+<span class="w">    </span><span class="nd">@POST</span>
+<span class="w">    </span><span class="nd">@RolesAllowed</span><span class="p">(</span><span class="s">"owner"</span><span class="p">)</span>
+<span class="w">    </span><span class="kd">public</span><span class="w"> </span><span class="n">Response</span><span class="w"> </span><span class="nf">addMember</span><span class="p">()</span><span class="w"> </span><span class="p">{</span><span class="w"> </span><span class="p">...</span><span class="w"> </span><span class="p">}</span>
+
+<span class="w">    </span><span class="nd">@GET</span>
+<span class="w">    </span><span class="nd">@RolesAllowed</span><span class="p">({</span><span class="s">"owner"</span><span class="p">,</span><span class="w"> </span><span class="s">"moderator"</span><span class="p">})</span>
+<span class="w">    </span><span class="kd">public</span><span class="w"> </span><span class="n">Response</span><span class="w"> </span><span class="nf">listMembers</span><span class="p">()</span><span class="w"> </span><span class="p">{</span><span class="w"> </span><span class="p">...</span><span class="w"> </span><span class="p">}</span>
+<span class="p">}</span>
+</code></pre>
+<pre class="hl"><code><span class="c1">-- schema.sql (listing 8.5)</span>
+<span class="k">CREATE</span><span class="w"> </span><span class="k">TABLE</span><span class="w"> </span><span class="n">role_permissions</span><span class="p">(</span>
+<span class="w">    </span><span class="n">role_id</span><span class="w"> </span><span class="nb">VARCHAR</span><span class="p">(</span><span class="mi">30</span><span class="p">)</span><span class="w"> </span><span class="k">NOT</span><span class="w"> </span><span class="k">NULL</span><span class="w"> </span><span class="k">PRIMARY</span><span class="w"> </span><span class="k">KEY</span><span class="p">,</span>
+<span class="w">    </span><span class="n">perms</span><span class="w"> </span><span class="nb">VARCHAR</span><span class="p">(</span><span class="mi">3</span><span class="p">)</span><span class="w"> </span><span class="k">NOT</span><span class="w"> </span><span class="k">NULL</span>
+<span class="p">);</span>
+<span class="k">INSERT</span><span class="w"> </span><span class="k">INTO</span><span class="w"> </span><span class="n">role_permissions</span><span class="p">(</span><span class="n">role_id</span><span class="p">,</span><span class="w"> </span><span class="n">perms</span><span class="p">)</span>
+<span class="w">    </span><span class="k">VALUES</span><span class="w"> </span><span class="p">(</span><span class="s1">'owner'</span><span class="p">,</span><span class="w"> </span><span class="s1">'rwd'</span><span class="p">),</span>
+<span class="w">           </span><span class="p">(</span><span class="s1">'moderator'</span><span class="p">,</span><span class="w"> </span><span class="s1">'rd'</span><span class="p">),</span>
+<span class="w">           </span><span class="p">(</span><span class="s1">'member'</span><span class="p">,</span><span class="w"> </span><span class="s1">'rw'</span><span class="p">),</span>
+<span class="w">           </span><span class="p">(</span><span class="s1">'observer'</span><span class="p">,</span><span class="w"> </span><span class="s1">'r'</span><span class="p">);</span>
+<span class="k">GRANT</span><span class="w"> </span><span class="k">SELECT</span><span class="w"> </span><span class="k">ON</span><span class="w"> </span><span class="n">role_permissions</span><span class="w"> </span><span class="k">TO</span><span class="w"> </span><span class="n">natter_api_user</span><span class="p">;</span>
+</code></pre>
+<h3 id="8-2-2-static-roles">8.2.2 Static roles</h3>
+<ul>
+<li>A <strong>security domain</strong> or <strong>realm</strong> confines users, groups or roles to part of an application. Natter's roles are per space, so one space's owner cannot change another space.</li>
+<li><code>user_roles(space_id, user_id, role_id)</code> has a primary key of <code>(space_id, user_id)</code>, giving one role per user per space.</li>
+<li><code>createSpace</code> assigns <code>owner</code>. <code>addMember</code> validates the requested role against <code>DEFINED_ROLES</code> and defaults to <code>member</code>.</li>
+</ul>
+<h3 id="8-2-3-determining-user-roles">8.2.3 Determining user roles</h3>
+<ul>
+<li>Roles are API-specific, so they are rarely supplied at authentication; one JOIN of <code>user_roles</code> and <code>role_permissions</code> finds them.</li>
+<li>A <code>lookupPermissions</code> filter runs <strong>once</strong> per request before the permission checks and stores <code>perms</code> as a request attribute
+<ul>
+<li><code>requirePermission</code> then just reads it, so the existing rules are unchanged.</li>
+</ul>
+</li>
+</ul>
+<h3 id="8-2-4-dynamic-roles">8.2.4 Dynamic roles</h3>
+<ul>
+<li>Example:
+<ul>
+<li>a call-centre worker gets the customer-records role only during their shift. There is no standard</li>
+<li>implementations use database queries, Prolog or OWL, and NIST's ABAC-RBAC integration (<a href="http://mng.bz/4BMa" target="_blank" rel="noopener noreferrer">http://mng.bz/4BMa</a>) has seen little adoption.</li>
+</ul>
+</li>
+<li><strong>Mutually exclusive roles</strong> enforce separation of duties: a system admin cannot also manage the audit logs.</li>
+</ul>
+<h2 id="8-3-attribute-based-access-control">8.3 Attribute-based access control</h2>
+<ul>
+<li>Even dynamic roles give the call-centre agent <strong>all</strong> customer records during working hours
+<ul>
+<li>Least privilege wants only the caller's record (from caller ID or a keypad entry), for the call plus five minutes</li>
+<li><strong>ABAC</strong> decides per request:</li>
+</ul>
+</li>
+</ul>
+<p><img src="/book-digest/api-security-in-action/img/asia-08-abac.svg" alt="ABAC" loading="lazy" /></p>
+<ul>
+<li><code>ABACAccessController.enforcePolicy</code> gathers attributes into four maps:
+<ul>
+<li><strong>subject</strong>: user and groups;</li>
+<li><strong>resource</strong>: path and space;</li>
+<li><strong>action</strong>: HTTP method;</li>
+<li><strong>environment</strong>: time and IP.</li>
+</ul>
+</li>
+<li>Passing the time in as an attribute makes rules <strong>testable</strong>. JWT claims can join the subject attributes.</li>
+</ul>
+<h3 id="8-3-1-combining-decisions">8.3.1 Combining decisions</h3>
+<ul>
+<li>Two questions: what happens when <strong>no rule matches</strong>, and how <strong>conflicts</strong> resolve.</li>
+<li>The safest answer is <strong>default deny, deny overrides</strong>. Natter uses <strong>default permit, deny overrides</strong>, because ABAC only adds restrictions on top of RBAC:</li>
+</ul>
+<pre class="hl"><code><span class="c1">// ABACAccessController.java (Decision, listing 8.10)</span>
+<span class="kd">public</span><span class="w"> </span><span class="kd">static</span><span class="w"> </span><span class="kd">class</span> <span class="nc">Decision</span><span class="w"> </span><span class="p">{</span>
+<span class="w">    </span><span class="kd">private</span><span class="w"> </span><span class="kt">boolean</span><span class="w"> </span><span class="n">permit</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="kc">true</span><span class="p">;</span>
+
+<span class="w">    </span><span class="kd">public</span><span class="w"> </span><span class="kt">void</span><span class="w"> </span><span class="nf">deny</span><span class="p">()</span><span class="w"> </span><span class="p">{</span>
+<span class="w">        </span><span class="n">permit</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="kc">false</span><span class="p">;</span>
+<span class="w">    </span><span class="p">}</span>
+
+<span class="w">    </span><span class="kd">public</span><span class="w"> </span><span class="kt">void</span><span class="w"> </span><span class="nf">permit</span><span class="p">()</span><span class="w"> </span><span class="p">{</span>
+<span class="w">    </span><span class="p">}</span>
+
+<span class="w">    </span><span class="kt">boolean</span><span class="w"> </span><span class="nf">isPermitted</span><span class="p">()</span><span class="w"> </span><span class="p">{</span>
+<span class="w">        </span><span class="k">return</span><span class="w"> </span><span class="n">permit</span><span class="p">;</span>
+<span class="w">    </span><span class="p">}</span>
+<span class="p">}</span>
+</code></pre>
+<h3 id="8-3-2-implementing-abac-decisions">8.3.2 Implementing ABAC decisions</h3>
+<ul>
+<li>Natter uses Red Hat's <strong>Drools</strong> rule engine (KIE)
+<ul>
+<li><code>kmodule.xml</code> goes in <code>META-INF</code></li>
+<li><code>DroolsAccessController</code> opens a session, sets a global <code>decision</code>, inserts the four typed maps (<code>Subject</code>, <code>Resource</code>, <code>Action</code>, <code>Environment</code>), calls <code>fireAllRules()</code> and disposes of the session.</li>
+</ul>
+</li>
+</ul>
+<pre class="hl"><code>// accessrules.drl (listing 8.13)
+package com.manning.apisecurityinaction.rules;
+
+import com.manning.apisecurityinaction.controller.DroolsAccessController.*;
+import com.manning.apisecurityinaction.controller.ABACAccessController.Decision;
+
+global Decision decision;
+
+rule "deny moderation outside office hours"
+    when
+        Action( this["method"] == "DELETE" )
+        Environment( this["timeOfDay"].hour &lt; 9
+            || this["timeOfDay"].hour &gt; 17 )
+    then
+        decision.deny();
+end
+</code></pre>
+<ul>
+<li>Wire it in with <code>before(&quot;/*&quot;, droolsController::enforcePolicy)</code>
+<ul>
+<li>Setting <code>timeOfDay</code> to 23:00 makes every <code>DELETE</code> return <strong>403</strong>, even on routes that do not exist, because the filter runs before routing.</li>
+</ul>
+</li>
+</ul>
+<h3 id="8-3-3-policy-agents-and-api-gateways">8.3.3 Policy agents and API gateways</h3>
+<ul>
+<li>Specialised enforcers exist as <strong>policy agents</strong> plugged into app servers, web servers or reverse proxies, or as standalone <strong>API gateways</strong>
+<ul>
+<li><strong>Open Policy Agent</strong> (<a href="https://www.openpolicyagent.org" target="_blank" rel="noopener noreferrer">https://www.openpolicyagent.org</a>) has a policy DSL, a REST API and a Go library, with proxy and gateway integrations.</li>
+</ul>
+</li>
+</ul>
+<h3 id="8-3-4-distributed-policy-enforcement-and-xacml">8.3.4 Distributed policy enforcement and XACML</h3>
+<p><img src="/book-digest/api-security-in-action/img/asia-08-xacml.svg" alt="XACML" loading="lazy" /></p>
+<ul>
+<li><strong>XACML</strong> (OASIS, <a href="http://mng.bz/Qx2w" target="_blank" rel="noopener noreferrer">http://mng.bz/Qx2w</a>) is an XML policy language, now out of favour. Its reference architecture lives on in NIST's ABAC guidance (<a href="http://mng.bz/X0YG" target="_blank" rel="noopener noreferrer">http://mng.bz/X0YG</a>):
+<ul>
+<li><strong>PEP</strong> enforces;</li>
+<li><strong>PDP</strong> decides;</li>
+<li><strong>PIP</strong> fetches attributes (a database, OIDC UserInfo);</li>
+<li><strong>PAP</strong> lets administrators manage policies.</li>
+</ul>
+</li>
+<li>The components can be distributed. <strong>Policy sets</strong> group policies for different PEPs with their own combining rules.</li>
+</ul>
+<h3 id="8-3-5-best-practices-for-abac">8.3.5 Best practices for ABAC</h3>
+<ul>
+<li>Flexibility cuts both ways:
+<ul>
+<li>Madden has heard of deployments with thousands of rules</li>
+<li>In one system he worked on, XPath deny rules stopped matching after another team changed the message format, and invalid requests went through for weeks</li>
+<li>His recommendations:</li>
+</ul>
+<ol>
+<li><strong>Layer ABAC over RBAC</strong>, for defence in depth.</li>
+<li><strong>Automate tests</strong> of endpoints, to catch unintended access.</li>
+<li>Keep policies in <strong>version control</strong> with review and rollback.</li>
+<li>Choose deliberately what to <strong>centralise</strong>: too much creates bureaucracy that leaves broad policies in place.</li>
+<li><strong>Measure performance</strong> overhead early and often.</li>
+</ol>
+</li>
+</ul>
+<details class="callout c-note"><summary>Pop quiz answers (from the chapter)</summary><div class="callout-body">
+<ul>
+<li>Can groups contain groups? <strong>True</strong>, in many models.</li>
+<li>Common LDAP group types: <strong>static, dynamic, virtual static</strong>.</li>
+<li>The static-group object class: <strong><code>groupOfNames</code></strong> (or <code>groupOfUniqueNames</code>).</li>
+<li>Role traits: <strong>all permissions assigned via roles</strong>, <strong>better separation of duties</strong>, <strong>application-specific</strong>.</li>
+<li>NIST RBAC sessions: <strong>activate only a subset of roles</strong>.</li>
+<li>Restrict to ADMIN: <strong><code>@RolesAllowed(&quot;ADMIN&quot;)</code></strong>.</li>
+<li>ABAC categories: <strong>subject, resource, action, environment</strong>.</li>
+<li>Manages policies: the <strong>Policy Administration Point</strong>.</li>
+</ul>
+</div></details>
+<h2 id="summary-points">Summary points</h2>
+<ul>
+<li>Groups simplify user administration (LDAP supports them); RBAC bundles permissions into roles, often per API.</li>
+<li>ABAC evaluates subject, resource, action and environment per request, which suits dynamic rules.</li>
+<li>Centralise with a policy engine (XACML PEP/PDP/PIP/PAP, OPA), but keep it layered, tested and versioned.</li>
+</ul>
+<details class="callout c-note"><summary>Terms to carry forward</summary><div class="callout-body">
+<ul>
+<li><strong>IBAC</strong>: access decided from the caller's identity.</li>
+<li><strong>Group / static, dynamic, virtual static group</strong>: user collections and their LDAP forms.</li>
+<li><strong>RBAC / role / NIST session</strong>: permissions grouped into roles; sessions activate a subset.</li>
+<li><strong>Security domain (realm)</strong>: the scope users and roles are confined to.</li>
+<li><strong>ABAC</strong>: per-request decisions from attributes.</li>
+<li><strong>Combining strategy (default deny, deny overrides)</strong>: how conflicting rules resolve.</li>
+<li><strong>Policy agent / API gateway / OPA</strong>: where and how policies are enforced.</li>
+<li><strong>XACML: PEP, PDP, PIP, PAP</strong>: the distributed policy architecture.</li>
+</ul>
+</div></details>
+<h2 id="q-a">Q&amp;A</h2>
+<h2 id="source">Source</h2>
+<ul>
+<li>Neil Madden, <em>API Security in Action</em> (Manning, 2021), chapter 8. O'Reilly: <a href="https://learning.oreilly.com/library/view/api-security-in/9781617296024/" target="_blank" rel="noopener noreferrer">https://learning.oreilly.com/library/view/api-security-in/9781617296024/</a></li>
+<li>LDAP concepts: <a href="https://ldap.com/basic-ldap-concepts/" target="_blank" rel="noopener noreferrer">https://ldap.com/basic-ldap-concepts/</a> ; NIST RBAC model: <a href="http://mng.bz/v9eJ" target="_blank" rel="noopener noreferrer">http://mng.bz/v9eJ</a> ; NIST ABAC-RBAC integration: <a href="http://mng.bz/4BMa" target="_blank" rel="noopener noreferrer">http://mng.bz/4BMa</a></li>
+<li>Drools: <a href="https://drools.org" target="_blank" rel="noopener noreferrer">https://drools.org</a> ; Salatino, De Maio and Aliverti, <em>Mastering JBoss Drools 6</em> (Packt, 2016) (no online source found) ; Open Policy Agent: <a href="https://www.openpolicyagent.org" target="_blank" rel="noopener noreferrer">https://www.openpolicyagent.org</a></li>
+<li>XACML (OASIS): <a href="http://mng.bz/Qx2w" target="_blank" rel="noopener noreferrer">http://mng.bz/Qx2w</a> ; NIST ABAC guidance: <a href="http://mng.bz/X0YG" target="_blank" rel="noopener noreferrer">http://mng.bz/X0YG</a></li>
+<li>Diagrams redrawn from figures 8.1, 8.2, 8.3 and 8.5.</li>
+</ul>
+<h2 id="related">Related</h2>
+<ul>
+<li><a href="/book-digest/portswigger-web-security-academy/psw-01-access-control/">PortSwigger 01: Access Control and Privilege Escalation</a></li>
+<li><a href="/book-digest/api-security-in-action/asia-03-securing-the-natter-api/">API Security in Action 3: Securing the Natter API</a></li>
+<li><a href="/book-digest/api-security-in-action/asia-07-oauth2-and-openid-connect/">API Security in Action 7: OAuth2 and OpenID Connect</a></li>
+<li><a href="/book-digest/api-security-in-action/asia-09-capability-based-security-and-macaroons/">API Security in Action 9: Capability-based security and macaroons</a></li>
+</ul>
+<nav class="pager"><a href="/book-digest/api-security-in-action/asia-07-oauth2-and-openid-connect/">&larr; API Security in Action 7: OAuth2 and OpenID Connect</a><a href="/book-digest/api-security-in-action/">Contents</a><a href="/book-digest/api-security-in-action/asia-09-capability-based-security-and-macaroons/">API Security in Action 9: Capability-based security and macaroons &rarr;</a></nav></main>
+<style>
+main img{cursor:zoom-in}
+#zb{position:fixed;inset:0;background:rgba(0,0,0,.92);z-index:9999;display:none;touch-action:none;overflow:hidden}
+#zb img{position:absolute;left:0;top:0;transform-origin:0 0;max-width:none;background:#fff;border-radius:6px;user-select:none;-webkit-user-drag:none;cursor:grab}
+#zx{position:fixed;top:10px;right:12px;z-index:10000;display:none;font:600 15px system-ui;color:#fff;background:rgba(255,255,255,.18);border:0;border-radius:20px;padding:8px 14px}
+</style>
+<div id="zb"></div><button id="zx" aria-label="Close">Close</button>
+<script>
+(function(){
+var zb=document.getElementById('zb'),zx=document.getElementById('zx'),im=null,s=1,x=0,y=0,mn=1,P={},d0=0,s0=1,last=0,moved=false;
+function ap(){im.style.transform='translate('+x+'px,'+y+'px) scale('+s+')';}
+function fit(){var W=zb.clientWidth,H=zb.clientHeight,w=im.naturalWidth||W,h=im.naturalHeight||H;mn=Math.min(W/w,H/h,1);im.style.width=w+'px';im.style.height=h+'px';s=mn;x=(W-w*s)/2;y=(H-h*s)/2;ap();}
+function clamp(){var W=zb.clientWidth,H=zb.clientHeight,w=im.naturalWidth*s,h=im.naturalHeight*s;x=w<=W?(W-w)/2:Math.min(0,Math.max(W-w,x));y=h<=H?(H-h)/2:Math.min(0,Math.max(H-h,y));}
+function zoomAt(cx,cy,ns){ns=Math.max(mn,Math.min(ns,mn*8));x=cx-(cx-x)*ns/s;y=cy-(cy-y)*ns/s;s=ns;clamp();ap();}
+function open(src,alt){im=new Image();im.alt=alt||'';im.draggable=false;zb.innerHTML='';zb.appendChild(im);zb.style.display='block';zx.style.display='block';document.body.style.overflow='hidden';im.onload=fit;im.src=src;if(im.complete&&im.naturalWidth)fit();}
+function close(){zb.style.display='none';zx.style.display='none';zb.innerHTML='';document.body.style.overflow='';P={};}
+document.addEventListener('click',function(e){var t=e.target;if(t.tagName==='IMG'&&t.closest('main')&&zb.style.display!=='block'){e.preventDefault();open(t.currentSrc||t.src,t.alt);}});
+zx.addEventListener('click',close);
+document.addEventListener('keydown',function(e){if(e.key==='Escape')close();});
+zb.addEventListener('wheel',function(e){e.preventDefault();zoomAt(e.clientX,e.clientY,s*(e.deltaY<0?1.15:1/1.15));},{passive:false});
+zb.addEventListener('pointerdown',function(e){zb.setPointerCapture(e.pointerId);P[e.pointerId]={x:e.clientX,y:e.clientY};moved=false;var k=Object.keys(P);if(k.length===2){var a=P[k[0]],b=P[k[1]];d0=Math.hypot(a.x-b.x,a.y-b.y);s0=s;}});
+zb.addEventListener('pointermove',function(e){if(!P[e.pointerId])return;var k=Object.keys(P),o=P[e.pointerId];if(k.length===1){x+=e.clientX-o.x;y+=e.clientY-o.y;if(Math.abs(e.clientX-o.x)+Math.abs(e.clientY-o.y)>2)moved=true;P[e.pointerId]={x:e.clientX,y:e.clientY};clamp();ap();}else if(k.length===2){P[e.pointerId]={x:e.clientX,y:e.clientY};var a=P[k[0]],b=P[k[1]];moved=true;zoomAt((a.x+b.x)/2,(a.y+b.y)/2,s0*Math.hypot(a.x-b.x,a.y-b.y)/d0);}});
+function up(e){if(!P[e.pointerId])return;var wasOne=Object.keys(P).length===1;delete P[e.pointerId];if(wasOne&&!moved){var n=Date.now();if(n-last<300){zoomAt(e.clientX,e.clientY,s>mn*1.5?mn:mn*3);last=0;}else last=n;}}
+zb.addEventListener('pointerup',up);zb.addEventListener('pointercancel',function(e){delete P[e.pointerId];});
+})();
+</script>
+<script>
+(function(){var d=document.documentElement,b=document.getElementById('th');if(!b)return;
+var mq=window.matchMedia?matchMedia('(prefers-color-scheme: dark)'):null;
+function cur(){return d.getAttribute('data-theme')||(mq&&mq.matches?'dark':'light');}
+function lab(){b.textContent=cur()==='dark'?'Light':'Dark';}
+b.addEventListener('click',function(){var n=cur()==='dark'?'light':'dark';d.setAttribute('data-theme',n);try{localStorage.setItem('theme',n);}catch(e){}lab();});
+if(mq&&mq.addEventListener)mq.addEventListener('change',lab);lab();})();
+</script>
+<script>
+(function(){
+var h=document.documentElement;
+if(!/(^|\s)k(\s|$)/.test(h.className))return;
+try{
+var main=document.querySelector('main');if(!main)return;
+var G=32,W=0,PH=0,pg=0,np=1,fs=1.25,KEY='kpg:'+location.pathname,tm=null;
+function ls(k,v){try{if(v===undefined)return localStorage.getItem(k);localStorage.setItem(k,v);}catch(e){}return null;}
+var s0=parseFloat(ls('kfs'));if(s0>0.8&&s0<2.6)fs=s0;
+var kpn=main.querySelector('#kpn'),dP=kpn?kpn.getAttribute('data-prev'):'',dN=kpn?kpn.getAttribute('data-next'):'',lP=kpn?kpn.getAttribute('data-pl'):'',lN=kpn?kpn.getAttribute('data-nl'):'';
+var kp=document.createElement('div');kp.id='kp';
+while(main.firstChild)kp.appendChild(main.firstChild);
+main.appendChild(kp);
+var f=document.createElement('div');f.id='kf';
+// One bar at the top, so the whole screen below it is for reading: the site's own links (Index, Contents) first, then the page controls
+var nav='',tl=document.querySelectorAll('.top a.btn');
+for(var t=0;t<tl.length;t++){if(tl[t].id==='kt'||tl[t].getAttribute('aria-label'))continue;nav+='<a href="'+tl[t].getAttribute('href')+'">'+(tl[t].textContent||'').replace(/^\s*\u2630\s*/,'')+'</a>';}
+f.innerHTML=nav+'<button id="kfm" type="button">A&minus;</button><button id="kfp" type="button">A+</button><button id="kpv" type="button">&lsaquo; Back</button><span id="kn">1 / 1</span><button id="knx" type="button">Next &rsaquo;</button><a href="?kindle=0">Exit</a>';
+main.parentNode.insertBefore(f,main);
+h.className+=' kp';
+var kn=document.getElementById('kn'),bp=document.getElementById('kpv'),bn=document.getElementById('knx');
+function lay(keep){
+  var fr=np>1?pg/(np-1):0;
+  document.body.style.height=window.innerHeight+'px';
+  document.body.style.fontSize=fs+'em';
+  var cs=getComputedStyle(main);
+  W=Math.floor(main.clientWidth-parseFloat(cs.paddingLeft)-parseFloat(cs.paddingRight));
+  PH=Math.floor(main.clientHeight-parseFloat(cs.paddingTop)-parseFloat(cs.paddingBottom));
+  if(W<100||PH<100)return;
+  kp.style.width=W+'px';kp.style.height=PH+'px';
+  kp.style.webkitColumnWidth=W+'px';kp.style.columnWidth=W+'px';
+  kp.style.webkitColumnGap=G+'px';kp.style.columnGap=G+'px';
+  var im=kp.getElementsByTagName('img');
+  for(var i=0;i<im.length;i++)im[i].style.maxHeight=(PH-12)+'px';
+  var r0=kp.getBoundingClientRect().left,le=kp.lastElementChild,rt=le?le.getBoundingClientRect().right-r0:0;
+  var w=Math.max(kp.scrollWidth,rt);
+  np=Math.max(1,Math.ceil((w+G-4)/(W+G)));
+  pg=keep===false?pg:Math.round(fr*(np-1));
+  pg=Math.max(0,Math.min(np-1,pg));
+}
+function show(){
+  var tx='translateX('+(-pg*(W+G))+'px)';
+  kp.style.webkitTransform=tx;kp.style.transform=tx;
+  kn.textContent=(pg+1)+' / '+np;
+  bp.disabled=pg<=0&&!dP;bn.disabled=pg>=np-1&&!dN;
+  bp.innerHTML=(pg<=0&&dP)?'&lsaquo; Previous '+lP:'&lsaquo; Back';
+  bn.innerHTML=(pg>=np-1&&dN)?'Next '+lN+' &rsaquo;':'Next &rsaquo;';
+  main.scrollLeft=0;main.scrollTop=0;window.scrollTo(0,0);
+  ls(KEY,np>1?String(pg/(np-1)):'0');
+}
+function go(n){pg=Math.max(0,Math.min(np-1,n));show();}
+// At the last page Next goes on to the next chapter (or the next book); at the first page Back goes to the end of the previous one
+function leave(href,toEnd){try{var u=document.createElement('a');u.href=href;ls('kpg:'+u.pathname,toEnd?'1':'0');}catch(e){}location.href=href;}
+function nextP(){if(pg<np-1)go(pg+1);else if(dN)leave(dN,false);}
+function prevP(){if(pg>0)go(pg-1);else if(dP)leave(dP,true);}
+function sched(){clearTimeout(tm);tm=setTimeout(function(){lay(true);show();},60);}
+function toId(id){
+  var el=id&&document.getElementById(id);if(!el)return false;
+  var d=el.getBoundingClientRect().left-kp.getBoundingClientRect().left;
+  go(Math.floor((d+2)/(W+G)));return true;
+}
+function closest(n,sel){
+  var m=Element.prototype.matches||Element.prototype.webkitMatchesSelector||Element.prototype.msMatchesSelector;
+  while(n&&n.nodeType===1){if(m.call(n,sel))return n;n=n.parentNode;}
+  return null;
+}
+lay(false);
+var hid=location.hash?decodeURIComponent(location.hash.slice(1)):'';
+if(!(hid&&toId(hid))){
+  var sv=parseFloat(ls(KEY));
+  if(sv>=0&&sv<=1)pg=Math.round(sv*(np-1));
+  show();
+}
+document.addEventListener('click',function(e){
+  var n=e.target,a=closest(n,'a[href^="#"]');
+  if(a&&closest(a,'#kp')){e.preventDefault();toId(decodeURIComponent(a.getAttribute('href').slice(1)));return;}
+  if(closest(n,'a,button,summary,input,#kf,#zb,#zx,.top')||n.tagName==='IMG')return;
+  if(e.clientX/window.innerWidth<0.3)prevP();else nextP();
+});
+bp.addEventListener('click',prevP);
+bn.addEventListener('click',nextP);
+document.getElementById('kfm').addEventListener('click',function(){fs=Math.max(0.9,Math.round((fs-0.1)*10)/10);ls('kfs',String(fs));lay(true);show();});
+document.getElementById('kfp').addEventListener('click',function(){fs=Math.min(2.4,Math.round((fs+0.1)*10)/10);ls('kfs',String(fs));lay(true);show();});
+document.addEventListener('keydown',function(e){
+  var k=e.key;
+  if(k==='ArrowRight'||k==='PageDown'||k===' ')nextP();
+  else if(k==='ArrowLeft'||k==='PageUp')prevP();
+});
+main.addEventListener('scroll',function(){main.scrollLeft=0;main.scrollTop=0;});
+window.addEventListener('resize',sched);window.addEventListener('orientationchange',sched);window.addEventListener('load',sched);
+document.addEventListener('toggle',sched,true);
+kp.addEventListener('load',function(e){if(e.target&&e.target.tagName==='IMG')sched();},true);
+}catch(err){h.className=h.className.replace(/(^|\s)kp(\s|$)/,' ');}
+})();
+</script></body></html>

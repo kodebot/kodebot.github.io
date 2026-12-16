@@ -1,0 +1,763 @@
+<!doctype html>
+<html lang="en-GB"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex,nofollow,noarchive,nosnippet">
+<meta name="referrer" content="no-referrer">
+<title>API Security in Action 7: OAuth2 and OpenID Connect</title>
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/book-digest/style.css">
+<script>
+(function(){var d=document.documentElement,q=location.search,m=null;
+try{var th=localStorage.getItem('theme');if(th=='dark'||th=='light')d.setAttribute('data-theme',th);}catch(e){}
+try{if(/[?&]kindle=1/.test(q)){localStorage.setItem('kmode','1');document.cookie='kmode=1;path=/book-digest;max-age=31536000';}
+else if(/[?&]kindle=0/.test(q)){localStorage.setItem('kmode','0');document.cookie='kmode=0;path=/book-digest;max-age=31536000';}}catch(e){}
+try{m=localStorage.getItem('kmode');}catch(e){}
+if(m===null){var c=document.cookie.match(/(?:^|; )kmode=(\d)/);if(c)m=c[1];}
+if(/[?&]kindle=1/.test(q))m='1';else if(/[?&]kindle=0/.test(q))m='0';
+if(m==='1'||(m!=='0'&&/Kindle|Silk|KF[A-Z]{2,}|Kobo/i.test(navigator.userAgent))){d.className+=' k';d.setAttribute('data-theme','light');}})();
+</script></head><body>
+<div class="top"><a class="btn" href="/book-digest/">&#9776; Index</a><a class="btn" href="/book-digest/api-security-in-action/">Contents</a><span class="ttl">Api Security In Action</span><span class="sp"></span><a class="btn" href="/book-digest/api-security-in-action/asia-06-self-contained-tokens-and-jwts/" aria-label="Previous">&lsaquo; Prev</a><a class="btn" href="/book-digest/api-security-in-action/asia-08-identity-based-access-control/" aria-label="Next">Next &rsaquo;</a><button class="btn" id="th" type="button" title="Switch between light and dark theme">Dark</button><a class="btn" id="kt" href="?kindle=1" title="Page-turning view for e-readers">Kindle</a></div>
+<main>
+<div id="kpn" hidden data-prev="/book-digest/api-security-in-action/asia-06-self-contained-tokens-and-jwts/" data-pl="chapter" data-next="/book-digest/api-security-in-action/asia-08-identity-based-access-control/" data-nl="chapter"></div><h1 id="api-security-in-action-7-oauth2-and-openid-connect">API Security in Action 7: OAuth2 and OpenID Connect</h1>
+<p>Source: Neil Madden, <em>API Security in Action</em> (Manning, 2021), chapter 7. Previous: <a href="/book-digest/api-security-in-action/asia-06-self-contained-tokens-and-jwts/">API Security in Action 6: Self-contained tokens and JWTs</a>. Next: <a href="/book-digest/api-security-in-action/asia-08-identity-based-access-control/">API Security in Action 8: Identity-based access control</a>.</p>
+<div class="callout c-abstract"><div class="callout-title">Takeaways</div><div class="callout-body">
+<ul>
+<li><strong>Scoped tokens</strong> limit what a token can do, so users can delegate part of their access. Scopes are <strong>discretionary</strong> and chosen by the user; permissions are usually <strong>mandatory</strong> and set centrally.</li>
+<li><strong>OAuth2</strong> has four roles:
+<ul>
+<li>an <strong>authorization server (AS)</strong> that authenticates the user, gets consent and issues <strong>access tokens</strong>;</li>
+<li>the <strong>client</strong>;</li>
+<li>the <strong>resource owner</strong> (the user);</li>
+<li>the <strong>resource server</strong> (the API).</li>
+</ul>
+</li>
+<li>Every user-facing client (web, SPA, mobile, desktop) should use the <strong>authorization code grant with PKCE</strong>. Avoid the <strong>implicit</strong> and <strong>ROPC</strong> grants.</li>
+<li>APIs validate tokens in one of two ways:
+<ul>
+<li><strong>token introspection</strong> (RFC 7662), a call to the AS over a pinned TLS configuration;</li>
+<li><strong>signed JWT access tokens</strong>, verified with the AS's public key from a <strong>JWK Set</strong>.</li>
+</ul>
+</li>
+<li><strong>OpenID Connect</strong> adds identity on top of OAuth2: ID tokens, UserInfo, authentication requirements and single logout. <strong>ID tokens identify; access tokens authorise.</strong> Never use an ID token for API access control.</li>
+</ul>
+</div></div>
+<h2 id="7-1-scoped-tokens">7.1 Scoped tokens</h2>
+<ul>
+<li>Handing a third-party app your password is dangerous:
+<ul>
+<li>some services misused credentials, and all had to store them recoverably</li>
+<li>A long-lived token instead of the password helps, but it still grants <strong>full</strong> access.</li>
+</ul>
+</li>
+<li>Madden's own example: a bookkeeping service needed only to read recent bank transactions, yet could have transferred funds, so he stopped using it.</li>
+<li>A <strong>scoped token</strong> limits the operations it allows. Its <strong>scope</strong> is one or more labels, such as <code>transactions:read</code> and <code>payment:create</code>. GitHub's personal access tokens are an example.</li>
+</ul>
+<h3 id="7-1-1-adding-scoped-tokens-to-natter">7.1.1 Adding scoped tokens to Natter</h3>
+<ul>
+<li><code>login</code> stores the <code>scope</code> query parameter, defaulting to all six operation scopes (<code>create_space post_message read_message list_messages delete_message add_member</code>)
+<ul>
+<li>A <code>requireScope(method, scope)</code> filter checks each request:</li>
+<li>It skips other HTTP methods and unscoped tokens (direct Basic auth).</li>
+<li>On a missing scope it returns <strong>403</strong> with <code>WWW-Authenticate: Bearer error=&quot;insufficient_scope&quot;,scope=&quot;...&quot;</code>.</li>
+</ul>
+</li>
+</ul>
+<pre class="hl"><code><span class="c1">// TokenController.java (requireScope, listing 7.2)</span>
+<span class="kd">public</span><span class="w"> </span><span class="n">Filter</span><span class="w"> </span><span class="nf">requireScope</span><span class="p">(</span><span class="n">String</span><span class="w"> </span><span class="n">method</span><span class="p">,</span><span class="w"> </span><span class="n">String</span><span class="w"> </span><span class="n">requiredScope</span><span class="p">)</span><span class="w"> </span><span class="p">{</span>
+<span class="w">    </span><span class="k">return</span><span class="w"> </span><span class="p">(</span><span class="n">request</span><span class="p">,</span><span class="w"> </span><span class="n">response</span><span class="p">)</span><span class="w"> </span><span class="o">-&gt;</span><span class="w"> </span><span class="p">{</span>
+<span class="w">        </span><span class="k">if</span><span class="w"> </span><span class="p">(</span><span class="o">!</span><span class="n">method</span><span class="p">.</span><span class="na">equalsIgnoreCase</span><span class="p">(</span><span class="n">request</span><span class="p">.</span><span class="na">requestMethod</span><span class="p">()))</span><span class="w"> </span><span class="p">{</span>
+<span class="w">            </span><span class="k">return</span><span class="p">;</span>
+<span class="w">        </span><span class="p">}</span>
+<span class="w">        </span><span class="kd">var</span><span class="w"> </span><span class="n">tokenScope</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">request</span><span class="p">.</span><span class="o">&lt;</span><span class="n">String</span><span class="o">&gt;</span><span class="n">attribute</span><span class="p">(</span><span class="s">"scope"</span><span class="p">);</span>
+<span class="w">        </span><span class="k">if</span><span class="w"> </span><span class="p">(</span><span class="n">tokenScope</span><span class="w"> </span><span class="o">==</span><span class="w"> </span><span class="kc">null</span><span class="p">)</span><span class="w"> </span><span class="p">{</span>
+<span class="w">            </span><span class="k">return</span><span class="p">;</span>
+<span class="w">        </span><span class="p">}</span>
+<span class="w">        </span><span class="k">if</span><span class="w"> </span><span class="p">(</span><span class="o">!</span><span class="n">Set</span><span class="p">.</span><span class="na">of</span><span class="p">(</span><span class="n">tokenScope</span><span class="p">.</span><span class="na">split</span><span class="p">(</span><span class="s">" "</span><span class="p">)).</span><span class="na">contains</span><span class="p">(</span><span class="n">requiredScope</span><span class="p">))</span><span class="w"> </span><span class="p">{</span>
+<span class="w">            </span><span class="n">response</span><span class="p">.</span><span class="na">header</span><span class="p">(</span><span class="s">"WWW-Authenticate"</span><span class="p">,</span>
+<span class="w">                </span><span class="s">"Bearer error=\"insufficient_scope\","</span><span class="w"> </span><span class="o">+</span>
+<span class="w">                </span><span class="s">"scope=\""</span><span class="w"> </span><span class="o">+</span><span class="w"> </span><span class="n">requiredScope</span><span class="w"> </span><span class="o">+</span><span class="w"> </span><span class="s">"\""</span><span class="p">);</span>
+<span class="w">            </span><span class="n">halt</span><span class="p">(</span><span class="mi">403</span><span class="p">);</span>
+<span class="w">        </span><span class="p">}</span>
+<span class="w">    </span><span class="p">};</span>
+<span class="p">}</span>
+</code></pre>
+<ul>
+<li>Watch for <strong>privilege escalation through login</strong>:
+<ul>
+<li>a scoped token could call <code>POST /sessions</code> and exchange itself for one with every scope</li>
+<li>So <code>/sessions</code> requires a <code>full_access</code> scope; an alternative is never issuing scopes beyond the caller's own</li>
+<li>Logout requires no scope.</li>
+</ul>
+</li>
+</ul>
+<h3 id="7-1-2-the-difference-between-scopes-and-permissions">7.1.2 The difference between scopes and permissions</h3>
+<p><img src="/book-digest/api-security-in-action/img/asia-07-scopes.svg" alt="Scopes vs permissions" loading="lazy" /></p>
+<ul>
+<li>In <strong>mandatory access control (MAC)</strong>, a central authority sets permissions; for example, SECRET clearance cannot read TOP SECRET (SELinux and AppArmor bring this to Linux).</li>
+<li>In <strong>discretionary access control (DAC)</strong>, users delegate their own access, as with UNIX file permissions
+<ul>
+<li>OAuth layers <strong>delegated authorisation</strong> (DAC) on top of an existing MAC layer</li>
+<li><strong>UMA</strong> extends OAuth to delegation between users.</li>
+</ul>
+</li>
+<li>Design permissions for an administrator's decisions; design scopes for <strong>how users will delegate</strong>. Google Cloud shows both:
+<ul>
+<li>Key Management Service has one coarse scope, with per-key permissions.</li>
+<li>The Fitness API has many fine scopes, supporting privacy and consent (GDPR).</li>
+</ul>
+</li>
+<li>Scopes usually name <strong>operations</strong> only
+<ul>
+<li>For example, <code>list_files</code> lets a client call the list operation, while the user's permissions decide <strong>which</strong> files come back</li>
+<li>Scope design takes iteration between security, UX and users; Lauret's <em>The Design of Web APIs</em> covers it.</li>
+</ul>
+</li>
+</ul>
+<h2 id="7-2-introducing-oauth2">7.2 Introducing OAuth2</h2>
+<ul>
+<li>Hand-made scoped tokens confuse users:
+<ul>
+<li>they grant too few scopes, or all of them</li>
+<li>In OAuth2 the <strong>client requests</strong> scopes and the user <strong>consents</strong> at a central <strong>AS</strong></li>
+<li>An <strong>access token</strong> is what an AS issues for API access.</li>
+</ul>
+</li>
+<li>The four roles:
+<ul>
+<li><strong>AS</strong>: authenticates the user and issues tokens.</li>
+<li><strong>Resource owner (RO)</strong>: the user.</li>
+<li><strong>Client</strong>: the third-party app.</li>
+<li><strong>Resource server (RS)</strong>: the API.</li>
+</ul>
+</li>
+</ul>
+<h3 id="7-2-1-types-of-clients">7.2.1 Types of clients</h3>
+<ul>
+<li>Clients register for a <code>client_id</code>, either manually or by dynamic registration (RFC 7591). There are two kinds:
+<ul>
+<li><strong>Public</strong> clients run on the user's device (mobile app, browser JavaScript), so any embedded secret can be extracted.</li>
+<li><strong>Confidential</strong> clients run on protected servers and authenticate with a <strong>client secret</strong>, a JWT or a TLS certificate, which stops impersonation in phishing.</li>
+</ul>
+</li>
+<li>Admins can restrict which scopes each client may even request. A bank might allow transaction reads widely but vet apps more before they can start payments.</li>
+</ul>
+<h3 id="7-2-2-authorization-grants">7.2.2 Authorization grants</h3>
+<ul>
+<li>The grant types:
+<ul>
+<li><strong>ROPC</strong> (<code>grant_type=password</code>): the user gives the password to the client. Use it for testing only; it may be deprecated.</li>
+<li><strong>Authorization code</strong>: the browser goes to the AS, which authenticates the user and obtains consent; the client exchanges the resulting code for a token.</li>
+<li><strong>Client credentials</strong>: no user is involved (service-to-service, chapter 11).</li>
+<li><strong>Device authorization</strong>: for devices without input (chapter 13). Grants are extensible (<a href="https://oauth.net/2/grant-types/" target="_blank" rel="noopener noreferrer">https://oauth.net/2/grant-types/</a>).</li>
+</ul>
+</li>
+<li>The <strong>implicit grant</strong> returned the token in the redirect's URI fragment, because in 2012 CORS was not final
+<ul>
+<li>Tokens could leak to scripts and history, and the Security BCP now advises against it.</li>
+</ul>
+</li>
+</ul>
+<h3 id="7-2-3-discovering-oauth2-endpoints">7.2.3 Discovering OAuth2 endpoints</h3>
+<ul>
+<li>Endpoint paths are not standardised
+<ul>
+<li>An AS publishes JSON at <code>/.well-known/oauth-authorization-server</code> (RFC 8414); OIDC servers may use <code>/.well-known/openid-configuration</code></li>
+<li><strong>Fetch it over HTTPS from a trusted URL</strong>, because clients send credentials to what it lists.</li>
+</ul>
+</li>
+</ul>
+<h2 id="7-3-the-authorization-code-grant">7.3 The Authorization Code grant</h2>
+<p><img src="/book-digest/api-security-in-action/img/asia-07-authcode.svg" alt="Authorization code with PKCE" loading="lazy" /></p>
+<ul>
+<li>This grant is the right choice for server-side web apps (confidential clients), SPAs and native apps (public clients). The client redirects (303) to <code>/authorize</code> with five parameters:
+<ul>
+<li><code>client_id</code>;</li>
+<li><code>scope</code>;</li>
+<li><code>response_type=code</code>;</li>
+<li>a random <strong><code>state</code></strong>, stored locally and checked on return, which blocks login-CSRF-style code injection;</li>
+<li>a <strong>pre-registered</strong> <code>redirect_uri</code>, which prevents <strong>open redirects</strong> usable for phishing.</li>
+</ul>
+</li>
+<li>Native apps should open the <strong>system browser</strong>, not an embedded web view (RFC 8252). Users then never type credentials into the app's own UI, and existing AS sessions carry over.</li>
+<li>The code arrives in a query string, where it can leak through scripts, logs, history or <code>Referer</code>
+<ul>
+<li>So codes are <strong>short-lived and single-use</strong>: a second redemption is rejected and revokes any tokens already issued.</li>
+</ul>
+</li>
+<li>The token exchange is a direct HTTPS <code>POST</code> with these fields:
+<ul>
+<li><code>grant_type=authorization_code</code>;</li>
+<li><code>code</code>;</li>
+<li>the same <code>redirect_uri</code>;</li>
+<li>client credentials (usually Basic). Client authentication stops a thief redeeming a stolen code.</li>
+</ul>
+</li>
+</ul>
+<h3 id="7-3-1-redirect-uris-for-different-types-of-clients">7.3.1 Redirect URIs for different types of clients</h3>
+<ul>
+<li>For a public client, the redirect URI is the <strong>only</strong> proof the code reaches the right app. The options by client type:
+<ul>
+<li><strong>Web apps</strong>: a dedicated callback endpoint.</li>
+<li><strong>SPAs</strong>: the app URI, then a CORS call to the token endpoint.</li>
+<li><strong>Mobile</strong>:
+<ul>
+<li>a <strong>private-use scheme</strong> such as <code>myapp://callback</code> works, but any app can claim the same scheme and intercept codes</li>
+<li>Prefer <strong>claimed HTTPS URIs</strong>: Android App Links and iOS Universal Links, authorised by the site publishing <code>/.well-known/apple-app-site-association</code> or its Android equivalent.</li>
+</ul>
+</li>
+<li><strong>Desktop and CLI</strong>: a temporary loopback server on <code>http://127.0.0.1:&lt;random port&gt;</code>.</li>
+</ul>
+</li>
+</ul>
+<h3 id="7-3-2-hardening-code-exchange-with-pkce">7.3.2 Hardening code exchange with PKCE</h3>
+<ul>
+<li><strong>PKCE</strong>
+<ul>
+<li>(&quot;pixy&quot;, RFC 7636) was built against code interception through private-use schemes</li>
+<li>Formal analysis later found more theoretical attacks, such as swapping in an attacker's code via XSS, so <strong>all clients should use it</strong>.</li>
+</ul>
+</li>
+<li>Generate a 32-byte random <strong>code verifier</strong> (43 to 128 characters once encoded) and store it
+<ul>
+<li>Send <code>code_challenge=SHA-256(verifier)</code> with <code>code_challenge_method=S256</code>, then send the verifier at the token endpoint.</li>
+</ul>
+</li>
+<li>An interceptor of both redirects still cannot redeem the code. An AS without PKCE support must ignore the parameters.</li>
+</ul>
+<pre class="hl"><code><span class="c1">// PKCE challenge (listing 7.4, abridged)</span>
+<span class="kd">var</span><span class="w"> </span><span class="n">verifierBytes</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="k">new</span><span class="w"> </span><span class="kt">byte</span><span class="o">[</span><span class="mi">32</span><span class="o">]</span><span class="p">;</span>
+<span class="n">secureRandom</span><span class="p">.</span><span class="na">nextBytes</span><span class="p">(</span><span class="n">verifierBytes</span><span class="p">);</span>
+<span class="kd">var</span><span class="w"> </span><span class="n">verifier</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">encoder</span><span class="p">.</span><span class="na">encodeToString</span><span class="p">(</span><span class="n">verifierBytes</span><span class="p">);</span>
+<span class="n">request</span><span class="p">.</span><span class="na">session</span><span class="p">(</span><span class="kc">true</span><span class="p">).</span><span class="na">attribute</span><span class="p">(</span><span class="s">"verifier"</span><span class="p">,</span><span class="w"> </span><span class="n">verifier</span><span class="p">);</span>
+
+<span class="kd">var</span><span class="w"> </span><span class="n">sha256</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">MessageDigest</span><span class="p">.</span><span class="na">getInstance</span><span class="p">(</span><span class="s">"SHA-256"</span><span class="p">);</span>
+<span class="kd">var</span><span class="w"> </span><span class="n">challenge</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">encoder</span><span class="p">.</span><span class="na">encodeToString</span><span class="p">(</span>
+<span class="w">    </span><span class="n">sha256</span><span class="p">.</span><span class="na">digest</span><span class="p">(</span><span class="n">verifier</span><span class="p">.</span><span class="na">getBytes</span><span class="p">(</span><span class="s">"UTF-8"</span><span class="p">)));</span>
+<span class="k">return</span><span class="w"> </span><span class="n">authorizeRequest</span><span class="w"> </span><span class="o">+</span>
+<span class="w">    </span><span class="s">"&amp;code_challenge="</span><span class="w"> </span><span class="o">+</span><span class="w"> </span><span class="n">challenge</span><span class="w"> </span><span class="o">+</span>
+<span class="w">    </span><span class="s">"&amp;code_challenge_method=S256"</span><span class="p">;</span>
+</code></pre>
+<h3 id="7-3-3-refresh-tokens">7.3.3 Refresh tokens</h3>
+<ul>
+<li>A <strong>refresh token</strong> gets a new access token without asking the user again (<code>grant_type=refresh_token</code>). It travels only between client and AS.</li>
+<li>Short access tokens limit theft only a little
+<ul>
+<li>an automated attack can do much damage in minutes, as the 2018 Facebook incident showed. Their main value is enabling <strong>stateless JWT access tokens</strong> with revocation at refresh time, which pushes complexity to the client.</li>
+</ul>
+</li>
+<li><strong>Rotating</strong> refresh tokens on each use can expose theft: once the attacker uses one, the legitimate client's copy stops working.</li>
+</ul>
+<h2 id="7-4-validating-an-access-token">7.4 Validating an access token</h2>
+<ul>
+<li>Sharing the token database between AS and API widens the attack surface, since one SQL injection anywhere compromises all of it. There are two standard alternatives.</li>
+</ul>
+<h3 id="7-4-1-token-introspection">7.4.1 Token introspection</h3>
+<ul>
+<li>The API, registered as a client, <code>POST</code>s <code>token=...&amp;token_type_hint=access_token</code> to the AS introspection endpoint (RFC 7662). OAuth URL-encodes Basic credentials before Base64.</li>
+<li><strong>Validate the token first</strong>: printable ASCII, at most 1 KB (raise the limit for JWTs). URL-encode it, because the input flows into another system's request.</li>
+<li>Only <code>active</code> is required in the response. The useful optional fields:
+<ul>
+<li><code>scope</code> (space-separated);</li>
+<li><code>sub</code>;</li>
+<li><code>username</code>;</li>
+<li><code>client_id</code> (good for audit logs);</li>
+<li><code>exp</code>.</li>
+</ul>
+</li>
+<li>Caching responses trades revocation speed for performance; size it to your threat model.</li>
+<li><code>sub</code> must match the API's users and ACLs; a shared <strong>LDAP</strong> directory often makes it match. Otherwise the API maps, for example, an email address to a local user.</li>
+<li>A token whose scope is missing an operation gets 403 <code>insufficient_scope</code>.</li>
+</ul>
+<h3 id="7-4-2-securing-the-https-client-configuration">7.4.2 Securing the HTTPS client configuration</h3>
+<ul>
+<li>Java's defaults have two weaknesses here:
+<ul>
+<li>They trust <strong>all public CAs</strong>, while the AS usually has a private-CA certificate.</li>
+<li>They allow old protocols and ciphers.</li>
+</ul>
+</li>
+<li>Pin trust to the AS's CA in a PKCS #12 store (<code>keytool -import ... rootCA.pem</code>)
+<ul>
+<li>Allow only <strong>TLS 1.3 and 1.2</strong> with AEAD, <strong>forward-secret</strong> suites (<code>TLS_ECDHE_*</code>), following Mozilla's Intermediate profile.</li>
+</ul>
+</li>
+<li>A <strong>cipher suite</strong> names the TLS algorithms. In 1.2 it covers key exchange, authentication, cipher and hash (<code>TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256</code>)
+<ul>
+<li>in 1.3 only cipher and hash (<code>TLS_AES_128_GCM_SHA256</code>).</li>
+</ul>
+</li>
+<li><strong>Forward secrecy</strong> keeps past traffic secret even if keys are later compromised. All TLS 1.3 suites have it.</li>
+<li>TLS 1.3 (August 2018) replaced 1.2 (2008).</li>
+<li>Trust a CA rather than the server certificate itself, because server certificates rotate (often every 90 days)
+<ul>
+<li>Verifying <strong>certificate chains</strong> through intermediates is complex, so use a mature library.</li>
+</ul>
+</li>
+</ul>
+<pre class="hl"><code><span class="c1">// OAuth2TokenStore.java (TLS settings, listing 7.8 abridged)</span>
+<span class="kd">var</span><span class="w"> </span><span class="n">sslParams</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="k">new</span><span class="w"> </span><span class="n">SSLParameters</span><span class="p">();</span>
+<span class="n">sslParams</span><span class="p">.</span><span class="na">setProtocols</span><span class="p">(</span><span class="k">new</span><span class="w"> </span><span class="n">String</span><span class="o">[]</span><span class="w"> </span><span class="p">{</span><span class="s">"TLSv1.3"</span><span class="p">,</span><span class="w"> </span><span class="s">"TLSv1.2"</span><span class="p">});</span>
+<span class="n">sslParams</span><span class="p">.</span><span class="na">setCipherSuites</span><span class="p">(</span><span class="k">new</span><span class="w"> </span><span class="n">String</span><span class="o">[]</span><span class="w"> </span><span class="p">{</span>
+<span class="w">    </span><span class="s">"TLS_AES_128_GCM_SHA256"</span><span class="p">,</span>
+<span class="w">    </span><span class="s">"TLS_AES_256_GCM_SHA384"</span><span class="p">,</span>
+<span class="w">    </span><span class="s">"TLS_CHACHA20_POLY1305_SHA256"</span><span class="p">,</span>
+<span class="w">    </span><span class="s">"TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256"</span><span class="p">,</span>
+<span class="w">    </span><span class="s">"TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256"</span><span class="p">,</span>
+<span class="w">    </span><span class="s">"TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384"</span><span class="p">,</span>
+<span class="w">    </span><span class="s">"TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384"</span><span class="p">,</span>
+<span class="w">    </span><span class="s">"TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256"</span><span class="p">,</span>
+<span class="w">    </span><span class="s">"TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256"</span>
+<span class="p">});</span>
+<span class="n">sslParams</span><span class="p">.</span><span class="na">setUseCipherSuitesOrder</span><span class="p">(</span><span class="kc">true</span><span class="p">);</span>
+<span class="n">sslParams</span><span class="p">.</span><span class="na">setEndpointIdentificationAlgorithm</span><span class="p">(</span><span class="s">"HTTPS"</span><span class="p">);</span>
+
+<span class="kd">var</span><span class="w"> </span><span class="n">trustedCerts</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">KeyStore</span><span class="p">.</span><span class="na">getInstance</span><span class="p">(</span><span class="s">"PKCS12"</span><span class="p">);</span>
+<span class="n">trustedCerts</span><span class="p">.</span><span class="na">load</span><span class="p">(</span><span class="k">new</span><span class="w"> </span><span class="n">FileInputStream</span><span class="p">(</span><span class="s">"as.example.com.ca.p12"</span><span class="p">),</span>
+<span class="w">    </span><span class="s">"changeit"</span><span class="p">.</span><span class="na">toCharArray</span><span class="p">());</span>
+<span class="kd">var</span><span class="w"> </span><span class="n">tmf</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">TrustManagerFactory</span><span class="p">.</span><span class="na">getInstance</span><span class="p">(</span><span class="s">"PKIX"</span><span class="p">);</span>
+<span class="n">tmf</span><span class="p">.</span><span class="na">init</span><span class="p">(</span><span class="n">trustedCerts</span><span class="p">);</span>
+<span class="kd">var</span><span class="w"> </span><span class="n">sslContext</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">SSLContext</span><span class="p">.</span><span class="na">getInstance</span><span class="p">(</span><span class="s">"TLS"</span><span class="p">);</span>
+<span class="n">sslContext</span><span class="p">.</span><span class="na">init</span><span class="p">(</span><span class="kc">null</span><span class="p">,</span><span class="w"> </span><span class="n">tmf</span><span class="p">.</span><span class="na">getTrustManagers</span><span class="p">(),</span><span class="w"> </span><span class="kc">null</span><span class="p">);</span>
+<span class="k">this</span><span class="p">.</span><span class="na">httpClient</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">HttpClient</span><span class="p">.</span><span class="na">newBuilder</span><span class="p">()</span>
+<span class="w">    </span><span class="p">.</span><span class="na">sslParameters</span><span class="p">(</span><span class="n">sslParams</span><span class="p">)</span>
+<span class="w">    </span><span class="p">.</span><span class="na">sslContext</span><span class="p">(</span><span class="n">sslContext</span><span class="p">)</span>
+<span class="w">    </span><span class="p">.</span><span class="na">build</span><span class="p">();</span>
+</code></pre>
+<h3 id="7-4-3-token-revocation">7.4.3 Token revocation</h3>
+<ul>
+<li>Under RFC 7009, <strong>only the client a token was issued to</strong> may revoke it: a <code>POST</code> of <code>token=...</code> with its client credentials, returning only a status code
+<ul>
+<li>The API cannot revoke on a client's behalf.</li>
+</ul>
+</li>
+</ul>
+<h3 id="7-4-4-jwt-access-tokens">7.4.4 JWT access tokens</h3>
+<p><img src="/book-digest/api-security-in-action/img/asia-07-validate.svg" alt="Validating tokens" loading="lazy" /></p>
+<ul>
+<li>JWT access tokens avoid a network call per request
+<ul>
+<li>a standard was still a draft (<a href="http://mng.bz/5pW4" target="_blank" rel="noopener noreferrer">http://mng.bz/5pW4</a>). With HMAC, every verifier could also <strong>mint</strong> tokens, which is risky across trust boundaries.</li>
+</ul>
+</li>
+<li><strong>Public-key signatures</strong>
+<ul>
+<li>fix this: the AS signs with its <strong>private key</strong> and APIs verify with the <strong>public key</strong></li>
+<li>This applies <strong>POLA</strong>, since APIs can only verify</li>
+<li>The cost is complexity and speed: signatures run 10 to 100 times slower than HMAC.</li>
+</ul>
+</li>
+<li>Distributing keys through Java keystores is clumsy:
+<ul>
+<li>keystores need certificates, not raw keys;</li>
+<li>every rotation needs two manual updates;</li>
+<li>an <code>x5c</code> certificate chain adds kilobytes to each token.</li>
+</ul>
+</li>
+<li>Instead, the AS publishes a <strong>JWK Set</strong> (<code>{&quot;keys&quot;: [...]}</code>) over HTTPS, often advertised as <code>jwks_uri</code> in discovery. Nimbus's <code>RemoteJWKSet</code> fetches and refreshes it.</li>
+<li>Validation steps:
+<ol>
+<li>Fix the <strong>expected algorithm</strong> in a <code>JWSVerificationKeySelector</code>.</li>
+<li><code>process()</code> the token, which checks the signature and <code>exp</code>.</li>
+<li>Check <strong><code>iss</code></strong> and <strong><code>aud</code></strong>; audience conventions vary by AS, and a proposal lets clients name target resources (<a href="http://mng.bz/6ANG" target="_blank" rel="noopener noreferrer">http://mng.bz/6ANG</a>).</li>
+<li>Read <code>scope</code>, which may be a string, an array, or <code>scp</code> / <code>scopes</code>.</li>
+</ol>
+</li>
+</ul>
+<table>
+<thead>
+<tr>
+<th>JWS alg</th>
+<th>Hash</th>
+<th>Signature</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>RS256/384/512</td>
+<td>SHA-2</td>
+<td>RSA, PKCS#1 v1.5 padding</td>
+</tr>
+<tr>
+<td>PS256/384/512</td>
+<td>SHA-2</td>
+<td>RSA, PSS padding (preferred over v1.5)</td>
+</tr>
+<tr>
+<td>ES256/384/512</td>
+<td>SHA-2</td>
+<td>ECDSA on P-256 / P-384 / P-521</td>
+</tr>
+<tr>
+<td>EdDSA</td>
+<td>SHA-512 / SHAKE256</td>
+<td>Ed25519 or Ed448 (RFC 8037)</td>
+</tr>
+</tbody>
+</table>
+<ul>
+<li>Madden's ranking:
+<ul>
+<li><strong>EdDSA</strong> is best: fast, compact and resistant to side channels, though less widely supported.</li>
+<li><strong>ECDSA</strong>
+<ul>
+<li>needs a <strong>unique random nonce per signature</strong></li>
+<li>Repeats or bias leak the private key, which was used to hack the PS3 and steal Bitcoin from Android wallets</li>
+<li>Deterministic ECDSA (RFC 6979) or EdDSA avoids this.</li>
+</ul>
+</li>
+<li><strong>RSA</strong> is slow to sign and large, but fast to verify. A 3072-bit RSA key roughly equals a 256-bit EC key or a 128-bit HMAC key.</li>
+</ul>
+</li>
+</ul>
+<h3 id="7-4-5-encrypted-jwt-access-tokens">7.4.5 Encrypted JWT access tokens</h3>
+<ul>
+<li>Encrypt tokens to hide attributes, such as the user's email address, from clients
+<ul>
+<li>JOSE public-key encryption is <strong>not authenticated</strong>, so <strong>sign, then encrypt</strong> (a nested JOSE structure) with <strong>separate keys</strong></li>
+<li>The result is larger and needs two slow operations; Madden's proposal to fix this was still a draft.</li>
+</ul>
+</li>
+</ul>
+<table>
+<thead>
+<tr>
+<th>JWE alg</th>
+<th>Comment</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>RSA1_5</code></td>
+<td><strong>Insecure</strong> (PKCS#1 v1.5 padding); do not use</td>
+</tr>
+<tr>
+<td><code>RSA-OAEP</code>, <code>RSA-OAEP-256</code></td>
+<td>Secure (prefer SHA-256), but slow decryption and large output</td>
+</tr>
+<tr>
+<td><code>ECDH-ES</code> (+<code>A128KW</code>/<code>A192KW</code>/<code>A256KW</code>)</td>
+<td>ECIES; secure and fast, best with X25519/X448; <code>epk</code> header can be bulky</td>
+</tr>
+</tbody>
+</table>
+<h3 id="7-4-6-letting-the-as-decrypt-the-tokens">7.4.6 Letting the AS decrypt the tokens</h3>
+<ul>
+<li>Alternatively, the AS encrypts tokens symmetrically and APIs <strong>introspect</strong> them
+<ul>
+<li>No database lookup is needed, so the AS scales horizontally, and the token format stays <strong>encapsulated</strong> at the AS so it can change later.</li>
+</ul>
+</li>
+</ul>
+<h2 id="7-5-single-sign-on">7.5 Single sign-on</h2>
+<ul>
+<li>The AS keeps a browser session, so a second client (even another vendor's mobile app using the system browser) skips login, and remembered consent can skip the consent screen
+<ul>
+<li>That is <strong>SSO</strong> through OAuth</li>
+<li>Logout revokes access and refresh tokens.</li>
+</ul>
+</li>
+<li><strong>Use separate access tokens per API</strong>: one token for everything raises the damage if it is stolen.</li>
+</ul>
+<h2 id="7-6-openid-connect">7.6 OpenID Connect</h2>
+<p><img src="/book-digest/api-security-in-action/img/asia-07-oidc.svg" alt="OpenID Connect" loading="lazy" /></p>
+<ul>
+<li><strong>OIDC</strong> (<a href="https://openid.net/developers/specs/" target="_blank" rel="noopener noreferrer">https://openid.net/developers/specs/</a>) adds three things to OAuth2:
+<ul>
+<li>identity claims from a <strong>UserInfo</strong> endpoint;</li>
+<li><strong>positive authentication</strong>, which OAuth2 never promised, including requiring a fresh login or 2FA;</li>
+<li><strong>session management and single logout</strong>.</li>
+</ul>
+</li>
+<li>The AS and RS merge into an <strong>OpenID Provider (OP)</strong>, and the client becomes a <strong>Relying Party (RP)</strong>. &quot;Log in with Google&quot; uses OIDC.</li>
+</ul>
+<h3 id="7-6-1-id-tokens">7.6.1 ID tokens</h3>
+<ul>
+<li>Learning who the user is through plain OAuth2 takes three round trips: code, token, then UserInfo
+<ul>
+<li>An <strong>ID token</strong>, a signed and optionally encrypted JWT, can come back from the token endpoint, or from <code>/authorize</code> in implicit or hybrid flows.</li>
+</ul>
+</li>
+<li>Validate it as a JWT, using the algorithms registered with the OP, check <code>exp</code>, <code>iss</code> and <code>aud</code>, then check the OIDC claims:</li>
+</ul>
+<table>
+<thead>
+<tr>
+<th>Claim</th>
+<th>Purpose</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>azp</code></td>
+<td>The client it was issued to; verify when several audiences exist</td>
+</tr>
+<tr>
+<td><code>auth_time</code></td>
+<td>When the user authenticated</td>
+</tr>
+<tr>
+<td><code>nonce</code></td>
+<td>The client's random value echoed back, against replay</td>
+</tr>
+<tr>
+<td><code>acr</code></td>
+<td>Overall assurance level of the authentication</td>
+</tr>
+<tr>
+<td><code>amr</code></td>
+<td>Methods used, such as <code>[&quot;password&quot;, &quot;otp&quot;]</code></td>
+</tr>
+</tbody>
+</table>
+<ul>
+<li>Clients can request authentication properties:
+<ul>
+<li><code>max_age</code> (the book's text says <code>max_time</code>) for how recently the user must have logged in;</li>
+<li><code>acr_values</code> for the assurance level;</li>
+<li><code>prompt=login</code> to force a fresh login;</li>
+<li><code>prompt=none</code> to check silently.</li>
+</ul>
+</li>
+<li>Users can edit these URL parameters, so <strong>check the claims</strong> in the ID token rather than trusting the request.</li>
+</ul>
+<h3 id="7-6-2-hardening-oidc">7.6.2 Hardening OIDC</h3>
+<ul>
+<li>ID tokens in redirect URLs can <strong>leak</strong> personal data and be <strong>replayed</strong>, because a signature does not tie a token to a particular request
+<ul>
+<li>The best defence is auth code + PKCE, so ID tokens come only from the token endpoint.</li>
+</ul>
+</li>
+<li>For hybrid flows, three extra protections:
+<ul>
+<li>a random <strong><code>nonce</code></strong> (it can reuse the <code>state</code> value);</li>
+<li><strong>encrypted ID tokens</strong>, which still need a nonce against replay;</li>
+<li><strong><code>c_hash</code></strong> and <strong><code>at_hash</code></strong>, which bind the code and access token.</li>
+</ul>
+</li>
+<li>These add cryptographic work for the client that the code flow leaves to the OP.</li>
+</ul>
+<h3 id="7-6-3-passing-an-id-token-to-an-api">7.6.3 Passing an ID token to an API</h3>
+<ul>
+<li>First-party UIs can use an ID token as a stateless session, but it <strong>must not replace access tokens</strong> for third parties:
+<ul>
+<li>It is <strong>unscoped</strong>: the user consented only to sharing identity.</li>
+<li>Its audience is the <strong>client</strong>, not the API. If Google accepted ID tokens, every &quot;log in with Google&quot; site could replay them against Google's APIs.</li>
+<li>It leaks through URLs in implicit or hybrid flows.</li>
+</ul>
+</li>
+<li>Madden's analogy: <strong>ID tokens are like usernames; access tokens are like passwords.</strong></li>
+<li>An API needing proof of fresh, strong login (a payments API, for example) may accept an ID token <strong>alongside</strong> the access token, in an <code>X-ID-Token</code> header. It must check four things:
+<ul>
+<li>the signature and issuer;</li>
+<li>its own id in <code>aud</code>;</li>
+<li><code>azp</code> equals the caller's <code>client_id</code>;</li>
+<li><code>sub</code> equals the access token's subject.</li>
+</ul>
+</li>
+</ul>
+<details class="callout c-note"><summary>Pop quiz answers (from the chapter)</summary><div class="callout-body">
+<ul>
+<li>Typical differences: permissions are set <strong>centrally</strong> while scopes are for <strong>delegation</strong>; scopes restrict operations while permissions also restrict <strong>objects</strong>. Which is finer-grained varies.</li>
+<li>Discouraged grants: <strong>implicit</strong> (token theft) and <strong>ROPC</strong> (the client learns the password).</li>
+<li>A mobile app is a <strong>public client</strong>.</li>
+<li>Prefer <strong>claimed HTTPS</strong> redirect URIs.</li>
+<li>Always use PKCE with the code grant? <strong>True</strong>.</li>
+<li>Validity check: the <strong>introspection endpoint</strong>.</li>
+<li>Who may revoke through the standard endpoint: <strong>only the client</strong> the token was issued to.</li>
+<li>A signature is validated with the <strong>public key</strong>.</li>
+</ul>
+</div></details>
+<h2 id="summary-points">Summary points</h2>
+<ul>
+<li>Scopes let users delegate limited access; OAuth2 standardises registration, consent and tokens.</li>
+<li>Use the auth code grant with PKCE everywhere; validate with introspection or signed JWTs, and refresh to keep tokens short-lived.</li>
+<li>OIDC handles authentication; use ID tokens for identity, never for access control.</li>
+</ul>
+<details class="callout c-note"><summary>Terms to carry forward</summary><div class="callout-body">
+<ul>
+<li><strong>Scope / scoped token</strong>: labels limiting what a token can do.</li>
+<li><strong>MAC / DAC</strong>: central versus owner-delegated access control.</li>
+<li><strong>AS, RO, client, RS; public versus confidential client</strong>: the OAuth2 roles and client kinds.</li>
+<li><strong>Authorization code grant, PKCE, state</strong>: the recommended flow and its protections.</li>
+<li><strong>Open redirect</strong>: a server tricked into redirecting to an attacker's URL.</li>
+<li><strong>Refresh token</strong>: a long-lived token for getting new access tokens.</li>
+<li><strong>Introspection / revocation endpoints</strong>: RFC 7662 and RFC 7009.</li>
+<li><strong>JWK Set</strong>: an AS's published public keys.</li>
+<li><strong>Forward secrecy / cipher suite</strong>: TLS terms.</li>
+<li><strong>OIDC: OP, RP, ID token, nonce, azp, acr, amr</strong>: the identity layer.</li>
+</ul>
+</div></details>
+<h2 id="q-a">Q&amp;A</h2>
+<h2 id="source">Source</h2>
+<ul>
+<li>Neil Madden, <em>API Security in Action</em> (Manning, 2021), chapter 7. O'Reilly: <a href="https://learning.oreilly.com/library/view/api-security-in/9781617296024/" target="_blank" rel="noopener noreferrer">https://learning.oreilly.com/library/view/api-security-in/9781617296024/</a></li>
+<li>Richer and Sanso, <em>OAuth2 in Action</em>: <a href="https://www.manning.com/books/oauth-2-in-action" target="_blank" rel="noopener noreferrer">https://www.manning.com/books/oauth-2-in-action</a> ; Lauret, <em>The Design of Web APIs</em>: <a href="https://www.manning.com/books/the-design-of-web-apis" target="_blank" rel="noopener noreferrer">https://www.manning.com/books/the-design-of-web-apis</a></li>
+<li>RFC 7591 (dynamic registration):
+<ul>
+<li><a href="https://tools.ietf.org/html/rfc7591" target="_blank" rel="noopener noreferrer">https://tools.ietf.org/html/rfc7591</a></li>
+<li>RFC 8414 (discovery): <a href="https://tools.ietf.org/html/rfc8414" target="_blank" rel="noopener noreferrer">https://tools.ietf.org/html/rfc8414</a></li>
+<li>RFC 8252 (native apps): <a href="https://tools.ietf.org/html/rfc8252" target="_blank" rel="noopener noreferrer">https://tools.ietf.org/html/rfc8252</a></li>
+<li>RFC 7636 (PKCE): <a href="https://tools.ietf.org/html/rfc7636" target="_blank" rel="noopener noreferrer">https://tools.ietf.org/html/rfc7636</a></li>
+<li>RFC 7662 (introspection): <a href="https://tools.ietf.org/html/rfc7662" target="_blank" rel="noopener noreferrer">https://tools.ietf.org/html/rfc7662</a></li>
+<li>RFC 7009 (revocation): <a href="https://tools.ietf.org/html/rfc7009" target="_blank" rel="noopener noreferrer">https://tools.ietf.org/html/rfc7009</a></li>
+<li>RFC 7517 (JWK): <a href="https://tools.ietf.org/html/rfc7517" target="_blank" rel="noopener noreferrer">https://tools.ietf.org/html/rfc7517</a></li>
+<li>RFC 8037 (EdDSA, X25519): <a href="https://tools.ietf.org/html/rfc8037" target="_blank" rel="noopener noreferrer">https://tools.ietf.org/html/rfc8037</a></li>
+<li>RFC 6979 (deterministic ECDSA): <a href="https://tools.ietf.org/html/rfc6979" target="_blank" rel="noopener noreferrer">https://tools.ietf.org/html/rfc6979</a></li>
+</ul>
+</li>
+<li>OAuth Security BCP:
+<ul>
+<li><a href="https://tools.ietf.org/html/draft-ietf-oauth-security-topics" target="_blank" rel="noopener noreferrer">https://tools.ietf.org/html/draft-ietf-oauth-security-topics</a></li>
+<li>grant types: <a href="https://oauth.net/2/grant-types/" target="_blank" rel="noopener noreferrer">https://oauth.net/2/grant-types/</a></li>
+<li>JWT access token draft: <a href="http://mng.bz/5pW4" target="_blank" rel="noopener noreferrer">http://mng.bz/5pW4</a></li>
+<li>resource indicators: <a href="http://mng.bz/6ANG" target="_blank" rel="noopener noreferrer">http://mng.bz/6ANG</a></li>
+<li>public-key AE proposal: <a href="http://mng.bz/oRGN" target="_blank" rel="noopener noreferrer">http://mng.bz/oRGN</a></li>
+</ul>
+</li>
+<li>Android App Links: <a href="https://developer.android.com/training/app-links/" target="_blank" rel="noopener noreferrer">https://developer.android.com/training/app-links/</a> ; iOS Universal Links: <a href="https://developer.apple.com/ios/universal-links/" target="_blank" rel="noopener noreferrer">https://developer.apple.com/ios/universal-links/</a> ; Google Fitness scopes: <a href="http://mng.bz/EEDJ" target="_blank" rel="noopener noreferrer">http://mng.bz/EEDJ</a></li>
+<li>Mozilla TLS guidance:
+<ul>
+<li><a href="https://wiki.mozilla.org/Security/Server_Side_TLS" target="_blank" rel="noopener noreferrer">https://wiki.mozilla.org/Security/Server_Side_TLS</a></li>
+<li>SELinux: <a href="https://selinuxproject.org/page/Main_Page" target="_blank" rel="noopener noreferrer">https://selinuxproject.org/page/Main_Page</a></li>
+<li>AppArmor: <a href="https://apparmor.net/" target="_blank" rel="noopener noreferrer">https://apparmor.net/</a></li>
+<li>OIDC specs: <a href="https://openid.net/developers/specs/" target="_blank" rel="noopener noreferrer">https://openid.net/developers/specs/</a></li>
+</ul>
+</li>
+<li>Diagrams redrawn from figures 7.2, 7.5, 7.7, 7.8 and 7.11.</li>
+</ul>
+<h2 id="related">Related</h2>
+<ul>
+<li><a href="/book-digest/portswigger-web-security-academy/psw-15-oauth/">PortSwigger 15: OAuth 2.0 Authentication Vulnerabilities</a></li>
+<li><a href="/book-digest/api-security-in-action/asia-06-self-contained-tokens-and-jwts/">API Security in Action 6: Self-contained tokens and JWTs</a></li>
+<li><a href="/book-digest/api-security-in-action/asia-08-identity-based-access-control/">API Security in Action 8: Identity-based access control</a></li>
+</ul>
+<nav class="pager"><a href="/book-digest/api-security-in-action/asia-06-self-contained-tokens-and-jwts/">&larr; API Security in Action 6: Self-contained tokens and JWTs</a><a href="/book-digest/api-security-in-action/">Contents</a><a href="/book-digest/api-security-in-action/asia-08-identity-based-access-control/">API Security in Action 8: Identity-based access control &rarr;</a></nav></main>
+<style>
+main img{cursor:zoom-in}
+#zb{position:fixed;inset:0;background:rgba(0,0,0,.92);z-index:9999;display:none;touch-action:none;overflow:hidden}
+#zb img{position:absolute;left:0;top:0;transform-origin:0 0;max-width:none;background:#fff;border-radius:6px;user-select:none;-webkit-user-drag:none;cursor:grab}
+#zx{position:fixed;top:10px;right:12px;z-index:10000;display:none;font:600 15px system-ui;color:#fff;background:rgba(255,255,255,.18);border:0;border-radius:20px;padding:8px 14px}
+</style>
+<div id="zb"></div><button id="zx" aria-label="Close">Close</button>
+<script>
+(function(){
+var zb=document.getElementById('zb'),zx=document.getElementById('zx'),im=null,s=1,x=0,y=0,mn=1,P={},d0=0,s0=1,last=0,moved=false;
+function ap(){im.style.transform='translate('+x+'px,'+y+'px) scale('+s+')';}
+function fit(){var W=zb.clientWidth,H=zb.clientHeight,w=im.naturalWidth||W,h=im.naturalHeight||H;mn=Math.min(W/w,H/h,1);im.style.width=w+'px';im.style.height=h+'px';s=mn;x=(W-w*s)/2;y=(H-h*s)/2;ap();}
+function clamp(){var W=zb.clientWidth,H=zb.clientHeight,w=im.naturalWidth*s,h=im.naturalHeight*s;x=w<=W?(W-w)/2:Math.min(0,Math.max(W-w,x));y=h<=H?(H-h)/2:Math.min(0,Math.max(H-h,y));}
+function zoomAt(cx,cy,ns){ns=Math.max(mn,Math.min(ns,mn*8));x=cx-(cx-x)*ns/s;y=cy-(cy-y)*ns/s;s=ns;clamp();ap();}
+function open(src,alt){im=new Image();im.alt=alt||'';im.draggable=false;zb.innerHTML='';zb.appendChild(im);zb.style.display='block';zx.style.display='block';document.body.style.overflow='hidden';im.onload=fit;im.src=src;if(im.complete&&im.naturalWidth)fit();}
+function close(){zb.style.display='none';zx.style.display='none';zb.innerHTML='';document.body.style.overflow='';P={};}
+document.addEventListener('click',function(e){var t=e.target;if(t.tagName==='IMG'&&t.closest('main')&&zb.style.display!=='block'){e.preventDefault();open(t.currentSrc||t.src,t.alt);}});
+zx.addEventListener('click',close);
+document.addEventListener('keydown',function(e){if(e.key==='Escape')close();});
+zb.addEventListener('wheel',function(e){e.preventDefault();zoomAt(e.clientX,e.clientY,s*(e.deltaY<0?1.15:1/1.15));},{passive:false});
+zb.addEventListener('pointerdown',function(e){zb.setPointerCapture(e.pointerId);P[e.pointerId]={x:e.clientX,y:e.clientY};moved=false;var k=Object.keys(P);if(k.length===2){var a=P[k[0]],b=P[k[1]];d0=Math.hypot(a.x-b.x,a.y-b.y);s0=s;}});
+zb.addEventListener('pointermove',function(e){if(!P[e.pointerId])return;var k=Object.keys(P),o=P[e.pointerId];if(k.length===1){x+=e.clientX-o.x;y+=e.clientY-o.y;if(Math.abs(e.clientX-o.x)+Math.abs(e.clientY-o.y)>2)moved=true;P[e.pointerId]={x:e.clientX,y:e.clientY};clamp();ap();}else if(k.length===2){P[e.pointerId]={x:e.clientX,y:e.clientY};var a=P[k[0]],b=P[k[1]];moved=true;zoomAt((a.x+b.x)/2,(a.y+b.y)/2,s0*Math.hypot(a.x-b.x,a.y-b.y)/d0);}});
+function up(e){if(!P[e.pointerId])return;var wasOne=Object.keys(P).length===1;delete P[e.pointerId];if(wasOne&&!moved){var n=Date.now();if(n-last<300){zoomAt(e.clientX,e.clientY,s>mn*1.5?mn:mn*3);last=0;}else last=n;}}
+zb.addEventListener('pointerup',up);zb.addEventListener('pointercancel',function(e){delete P[e.pointerId];});
+})();
+</script>
+<script>
+(function(){var d=document.documentElement,b=document.getElementById('th');if(!b)return;
+var mq=window.matchMedia?matchMedia('(prefers-color-scheme: dark)'):null;
+function cur(){return d.getAttribute('data-theme')||(mq&&mq.matches?'dark':'light');}
+function lab(){b.textContent=cur()==='dark'?'Light':'Dark';}
+b.addEventListener('click',function(){var n=cur()==='dark'?'light':'dark';d.setAttribute('data-theme',n);try{localStorage.setItem('theme',n);}catch(e){}lab();});
+if(mq&&mq.addEventListener)mq.addEventListener('change',lab);lab();})();
+</script>
+<script>
+(function(){
+var h=document.documentElement;
+if(!/(^|\s)k(\s|$)/.test(h.className))return;
+try{
+var main=document.querySelector('main');if(!main)return;
+var G=32,W=0,PH=0,pg=0,np=1,fs=1.25,KEY='kpg:'+location.pathname,tm=null;
+function ls(k,v){try{if(v===undefined)return localStorage.getItem(k);localStorage.setItem(k,v);}catch(e){}return null;}
+var s0=parseFloat(ls('kfs'));if(s0>0.8&&s0<2.6)fs=s0;
+var kpn=main.querySelector('#kpn'),dP=kpn?kpn.getAttribute('data-prev'):'',dN=kpn?kpn.getAttribute('data-next'):'',lP=kpn?kpn.getAttribute('data-pl'):'',lN=kpn?kpn.getAttribute('data-nl'):'';
+var kp=document.createElement('div');kp.id='kp';
+while(main.firstChild)kp.appendChild(main.firstChild);
+main.appendChild(kp);
+var f=document.createElement('div');f.id='kf';
+// One bar at the top, so the whole screen below it is for reading: the site's own links (Index, Contents) first, then the page controls
+var nav='',tl=document.querySelectorAll('.top a.btn');
+for(var t=0;t<tl.length;t++){if(tl[t].id==='kt'||tl[t].getAttribute('aria-label'))continue;nav+='<a href="'+tl[t].getAttribute('href')+'">'+(tl[t].textContent||'').replace(/^\s*\u2630\s*/,'')+'</a>';}
+f.innerHTML=nav+'<button id="kfm" type="button">A&minus;</button><button id="kfp" type="button">A+</button><button id="kpv" type="button">&lsaquo; Back</button><span id="kn">1 / 1</span><button id="knx" type="button">Next &rsaquo;</button><a href="?kindle=0">Exit</a>';
+main.parentNode.insertBefore(f,main);
+h.className+=' kp';
+var kn=document.getElementById('kn'),bp=document.getElementById('kpv'),bn=document.getElementById('knx');
+function lay(keep){
+  var fr=np>1?pg/(np-1):0;
+  document.body.style.height=window.innerHeight+'px';
+  document.body.style.fontSize=fs+'em';
+  var cs=getComputedStyle(main);
+  W=Math.floor(main.clientWidth-parseFloat(cs.paddingLeft)-parseFloat(cs.paddingRight));
+  PH=Math.floor(main.clientHeight-parseFloat(cs.paddingTop)-parseFloat(cs.paddingBottom));
+  if(W<100||PH<100)return;
+  kp.style.width=W+'px';kp.style.height=PH+'px';
+  kp.style.webkitColumnWidth=W+'px';kp.style.columnWidth=W+'px';
+  kp.style.webkitColumnGap=G+'px';kp.style.columnGap=G+'px';
+  var im=kp.getElementsByTagName('img');
+  for(var i=0;i<im.length;i++)im[i].style.maxHeight=(PH-12)+'px';
+  var r0=kp.getBoundingClientRect().left,le=kp.lastElementChild,rt=le?le.getBoundingClientRect().right-r0:0;
+  var w=Math.max(kp.scrollWidth,rt);
+  np=Math.max(1,Math.ceil((w+G-4)/(W+G)));
+  pg=keep===false?pg:Math.round(fr*(np-1));
+  pg=Math.max(0,Math.min(np-1,pg));
+}
+function show(){
+  var tx='translateX('+(-pg*(W+G))+'px)';
+  kp.style.webkitTransform=tx;kp.style.transform=tx;
+  kn.textContent=(pg+1)+' / '+np;
+  bp.disabled=pg<=0&&!dP;bn.disabled=pg>=np-1&&!dN;
+  bp.innerHTML=(pg<=0&&dP)?'&lsaquo; Previous '+lP:'&lsaquo; Back';
+  bn.innerHTML=(pg>=np-1&&dN)?'Next '+lN+' &rsaquo;':'Next &rsaquo;';
+  main.scrollLeft=0;main.scrollTop=0;window.scrollTo(0,0);
+  ls(KEY,np>1?String(pg/(np-1)):'0');
+}
+function go(n){pg=Math.max(0,Math.min(np-1,n));show();}
+// At the last page Next goes on to the next chapter (or the next book); at the first page Back goes to the end of the previous one
+function leave(href,toEnd){try{var u=document.createElement('a');u.href=href;ls('kpg:'+u.pathname,toEnd?'1':'0');}catch(e){}location.href=href;}
+function nextP(){if(pg<np-1)go(pg+1);else if(dN)leave(dN,false);}
+function prevP(){if(pg>0)go(pg-1);else if(dP)leave(dP,true);}
+function sched(){clearTimeout(tm);tm=setTimeout(function(){lay(true);show();},60);}
+function toId(id){
+  var el=id&&document.getElementById(id);if(!el)return false;
+  var d=el.getBoundingClientRect().left-kp.getBoundingClientRect().left;
+  go(Math.floor((d+2)/(W+G)));return true;
+}
+function closest(n,sel){
+  var m=Element.prototype.matches||Element.prototype.webkitMatchesSelector||Element.prototype.msMatchesSelector;
+  while(n&&n.nodeType===1){if(m.call(n,sel))return n;n=n.parentNode;}
+  return null;
+}
+lay(false);
+var hid=location.hash?decodeURIComponent(location.hash.slice(1)):'';
+if(!(hid&&toId(hid))){
+  var sv=parseFloat(ls(KEY));
+  if(sv>=0&&sv<=1)pg=Math.round(sv*(np-1));
+  show();
+}
+document.addEventListener('click',function(e){
+  var n=e.target,a=closest(n,'a[href^="#"]');
+  if(a&&closest(a,'#kp')){e.preventDefault();toId(decodeURIComponent(a.getAttribute('href').slice(1)));return;}
+  if(closest(n,'a,button,summary,input,#kf,#zb,#zx,.top')||n.tagName==='IMG')return;
+  if(e.clientX/window.innerWidth<0.3)prevP();else nextP();
+});
+bp.addEventListener('click',prevP);
+bn.addEventListener('click',nextP);
+document.getElementById('kfm').addEventListener('click',function(){fs=Math.max(0.9,Math.round((fs-0.1)*10)/10);ls('kfs',String(fs));lay(true);show();});
+document.getElementById('kfp').addEventListener('click',function(){fs=Math.min(2.4,Math.round((fs+0.1)*10)/10);ls('kfs',String(fs));lay(true);show();});
+document.addEventListener('keydown',function(e){
+  var k=e.key;
+  if(k==='ArrowRight'||k==='PageDown'||k===' ')nextP();
+  else if(k==='ArrowLeft'||k==='PageUp')prevP();
+});
+main.addEventListener('scroll',function(){main.scrollLeft=0;main.scrollTop=0;});
+window.addEventListener('resize',sched);window.addEventListener('orientationchange',sched);window.addEventListener('load',sched);
+document.addEventListener('toggle',sched,true);
+kp.addEventListener('load',function(e){if(e.target&&e.target.tagName==='IMG')sched();},true);
+}catch(err){h.className=h.className.replace(/(^|\s)kp(\s|$)/,' ');}
+})();
+</script></body></html>

@@ -1,0 +1,907 @@
+<!doctype html>
+<html lang="en-GB"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex,nofollow,noarchive,nosnippet">
+<meta name="referrer" content="no-referrer">
+<title>API Security in Action 12: Securing IoT communications</title>
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/book-digest/style.css">
+<script>
+(function(){var d=document.documentElement,q=location.search,m=null;
+try{var th=localStorage.getItem('theme');if(th=='dark'||th=='light')d.setAttribute('data-theme',th);}catch(e){}
+try{if(/[?&]kindle=1/.test(q)){localStorage.setItem('kmode','1');document.cookie='kmode=1;path=/book-digest;max-age=31536000';}
+else if(/[?&]kindle=0/.test(q)){localStorage.setItem('kmode','0');document.cookie='kmode=0;path=/book-digest;max-age=31536000';}}catch(e){}
+try{m=localStorage.getItem('kmode');}catch(e){}
+if(m===null){var c=document.cookie.match(/(?:^|; )kmode=(\d)/);if(c)m=c[1];}
+if(/[?&]kindle=1/.test(q))m='1';else if(/[?&]kindle=0/.test(q))m='0';
+if(m==='1'||(m!=='0'&&/Kindle|Silk|KF[A-Z]{2,}|Kobo/i.test(navigator.userAgent))){d.className+=' k';d.setAttribute('data-theme','light');}})();
+</script></head><body>
+<div class="top"><a class="btn" href="/book-digest/">&#9776; Index</a><a class="btn" href="/book-digest/api-security-in-action/">Contents</a><span class="ttl">Api Security In Action</span><span class="sp"></span><a class="btn" href="/book-digest/api-security-in-action/asia-11-securing-service-to-service-apis/" aria-label="Previous">&lsaquo; Prev</a><a class="btn" href="/book-digest/api-security-in-action/asia-13-securing-iot-apis/" aria-label="Next">Next &rsaquo;</a><button class="btn" id="th" type="button" title="Switch between light and dark theme">Dark</button><a class="btn" id="kt" href="?kindle=1" title="Page-turning view for e-readers">Kindle</a></div>
+<main>
+<div id="kpn" hidden data-prev="/book-digest/api-security-in-action/asia-11-securing-service-to-service-apis/" data-pl="chapter" data-next="/book-digest/api-security-in-action/asia-13-securing-iot-apis/" data-nl="chapter"></div><h1 id="api-security-in-action-12-securing-iot-communications">API Security in Action 12: Securing IoT communications</h1>
+<p>Source: Neil Madden, <em>API Security in Action</em> (Manning, 2021), chapter 12. Previous: <a href="/book-digest/api-security-in-action/asia-11-securing-service-to-service-apis/">API Security in Action 11: Securing service-to-service APIs</a>. Next: <a href="/book-digest/api-security-in-action/asia-13-securing-iot-apis/">API Security in Action 13: Securing IoT APIs</a>.</p>
+<div class="callout c-abstract"><div class="callout-title">Takeaways</div><div class="callout-body">
+<ul>
+<li>IoT devices are often <strong>constrained</strong> (kilobytes of memory, batteries, 8- or 32-bit CPUs), sit in <strong>physically exposed</strong> places and talk through <strong>gateways and several protocols</strong>. Web-style TLS does not drop in unchanged.</li>
+<li><strong>DTLS</strong> secures UDP protocols such as CoAP. Prefer <strong>ChaCha20-Poly1305</strong> or <strong>AES-CCM</strong> suites; AES-GCM risks <strong>nonce reuse</strong>.</li>
+<li><strong>Pre-shared keys</strong> remove certificates and signatures entirely. Raw PSK suites lack forward secrecy; <strong>PSK plus (EC)DHE</strong> restores it.</li>
+<li>Multi-hop paths need <strong>end-to-end</strong> message security as well as transport security:
+<ul>
+<li><strong>COSE</strong> with HKDF-derived per-message keys;</li>
+<li>simpler <strong>NaCl</strong> boxes;</li>
+<li><strong>SIV-AES</strong>, misuse-resistant when nonces cannot be trusted.</li>
+</ul>
+</li>
+<li>Distribute keys by factory provisioning, key derivation or key servers. <strong>Ratcheting</strong> gives forward secrecy; <strong>post-compromise security</strong> needs fresh key material or secure hardware.</li>
+</ul>
+</div></div>
+<h2 id="introduction">Introduction</h2>
+<ul>
+<li>Servers live behind locked doors, and API clients used to be office PCs
+<ul>
+<li>Laptops, then smartphones, moved clients out, and IoT puts devices in <strong>remote industrial and agricultural sites with little physical protection</strong>.</li>
+</ul>
+</li>
+<li>Devices stream sensor data to cloud messaging APIs and expose APIs for physical actions, such as adjusting water-treatment machinery or switching off the lights. This chapter covers their communications
+<ul>
+<li>chapter 13 covers the APIs on the devices themselves.</li>
+</ul>
+</li>
+<li>The <strong>internet of things (IoT)</strong> connects devices to the internet for easier management and communication. <strong>Consumer IoT</strong> is home devices, such as Madden's example of a fridge that reorders beer
+<ul>
+<li><strong>industrial IoT (IIoT)</strong> is the same in industry.</li>
+</ul>
+</li>
+</ul>
+<h2 id="12-1-transport-layer-security">12.1 Transport layer security</h2>
+<p><img src="/book-digest/api-security-in-action/img/asia-12-e2e.svg" alt="Hop-by-hop versus end-to-end" loading="lazy" /></p>
+<ul>
+<li>Ordinary APIs get near end-to-end TLS. IoT breaks this in four ways:
+<ul>
+<li><strong>Constrained</strong> devices struggle with TLS's public-key cryptography.</li>
+<li>Compact <strong>binary</strong> formats run over <strong>UDP</strong>, not TCP and HTTP.</li>
+<li>Messages hop across protocols: BLE or Zigbee to a <strong>gateway</strong>, then MQTT, XMPP or HTTP. A gateway must decrypt to translate (fig 12.1).</li>
+<li>Some algorithms are hard to implement <strong>securely on small hardware</strong>, especially against <strong>physical</strong> attackers.</li>
+</ul>
+</li>
+<li>A <strong>constrained device</strong> has much less CPU, memory, connectivity or energy than a server: memory measured in <strong>kilobytes</strong>, not gigabytes
+<ul>
+<li>RFC 7228 (<a href="https://tools.ietf.org/html/rfc7228" target="_blank" rel="noopener noreferrer">https://tools.ietf.org/html/rfc7228</a>) classifies the constraints.</li>
+</ul>
+</li>
+<li>TLS libraries built for IoT include mbedTLS (<a href="https://tls.mbed.org" target="_blank" rel="noopener noreferrer">https://tls.mbed.org</a>), WolfSSL (<a href="https://www.wolfssl.com" target="_blank" rel="noopener noreferrer">https://www.wolfssl.com</a>) and BearSSL (<a href="https://bearssl.org" target="_blank" rel="noopener noreferrer">https://bearssl.org</a>).</li>
+</ul>
+<h3 id="12-1-1-datagram-tls">12.1.1 Datagram TLS</h3>
+<ul>
+<li>TCP is a poor fit for constrained devices:
+<ul>
+<li>its implementation is <strong>large</strong>;</li>
+<li>it <strong>buffers</strong> data until acknowledged, though retransmitting stale sensor readings is pointless;</li>
+<li>its header is at least 16 bytes by the book's count;</li>
+<li>it has <strong>no multicast</strong>;</li>
+<li><strong>sleeping</strong> devices drop connections and pay for a new handshake, or burn battery on keep-alives.</li>
+</ul>
+</li>
+<li><strong>UDP</strong> is simple, connectionless and unreliable. <strong>CoAP</strong> is a UDP-based alternative to HTTP for constrained devices.</li>
+<li><strong>DTLS</strong>
+<ul>
+<li>is TLS for UDP</li>
+<li>It gives the same protections, except that packets <strong>may be reordered or replayed without detection</strong></li>
+<li>DTLS 1.2 matches TLS 1.2, and DTLS 1.3 was being finalised</li>
+<li>DTLS secures only <strong>unicast</strong>, not multicast.</li>
+</ul>
+</li>
+<li>From the sidebar on <strong>QUIC</strong> (<a href="https://en.wikipedia.org/wiki/QUIC" target="_blank" rel="noopener noreferrer">https://en.wikipedia.org/wiki/QUIC</a>):
+<ul>
+<li>Google's protocol runs over UDP with TCP-like reliability and congestion control, <strong>built-in TLS 1.3</strong>, and is the basis of <strong>HTTP/3</strong>.</li>
+<li>The book puts its share at about 7% of internet traffic at the time of writing (unverified).</li>
+<li>It was not designed for small code size, but early studies suggest IoT savings: Santa Clara University (<a href="http://mng.bz/X0WG" target="_blank" rel="noopener noreferrer">http://mng.bz/X0WG</a>) and NetApp (<a href="https://eggert.org/papers/2020-ndss-quic-iot.pdf" target="_blank" rel="noopener noreferrer">https://eggert.org/papers/2020-ndss-quic-iot.pdf</a>)
+<ul>
+<li>It was not yet a final standard.</li>
+</ul>
+</li>
+</ul>
+</li>
+<li>Java offers DTLS only through the low-level <strong><code>SSLEngine</code></strong>
+<ul>
+<li>there is no <code>SSLSocket</code> equivalent. Constrained devices are usually programmed in C, but the configuration advice applies to any language.</li>
+</ul>
+</li>
+<li>To build the client context, call <code>SSLContext.getInstance(&quot;DTLS&quot;)</code> (DTLS 1.0 and 1.2 in Java 11), use a <strong>PKIX</strong> <code>TrustManagerFactory</code> loaded with the CA, and call <code>init(null, trustManagers, null)</code>
+<ul>
+<li>Then <code>createEngine(host, port)</code> and <code>setUseClientMode(true)</code>, sizing buffers from <code>getPacketBufferSize()</code> and <code>getApplicationBufferSize()</code>.</li>
+</ul>
+</li>
+<li>Two calls move the data:
+<ul>
+<li><strong><code>wrap(appData, sendBuf)</code></strong> turns application data into DTLS packets;</li>
+<li><strong><code>unwrap(recvBuf, appData)</code></strong> turns received packets into plaintext.</li>
+</ul>
+</li>
+</ul>
+<p><img src="/book-digest/api-security-in-action/img/asia-12-sslengine.svg" alt="SSLEngine handshake states" loading="lazy" /></p>
+<ul>
+<li><code>beginHandshake()</code> returns immediately, and you then <strong>poll</strong> <code>getHandshakeStatus()</code>:</li>
+</ul>
+<table>
+<thead>
+<tr>
+<th>Status</th>
+<th>Action</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>NEED_UNWRAP</code></td>
+<td>Receive a packet if none is waiting, then <code>unwrap()</code></td>
+</tr>
+<tr>
+<td><code>NEED_UNWRAP_AGAIN</code></td>
+<td><code>unwrap()</code> again: several records arrived in one packet</td>
+</tr>
+<tr>
+<td><code>NEED_WRAP</code></td>
+<td><code>wrap()</code> and send the packet</td>
+</tr>
+<tr>
+<td><code>NEED_TASK</code></td>
+<td>Run <code>getDelegatedTask()</code> runnables (expensive crypto), perhaps on a pool</td>
+</tr>
+<tr>
+<td><code>FINISHED</code> / <code>NOT_HANDSHAKING</code></td>
+<td>Done (FINISHED is reported once)</td>
+</tr>
+</tbody>
+</table>
+<ul>
+<li>Each call also returns a result status:
+<ul>
+<li><code>OK</code>: success;</li>
+<li><code>BUFFER_UNDERFLOW</code>: not enough input, so receive another packet;</li>
+<li><code>BUFFER_OVERFLOW</code>: output buffer too small, so resize and retry;</li>
+<li><code>CLOSED</code>: the peer is closing.</li>
+</ul>
+</li>
+<li>The book's <code>DtlsDatagramChannel</code> wrapper (<a href="http://mng.bz/Mo27" target="_blank" rel="noopener noreferrer">http://mng.bz/Mo27</a>) uses a <strong>connected</strong> UDP channel, restricted to one host, so packets from others are silently dropped and the demo server serves one client at a time.</li>
+<li><strong>Shutdown</strong>
+<ul>
+<li>exchanges <strong>close-notify</strong> alerts</li>
+<li>Call <code>closeOutbound()</code>, <code>wrap()</code> and send, receive until <code>isInboundDone()</code>, then <code>closeInbound()</code> and close the channel</li>
+<li>If the peer closes first (<code>CLOSED</code>), reverse the order.</li>
+</ul>
+</li>
+<li>The server uses a <strong>PKIX <code>KeyManagerFactory</code></strong> with its key (<code>mkcert -pkcs12 localhost</code>) and no trust managers. <code>-Djavax.net.debug=all</code> logs the handshake.</li>
+<li>The demo does not handle lost packets. Use <strong>CoAP</strong>, or TLS over TCP, when you need reliability.</li>
+</ul>
+<h3 id="12-1-2-cipher-suites-for-constrained-devices">12.1.2 Cipher suites for constrained devices</h3>
+<ul>
+<li>Mozilla's web guidance (<a href="https://wiki.mozilla.org/Security/Server_Side_TLS" target="_blank" rel="noopener noreferrer">https://wiki.mozilla.org/Security/Server_Side_TLS</a>) is not always right for IoT, for four reasons:
+<ul>
+<li><strong>Code size</strong>: <code>ECDHE-RSA-AES256-SHA384</code> alone needs ECDH, RSA, AES and SHA-384 with HMAC.</li>
+<li><strong>AES-GCM</strong> is fast with Intel hardware acceleration but hard to implement securely in software, and fails catastrophically if misused.</li>
+<li><strong>SHA-384 and SHA-512</strong> suit 64-bit CPUs; 32-bit and 8-bit chips pay a penalty.</li>
+<li><strong>Forward secrecy</strong> needs a signature algorithm <em>and</em> key agreement, which is more code. Thomas Pornin's cost notes are at <a href="https://bearssl.org/support.html" target="_blank" rel="noopener noreferrer">https://bearssl.org/support.html</a>.</li>
+</ul>
+</li>
+<li>From the sidebar on GCM nonce reuse in DTLS:
+<ul>
+<li>TLS 1.2 GCM sent an explicit 8-byte nonce. Some stacks chose it randomly, which is too small to be safe, and they reused nonces.</li>
+<li>TLS 1.3 derives <strong>implicit nonces from the record sequence number</strong> (<a href="https://blog.cloudflare.com/tls-nonce-nse/" target="_blank" rel="noopener noreferrer">https://blog.cloudflare.com/tls-nonce-nse/</a>), so a mistake breaks the protocol at once and is more likely to be caught.</li>
+<li>DTLS must send <strong>explicit sequence numbers</strong> and tolerates duplicates, so reuse bugs are more likely there. Prefer other suites.</li>
+</ul>
+</li>
+<li>Figure 12.4 shows how much code web-style TLS pulls in: key exchanges, signature algorithms and curves, cipher modes, MACs, and X.509 parsing, validation and revocation.</li>
+<li>Older non-forward-secret suites are not the escape route:
+<ul>
+<li><strong>RSA key exchange</strong> uses PKCS#1 v1.5, which is notoriously hard to implement securely.</li>
+<li><strong>Static ECDH</strong>
+<ul>
+<li>is open to <strong>invalid curve attacks</strong>: a public key on a related curve can leak the long-term private key if the library does not validate it</li>
+<li>Ephemeral ECDHE is much harder to exploit because each key is used once.</li>
+</ul>
+</li>
+<li>TLS 1.3 removed both.</li>
+</ul>
+</li>
+<li><strong>Raw public keys</strong>
+<ul>
+<li>(RFC 7250, <a href="https://tools.ietf.org/html/rfc7250" target="_blank" rel="noopener noreferrer">https://tools.ietf.org/html/rfc7250</a>) replace certificates and drop the X.509 code</li>
+<li>The cost is distributing keys manually over a secure channel, for example <strong>at manufacture</strong>.</li>
+</ul>
+</li>
+<li>For the record layer there are two alternatives:
+<ul>
+<li><strong>AES-CCM</strong>
+<ul>
+<li>(Counter with CBC-MAC): CTR encryption plus a CBC-MAC, using only the <strong>AES encryption circuit</strong></li>
+<li>It is smaller than CBC, more robust than GCM and widely adopted in IoT, though Rogaway and Wagner critique it (<a href="https://web.cs.ucdavis.edu/~rogaway/papers/ccm.pdf" target="_blank" rel="noopener noreferrer">https://web.cs.ucdavis.edu/~rogaway/papers/ccm.pdf</a>).</li>
+</ul>
+</li>
+<li><strong>ChaCha20-Poly1305</strong>,
+<ul>
+<li>Daniel Bernstein's stream cipher and MAC: secure in software with little code</li>
+<li>Google adapted it for TLS on mobiles without AES hardware</li>
+<li>It also suffers on nonce reuse, but only the repeated-nonce messages lose authenticity, whereas GCM loses all authenticity after one reuse.</li>
+</ul>
+</li>
+</ul>
+</li>
+<li>Madden's rule: with <strong>hardware AES</strong> (a secure element), choose CCM; otherwise ChaCha20-Poly1305 is easier to get right. Java has ChaCha20 suites from version 12.</li>
+</ul>
+<pre class="hl"><code><span class="c1">// DtlsClient.java (listing 12.7)</span>
+<span class="kd">private</span><span class="w"> </span><span class="kd">static</span><span class="w"> </span><span class="n">SSLParameters</span><span class="w"> </span><span class="nf">sslParameters</span><span class="p">()</span><span class="w"> </span><span class="p">{</span>
+<span class="w">    </span><span class="kd">var</span><span class="w"> </span><span class="n">params</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">DtlsDatagramChannel</span><span class="p">.</span><span class="na">defaultSslParameters</span><span class="p">();</span>
+<span class="w">    </span><span class="n">params</span><span class="p">.</span><span class="na">setCipherSuites</span><span class="p">(</span><span class="k">new</span><span class="w"> </span><span class="n">String</span><span class="o">[]</span><span class="w"> </span><span class="p">{</span>
+<span class="w">        </span><span class="s">"TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256"</span><span class="p">,</span>
+<span class="w">        </span><span class="s">"TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256"</span><span class="p">,</span>
+<span class="w">        </span><span class="s">"TLS_DHE_RSA_WITH_CHACHA20_POLY1305_SHA256"</span><span class="p">,</span>
+<span class="w">        </span><span class="s">"TLS_EMPTY_RENEGOTIATION_INFO_SCSV"</span>
+<span class="w">    </span><span class="p">});</span>
+<span class="w">    </span><span class="k">return</span><span class="w"> </span><span class="n">params</span><span class="p">;</span>
+<span class="p">}</span>
+</code></pre>
+<ul>
+<li>Keep <code>TLS_EMPTY_RENEGOTIATION_INFO_SCSV</code> when you customise the list, to interoperate with older DTLS.</li>
+<li>The book warns that hand-built parameters must set an <strong>endpoint identification algorithm</strong> (<code>&quot;HTTPS&quot;</code>)
+<ul>
+<li>Otherwise Java skips the hostname check and you are open to man-in-the-middle attacks.</li>
+</ul>
+</li>
+<li>Java lacked AES-CCM
+<ul>
+<li>Bouncy Castle (<a href="https://www.bouncycastle.org/java.html" target="_blank" rel="noopener noreferrer">https://www.bouncycastle.org/java.html</a>) supports it through its own API. <code>_CCM</code> suites have <strong>128-bit tags</strong></li>
+<li><code>_CCM_8</code> suites have <strong>64-bit</strong> tags, which are much weaker against forgery. Use those only with other protections, and rate-limit endpoints exposed to tag brute force.</li>
+</ul>
+</li>
+</ul>
+<h2 id="12-2-pre-shared-keys">12.2 Pre-shared keys</h2>
+<ul>
+<li>A <strong>pre-shared key (PSK)</strong> is a symmetric key given to client and server in advance
+<ul>
+<li>PSK suites drop certificates, signatures and most key exchanges (fig 12.5), which suits devices that cannot do public-key cryptography.</li>
+</ul>
+</li>
+<li>In TLS and DTLS 1.2 you pick dedicated suites, for example <code>TLS_PSK_WITH_AES_128_CCM</code>
+<ul>
+<li>in 1.3 a ClientHello extension negotiates it. Session keys come from the PSK plus both sides' randoms, so <strong>each session is unique</strong>, and an HMAC over the handshake proves both sides hold the PSK.</li>
+</ul>
+</li>
+<li>PSK gives <strong>mutual</strong> authentication, but the only name is an opaque PSK identity, so the server must map identities to clients.</li>
+<li>Two cautions from the book:
+<ul>
+<li>Raw PSK suites have <strong>no forward secrecy</strong>: whoever steals the PSK can decrypt every recorded session.</li>
+<li>Use only <strong>strong random PSKs</strong> (128 bits). <strong>Never use passwords</strong>, because one observed handshake allows an offline dictionary attack.</li>
+</ul>
+</li>
+</ul>
+<h3 id="12-2-1-implementing-a-psk-server">12.2.1 Implementing a PSK server</h3>
+<ul>
+<li>Load the key bytes with <code>keyStore.getKey(&quot;hmac-key&quot;, password).getEncoded()</code>. The book reuses the HMAC key but recommends <strong>distinct keys per purpose</strong>.</li>
+<li>With Bouncy Castle:
+<ol>
+<li>Create a <code>PSKTlsServer(new BcTlsCrypto(...), identityManager)</code>.</li>
+<li>Override <code>getSupportedVersions()</code> to return <code>ProtocolVersion.DTLSv12.only()</code>, because it advertises only TLS by default and listing both can break clients.</li>
+<li>Receive a first packet, then <code>connect()</code> the socket to its sender.</li>
+<li>Run <code>new DTLSServerProtocol().accept(server, new UDPTransport(socket, 1500))</code> to get a <code>DTLSTransport</code>.</li>
+</ol>
+</li>
+<li>The <code>TlsPSKIdentityManager</code> returns no hint and the same PSK for every identity
+<ul>
+<li>At scale, <strong>derive per-client PSKs with HKDF</strong> (chapter 11)</li>
+<li>Madden finds Bouncy Castle cumbersome for certificates and prefers <code>SSLEngine</code> there.</li>
+</ul>
+</li>
+</ul>
+<h3 id="12-2-2-the-psk-client">12.2.2 The PSK client</h3>
+<ul>
+<li>Create a <code>PSKTlsClient(crypto, pskId, psk)</code>. With no natural identifier, use a <strong>hash of the PSK</strong> (<code>Crypto.hash</code>, SHA-512).</li>
+<li>Override the versions, send an empty datagram to start, <code>DTLSClientProtocol.connect(...)</code>, then <code>dtls.send(...)</code> each line.</li>
+</ul>
+<h3 id="12-2-3-supporting-raw-psk-cipher-suites">12.2.3 Supporting raw PSK cipher suites</h3>
+<ul>
+<li>Bouncy Castle follows the IETF and enables only <strong>PSK plus ephemeral DH</strong> suites
+<ul>
+<li>Override <code>getSupportedCipherSuites()</code> on both sides to allow raw PSK, for example <code>TLS_PSK_WITH_AES_128_CCM</code>.</li>
+</ul>
+</li>
+<li>The book points to &quot;section 12.1.4&quot; for these suites, but they are in 12.2.4.</li>
+</ul>
+<table>
+<thead>
+<tr>
+<th>Raw PSK suite</th>
+<th>Key and tag</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>TLS_PSK_WITH_AES_128_CCM</code> / <code>_256_CCM</code></td>
+<td>128- or 256-bit key, 128-bit tag</td>
+</tr>
+<tr>
+<td><code>TLS_PSK_WITH_AES_128_CCM_8</code> / <code>_256_CCM_8</code></td>
+<td>64-bit tag</td>
+</tr>
+<tr>
+<td><code>TLS_PSK_WITH_AES_128_GCM_SHA256</code> / <code>_256_GCM_SHA384</code></td>
+<td>AES-GCM</td>
+</tr>
+<tr>
+<td><code>TLS_PSK_WITH_CHACHA20_POLY1305_SHA256</code></td>
+<td>256-bit ChaCha20-Poly1305</td>
+</tr>
+</tbody>
+</table>
+<ul>
+<li>Avoid CBC variants and unusual ciphers such as Camellia, which Madden describes as the Japanese equivalent of AES.</li>
+</ul>
+<h3 id="12-2-4-psk-with-forward-secrecy">12.2.4 PSK with forward secrecy</h3>
+<p><img src="/book-digest/api-security-in-action/img/asia-12-psk-fs.svg" alt="PSK with ephemeral Diffie-Hellman" loading="lazy" /></p>
+<ul>
+<li>The PSK still authenticates, but both sides also exchange <strong>ephemeral public keys</strong>
+<ul>
+<li>The Diffie-Hellman result is mixed into the session keys, and the ephemeral private keys are <strong>wiped</strong> after the handshake</li>
+<li>A later PSK theft then cannot decrypt recorded traffic (fig 12.6).</li>
+</ul>
+</li>
+<li><strong>ECDHE</strong>
+<ul>
+<li>suits constrained devices better than <strong>DHE</strong>, which needs keys of at least 2048 bits</li>
+<li><strong>X25519</strong> is efficient and safe in software; it was standardised for TLS 1.3 and later added to 1.2 (RFC 8422, <a href="https://tools.ietf.org/html/rfc8422" target="_blank" rel="noopener noreferrer">https://tools.ietf.org/html/rfc8422</a>)</li>
+<li><strong>P-256</strong> (secp256r1, prime256v1) is common in cheap secure elements.</li>
+</ul>
+</li>
+</ul>
+<table>
+<thead>
+<tr>
+<th>Forward-secret PSK suite</th>
+<th>Notes</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>TLS_ECDHE_PSK_WITH_AES_128_CCM_SHA256</code></td>
+<td>ECDHE, AES-CCM 128-bit key and tag</td>
+</tr>
+<tr>
+<td><code>TLS_DHE_PSK_WITH_AES_128_CCM</code> / <code>_256_CCM</code></td>
+<td>DHE, AES-CCM</td>
+</tr>
+<tr>
+<td><code>TLS_DHE_PSK_WITH_CHACHA20_POLY1305_SHA256</code></td>
+<td>DHE, ChaCha20-Poly1305</td>
+</tr>
+<tr>
+<td><code>TLS_ECDHE_PSK_WITH_CHACHA20_POLY1305_SHA256</code></td>
+<td>ECDHE, ChaCha20-Poly1305</td>
+</tr>
+</tbody>
+</table>
+<ul>
+<li><code>CCM_8</code> variants carry the same 64-bit-tag caveat. Madden does not recommend GCM PSK suites on constrained devices.</li>
+<li>From the sidebar on custom protocols:
+<ul>
+<li>designing your own is &quot;almost always a mistake&quot; (Madden, section 12.2.4)</li>
+<li>If you must, start from the <strong>Noise</strong> framework (<a href="https://noiseprotocol.org" target="_blank" rel="noopener noreferrer">https://noiseprotocol.org</a>), which is expert-designed and used by <strong>WireGuard</strong> (<a href="https://www.wireguard.com" target="_blank" rel="noopener noreferrer">https://www.wireguard.com</a>).</li>
+</ul>
+</li>
+</ul>
+<h2 id="12-3-end-to-end-security">12.3 End-to-end security</h2>
+<ul>
+<li>In a typical path, readings go over low-power wireless to a <strong>gateway</strong>, onto an <strong>MQTT</strong> queue, through an <strong>aggregator</strong>, and by HTTP POST to a <strong>cloud API</strong>
+<ul>
+<li>Every hop can use TLS, yet each intermediate node sees <strong>plaintext</strong>, so compromising one exposes all traffic through it.</li>
+</ul>
+</li>
+<li><strong>End-to-end security</strong> encrypts and authenticates the <strong>message itself</strong>, so only the destination API can read it, whatever the transports (fig 12.7).</li>
+<li>It <strong>does not replace</strong> transport security, because headers stay unprotected
+<ul>
+<li>use both. It must also supply what TLS gave for free: <strong>authentication</strong> of both parties and protection against <strong>replay and reordering</strong>.</li>
+</ul>
+</li>
+</ul>
+<h3 id="12-3-1-cose">12.3.1 COSE</h3>
+<ul>
+<li>JSON is wasteful for sensor data:
+<ul>
+<li>decimal digits use only 10 values per byte</li>
+<li><strong>CBOR</strong> (Concise Binary Object Representation) is a schema-less binary format with JSON's model</li>
+<li><strong>COSE</strong> (RFC 8152, <a href="https://tools.ietf.org/html/rfc8152" target="_blank" rel="noopener noreferrer">https://tools.ietf.org/html/rfc8152</a>) adds signing and encryption, loosely based on JOSE.</li>
+</ul>
+</li>
+<li>COSE treats <strong>MACs like authenticated encryption</strong>, so key agreement and wrapping can carry a per-message MAC key; JOSE treats HMAC as a signature.</li>
+<li>Its algorithm list:
+<ul>
+<li>adds <strong>AES-CCM</strong>, <strong>ChaCha20-Poly1305</strong> and a 64-bit truncated HMAC-SHA-256;</li>
+<li>drops RSA PKCS#1 v1.5 and AES-CBC with HMAC.</li>
+</ul>
+</li>
+<li>The catch: every remaining AE algorithm's nonce is <strong>too small to generate randomly</strong>, and end-to-end messages have no session keys or sequence numbers for deterministic nonces.</li>
+<li>COSE's fix is <strong>HKDF with a random nonce</strong>, deriving a <strong>fresh key per message</strong>
+<ul>
+<li>Nonce reuse only matters under the same key, so this cuts the risk considerably, provided the device has decent randomness.</li>
+</ul>
+</li>
+</ul>
+<pre class="hl"><code><span class="c1">// COSE encryption with HKDF (listing 12.13)</span>
+<span class="n">Security</span><span class="p">.</span><span class="na">addProvider</span><span class="p">(</span><span class="k">new</span><span class="w"> </span><span class="n">BouncyCastleProvider</span><span class="p">());</span>
+<span class="kd">var</span><span class="w"> </span><span class="n">keyMaterial</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">PskServer</span><span class="p">.</span><span class="na">loadPsk</span><span class="p">(</span><span class="s">"changeit"</span><span class="p">.</span><span class="na">toCharArray</span><span class="p">());</span>
+
+<span class="kd">var</span><span class="w"> </span><span class="n">recipient</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="k">new</span><span class="w"> </span><span class="n">Recipient</span><span class="p">();</span>
+<span class="kd">var</span><span class="w"> </span><span class="n">keyData</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">CBORObject</span><span class="p">.</span><span class="na">NewMap</span><span class="p">()</span>
+<span class="w">    </span><span class="p">.</span><span class="na">Add</span><span class="p">(</span><span class="n">KeyKeys</span><span class="p">.</span><span class="na">KeyType</span><span class="p">.</span><span class="na">AsCBOR</span><span class="p">(),</span><span class="w"> </span><span class="n">KeyKeys</span><span class="p">.</span><span class="na">KeyType_Octet</span><span class="p">)</span>
+<span class="w">    </span><span class="p">.</span><span class="na">Add</span><span class="p">(</span><span class="n">KeyKeys</span><span class="p">.</span><span class="na">Octet_K</span><span class="p">.</span><span class="na">AsCBOR</span><span class="p">(),</span><span class="w"> </span><span class="n">keyMaterial</span><span class="p">);</span>
+<span class="n">recipient</span><span class="p">.</span><span class="na">SetKey</span><span class="p">(</span><span class="k">new</span><span class="w"> </span><span class="n">OneKey</span><span class="p">(</span><span class="n">keyData</span><span class="p">));</span>
+<span class="n">recipient</span><span class="p">.</span><span class="na">addAttribute</span><span class="p">(</span><span class="n">HeaderKeys</span><span class="p">.</span><span class="na">Algorithm</span><span class="p">,</span>
+<span class="w">    </span><span class="n">AlgorithmID</span><span class="p">.</span><span class="na">HKDF_HMAC_SHA_256</span><span class="p">.</span><span class="na">AsCBOR</span><span class="p">(),</span><span class="w"> </span><span class="n">Attribute</span><span class="p">.</span><span class="na">PROTECTED</span><span class="p">);</span>
+<span class="kd">var</span><span class="w"> </span><span class="n">nonce</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="k">new</span><span class="w"> </span><span class="kt">byte</span><span class="o">[</span><span class="mi">16</span><span class="o">]</span><span class="p">;</span>
+<span class="k">new</span><span class="w"> </span><span class="n">SecureRandom</span><span class="p">().</span><span class="na">nextBytes</span><span class="p">(</span><span class="n">nonce</span><span class="p">);</span>
+<span class="n">recipient</span><span class="p">.</span><span class="na">addAttribute</span><span class="p">(</span><span class="n">HeaderKeys</span><span class="p">.</span><span class="na">HKDF_Context_PartyU_nonce</span><span class="p">,</span>
+<span class="w">    </span><span class="n">CBORObject</span><span class="p">.</span><span class="na">FromObject</span><span class="p">(</span><span class="n">nonce</span><span class="p">),</span><span class="w"> </span><span class="n">Attribute</span><span class="p">.</span><span class="na">PROTECTED</span><span class="p">);</span>
+
+<span class="kd">var</span><span class="w"> </span><span class="n">message</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="k">new</span><span class="w"> </span><span class="n">EncryptMessage</span><span class="p">();</span>
+<span class="n">message</span><span class="p">.</span><span class="na">SetContent</span><span class="p">(</span><span class="s">"Hello, World!"</span><span class="p">);</span>
+<span class="n">message</span><span class="p">.</span><span class="na">addAttribute</span><span class="p">(</span><span class="n">HeaderKeys</span><span class="p">.</span><span class="na">Algorithm</span><span class="p">,</span>
+<span class="w">    </span><span class="n">AlgorithmID</span><span class="p">.</span><span class="na">AES_CCM_16_128_128</span><span class="p">.</span><span class="na">AsCBOR</span><span class="p">(),</span><span class="w"> </span><span class="n">Attribute</span><span class="p">.</span><span class="na">PROTECTED</span><span class="p">);</span>
+<span class="n">message</span><span class="p">.</span><span class="na">addRecipient</span><span class="p">(</span><span class="n">recipient</span><span class="p">);</span>
+<span class="n">message</span><span class="p">.</span><span class="na">encrypt</span><span class="p">();</span>
+<span class="n">System</span><span class="p">.</span><span class="na">out</span><span class="p">.</span><span class="na">println</span><span class="p">(</span><span class="n">Base64url</span><span class="p">.</span><span class="na">encode</span><span class="p">(</span><span class="n">message</span><span class="p">.</span><span class="na">EncodeToBytes</span><span class="p">()));</span>
+</code></pre>
+<ul>
+<li>This uses the COSE working group's reference library <code>com.augustcellars.cose:cose-java:1.1.0</code>. Its author, Jim Schaad, runs the August Cellars winery, hence the name.</li>
+<li>The HKDF context binds keys to their use. Each party (U is the sender, V the recipient) can contribute:
+<ul>
+<li>an <strong>identity</strong>, such as a username or domain;</li>
+<li>a <strong>nonce</strong>, best random;</li>
+<li><strong>other</strong> application context, such as the request type.</li>
+</ul>
+</li>
+<li><strong>Swapping U and V</strong>
+<ul>
+<li>gives each direction its own key, which defeats <strong>reflection attacks</strong></li>
+<li>In a reflection attack, Alice's message to Bob is replayed back to Alice, who cannot tell it from Bob's under a shared symmetric key.</li>
+</ul>
+</li>
+<li>Context fields can be agreed in advance or sent. Tampering only yields a wrong key, so they may go in an <strong>UNPROTECTED</strong> header.</li>
+<li><strong>HKDF-AES-MAC</strong>
+<ul>
+<li>uses an AES-CBC MAC instead of a hash (anticipated in Appendix D of the HKDF paper, <a href="https://eprint.iacr.org/2010/264.pdf" target="_blank" rel="noopener noreferrer">https://eprint.iacr.org/2010/264.pdf</a>)</li>
+<li>This suits secure elements that accelerate AES but not SHA-256</li>
+<li>With AES, only the <strong>expand</strong> step runs, which is fine for uniformly random input keys</li>
+<li>Madden notes the trade-off: running expand-only on non-uniform input could be insecure.</li>
+</ul>
+</li>
+<li><strong>ECDH-SS</strong>
+<ul>
+<li>(static-static) authenticates the sender without a separate signature, unlike JOSE's ECDH-ES</li>
+<li>But it derives the <strong>same key for every message</strong> between a pair, so it is open to replay and reflection and has no forward secrecy</li>
+<li>Use it with HKDF context.</li>
+</ul>
+</li>
+</ul>
+<h3 id="12-3-2-alternatives-to-cose">12.3.2 Alternatives to COSE</h3>
+<ul>
+<li>COSE is better designed than JOSE and is used in <strong>FIDO2</strong> (<a href="https://fidoalliance.org/fido2/" target="_blank" rel="noopener noreferrer">https://fidoalliance.org/fido2/</a>), but it tries to do too much
+<ul>
+<li>Madden counted <strong>61 algorithm variants</strong> in its registry (<a href="http://mng.bz/awDz" target="_blank" rel="noopener noreferrer">http://mng.bz/awDz</a>), most marked recommended, which makes misuse such as nonce reuse more likely.</li>
+</ul>
+</li>
+<li>From the sidebar on SHA-3 and STROBE:
+<ul>
+<li>NIST's competition chose <strong>Keccak</strong> as SHA-3, partly because it differs structurally from SHA-2.</li>
+<li>Its <strong>sponge construction</strong> is slow in software but efficient in hardware, and also yields MACs and AE modes (<a href="https://keccak.team" target="_blank" rel="noopener noreferrer">https://keccak.team</a>).</li>
+<li>Mike Hamburg's <strong>STROBE</strong> (<a href="https://strobe.sourceforge.io" target="_blank" rel="noopener noreferrer">https://strobe.sourceforge.io</a>) builds an IoT protocol framework on one small core.</li>
+</ul>
+</li>
+<li>Without interoperability needs, use <strong>NaCl</strong> (<a href="https://nacl.cr.yp.to" target="_blank" rel="noopener noreferrer">https://nacl.cr.yp.to</a>) or libsodium over CBOR, with algorithms chosen by experts.</li>
+</ul>
+<pre class="hl"><code><span class="c1">// NaCl SecretBox over CBOR (listing 12.14)</span>
+<span class="kd">var</span><span class="w"> </span><span class="n">key</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">SecretBox</span><span class="p">.</span><span class="na">key</span><span class="p">();</span>
+<span class="kd">var</span><span class="w"> </span><span class="n">cborMap</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">CBORObject</span><span class="p">.</span><span class="na">NewMap</span><span class="p">()</span>
+<span class="w">    </span><span class="p">.</span><span class="na">Add</span><span class="p">(</span><span class="s">"foo"</span><span class="p">,</span><span class="w"> </span><span class="s">"bar"</span><span class="p">)</span>
+<span class="w">    </span><span class="p">.</span><span class="na">Add</span><span class="p">(</span><span class="s">"data"</span><span class="p">,</span><span class="w"> </span><span class="mi">12345</span><span class="p">);</span>
+<span class="kd">var</span><span class="w"> </span><span class="n">box</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">SecretBox</span><span class="p">.</span><span class="na">encrypt</span><span class="p">(</span><span class="n">key</span><span class="p">,</span><span class="w"> </span><span class="n">cborMap</span><span class="p">.</span><span class="na">EncodeToBytes</span><span class="p">());</span>
+<span class="n">System</span><span class="p">.</span><span class="na">out</span><span class="p">.</span><span class="na">println</span><span class="p">(</span><span class="n">box</span><span class="p">);</span>
+</code></pre>
+<ul>
+<li>SecretBox suits IoT for three reasons:
+<ul>
+<li>A <strong>192-bit nonce</strong> is safe to generate randomly. It can be shortened and zero-padded, but not much below <strong>128 bits</strong>.</li>
+<li><strong>XSalsa20 and Poly1305</strong> are compact in software, good on 32-bit chips with fast 8-bit versions, and need no AES hardware.</li>
+<li>A <strong>128-bit tag</strong> is a sensible trade-off, because a tag must stay secure only for the message's lifetime, while its content may stay secret much longer.</li>
+</ul>
+</li>
+<li><strong>CryptoBox</strong> is public-key authenticated encryption, a static agreement like ECDH-SS: encrypt with your private key and the recipient's public key.</li>
+<li>The book warns that CryptoBox binds no context, so put <strong>sender and recipient identities and context in the message</strong> to stop reflection and replay.</li>
+</ul>
+<pre class="hl"><code><span class="c1">// NaCl CryptoBox (listing 12.15)</span>
+<span class="kd">var</span><span class="w"> </span><span class="n">senderKeys</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">CryptoBox</span><span class="p">.</span><span class="na">keyPair</span><span class="p">();</span>
+<span class="kd">var</span><span class="w"> </span><span class="n">recipientKeys</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">CryptoBox</span><span class="p">.</span><span class="na">keyPair</span><span class="p">();</span>
+<span class="kd">var</span><span class="w"> </span><span class="n">cborMap</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">CBORObject</span><span class="p">.</span><span class="na">NewMap</span><span class="p">()</span>
+<span class="w">    </span><span class="p">.</span><span class="na">Add</span><span class="p">(</span><span class="s">"foo"</span><span class="p">,</span><span class="w"> </span><span class="s">"bar"</span><span class="p">)</span>
+<span class="w">    </span><span class="p">.</span><span class="na">Add</span><span class="p">(</span><span class="s">"data"</span><span class="p">,</span><span class="w"> </span><span class="mi">12345</span><span class="p">);</span>
+<span class="kd">var</span><span class="w"> </span><span class="n">sent</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">CryptoBox</span><span class="p">.</span><span class="na">encrypt</span><span class="p">(</span><span class="n">senderKeys</span><span class="p">.</span><span class="na">getPrivate</span><span class="p">(),</span>
+<span class="w">    </span><span class="n">recipientKeys</span><span class="p">.</span><span class="na">getPublic</span><span class="p">(),</span><span class="w"> </span><span class="n">cborMap</span><span class="p">.</span><span class="na">EncodeToBytes</span><span class="p">());</span>
+
+<span class="kd">var</span><span class="w"> </span><span class="n">recvd</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">CryptoBox</span><span class="p">.</span><span class="na">fromString</span><span class="p">(</span><span class="n">sent</span><span class="p">.</span><span class="na">toString</span><span class="p">());</span>
+<span class="kd">var</span><span class="w"> </span><span class="n">cbor</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">recvd</span><span class="p">.</span><span class="na">decrypt</span><span class="p">(</span><span class="n">recipientKeys</span><span class="p">.</span><span class="na">getPrivate</span><span class="p">(),</span>
+<span class="w">    </span><span class="n">senderKeys</span><span class="p">.</span><span class="na">getPublic</span><span class="p">());</span>
+<span class="n">System</span><span class="p">.</span><span class="na">out</span><span class="p">.</span><span class="na">println</span><span class="p">(</span><span class="n">CBORObject</span><span class="p">.</span><span class="na">DecodeFromBytes</span><span class="p">(</span><span class="n">cbor</span><span class="p">));</span>
+</code></pre>
+<h3 id="12-3-3-misuse-resistant-authenticated-encryption">12.3.3 Misuse-resistant authenticated encryption</h3>
+<ul>
+<li>Random nonces assume good randomness
+<ul>
+<li>Constrained devices often lack <strong>entropy</strong> and reliable <strong>clocks</strong>, size pressure shrinks nonces, and attackers can <strong>force reuse</strong>: by tampering with clocks, or through protocol flaws as in the <strong>KRACK</strong> attacks on WPA2 (<a href="https://www.krackattacks.com" target="_blank" rel="noopener noreferrer">https://www.krackattacks.com</a>)</li>
+<li>Under heavy reuse, NaCl and COSE algorithms <strong>fail catastrophically</strong>: large leaks, and sometimes tampering and forgery.</li>
+</ul>
+</li>
+<li><strong>Misuse-resistant authenticated encryption (MRAE)</strong>
+<ul>
+<li>limits the damage</li>
+<li>If a nonce repeats, an attacker learns only whether <strong>the same message</strong> was encrypted twice under the same key and nonce, with <strong>no loss of authenticity</strong></li>
+<li><strong>SIV</strong> (Synthetic IV, RFC 5297, <a href="https://tools.ietf.org/html/rfc5297" target="_blank" rel="noopener noreferrer">https://tools.ietf.org/html/rfc5297</a>) is the best-known MRAE mode, and <strong>SIV-AES</strong> its common form.</li>
+</ul>
+</li>
+</ul>
+<p><img src="/book-digest/api-security-in-action/img/asia-12-siv.svg" alt="SIV mode" loading="lazy" /></p>
+<ul>
+<li>SIV makes two passes:
+<ol>
+<li>MAC the plaintext and associated data; the tag is the <strong>SIV</strong>.</li>
+<li>Encrypt with a <strong>separate key</strong>, using the SIV as the IV.</li>
+</ol>
+</li>
+<li>To decrypt, run the same steps in reverse and compare tags. <strong>Do not process the plaintext before the tag check passes.</strong></li>
+<li>SIV-AES uses <strong>AES-CMAC</strong> (an improved AES-CBC-MAC) and <strong>AES-CTR</strong>, so like CCM it needs only the AES encryption circuit.</li>
+<li>Use standard SIV implementations, because not every MAC is a PRF. SIV is a MAC-then-encrypt variant, but one with a security proof.</li>
+<li>From the sidebar on side-channel and fault attacks:
+<ul>
+<li><strong>Timing</strong>: many software AES implementations are not constant time, which is one reason ChaCha20 is preferred.</li>
+<li><strong>Power</strong>: differential power analysis.</li>
+<li><strong>Emissions</strong>: electromagnetic radiation, heat and even sound.</li>
+<li><strong>Fault attacks</strong>: a <strong>power glitch</strong> at the right moment can force nonce reuse, and deterministic modes like SIV can make fault attacks easier.</li>
+<li>Secure elements help, and FIPS 140-2 or Common Criteria certification gives some assurance, but read the fine print for which threats were tested.</li>
+</ul>
+</li>
+<li>Plain SIV is <strong>deterministic</strong>, so identical readings give identical ciphertexts
+<ul>
+<li>readings from a small range could be inferred. Add a <strong>random IV as the last associated-data block</strong> (SIV-AES accepts up to 126 blocks).</li>
+</ul>
+</li>
+</ul>
+<pre class="hl"><code><span class="c1">// SIV-AES (listing 12.16)</span>
+<span class="kd">var</span><span class="w"> </span><span class="n">psk</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">PskServer</span><span class="p">.</span><span class="na">loadPsk</span><span class="p">(</span><span class="s">"changeit"</span><span class="p">.</span><span class="na">toCharArray</span><span class="p">());</span>
+<span class="kd">var</span><span class="w"> </span><span class="n">macKey</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="k">new</span><span class="w"> </span><span class="n">SecretKeySpec</span><span class="p">(</span><span class="n">Arrays</span><span class="p">.</span><span class="na">copyOfRange</span><span class="p">(</span><span class="n">psk</span><span class="p">,</span><span class="w"> </span><span class="mi">0</span><span class="p">,</span><span class="w"> </span><span class="mi">16</span><span class="p">),</span><span class="w"> </span><span class="s">"AES"</span><span class="p">);</span>
+<span class="kd">var</span><span class="w"> </span><span class="n">encKey</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="k">new</span><span class="w"> </span><span class="n">SecretKeySpec</span><span class="p">(</span><span class="n">Arrays</span><span class="p">.</span><span class="na">copyOfRange</span><span class="p">(</span><span class="n">psk</span><span class="p">,</span><span class="w"> </span><span class="mi">16</span><span class="p">,</span><span class="w"> </span><span class="mi">32</span><span class="p">),</span><span class="w"> </span><span class="s">"AES"</span><span class="p">);</span>
+<span class="kd">var</span><span class="w"> </span><span class="n">randomIv</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="k">new</span><span class="w"> </span><span class="kt">byte</span><span class="o">[</span><span class="mi">16</span><span class="o">]</span><span class="p">;</span>
+<span class="k">new</span><span class="w"> </span><span class="n">SecureRandom</span><span class="p">().</span><span class="na">nextBytes</span><span class="p">(</span><span class="n">randomIv</span><span class="p">);</span>
+<span class="kd">var</span><span class="w"> </span><span class="n">header</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s">"Test header"</span><span class="p">.</span><span class="na">getBytes</span><span class="p">();</span>
+<span class="kd">var</span><span class="w"> </span><span class="n">body</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">CBORObject</span><span class="p">.</span><span class="na">NewMap</span><span class="p">()</span>
+<span class="w">    </span><span class="p">.</span><span class="na">Add</span><span class="p">(</span><span class="s">"sensor"</span><span class="p">,</span><span class="w"> </span><span class="s">"F5671434"</span><span class="p">)</span>
+<span class="w">    </span><span class="p">.</span><span class="na">Add</span><span class="p">(</span><span class="s">"reading"</span><span class="p">,</span><span class="w"> </span><span class="mi">1234</span><span class="p">)</span>
+<span class="w">    </span><span class="p">.</span><span class="na">EncodeToBytes</span><span class="p">();</span>
+
+<span class="kd">var</span><span class="w"> </span><span class="n">siv</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="k">new</span><span class="w"> </span><span class="n">SivMode</span><span class="p">();</span>
+<span class="kd">var</span><span class="w"> </span><span class="n">ciphertext</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">siv</span><span class="p">.</span><span class="na">encrypt</span><span class="p">(</span><span class="n">encKey</span><span class="p">,</span><span class="w"> </span><span class="n">macKey</span><span class="p">,</span><span class="w"> </span><span class="n">body</span><span class="p">,</span><span class="w"> </span><span class="n">header</span><span class="p">,</span><span class="w"> </span><span class="n">randomIv</span><span class="p">);</span>
+<span class="kd">var</span><span class="w"> </span><span class="n">plaintext</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">siv</span><span class="p">.</span><span class="na">decrypt</span><span class="p">(</span><span class="n">encKey</span><span class="p">,</span><span class="w"> </span><span class="n">macKey</span><span class="p">,</span><span class="w"> </span><span class="n">ciphertext</span><span class="p">,</span><span class="w"> </span><span class="n">header</span><span class="p">,</span><span class="w"> </span><span class="n">randomIv</span><span class="p">);</span>
+</code></pre>
+<ul>
+<li>The listing uses <code>org.cryptomator:siv-mode:1.3.2</code>, built on Bouncy Castle; at 4.5 MB that is fine for servers but is not a compact implementation.</li>
+<li>RFC 5297 splits a <strong>double-length key</strong>: the first half is the MAC key and the second the encryption key. HKDF also works. <code>SivMode</code> is thread-safe, so reuse one instance.</li>
+</ul>
+<h2 id="12-4-key-distribution-and-management">12.4 Key distribution and management</h2>
+<ul>
+<li>A normal PKI works as follows:
+<ul>
+<li>each device has a key pair;</li>
+<li>a CA-signed certificate carries the public key;</li>
+<li>devices present certificates and prove possession of the private key;</li>
+<li>peers check the signature, expiry and revocation.</li>
+</ul>
+</li>
+<li>Capable IoT devices can do this. <strong>Constrained</strong> ones need symmetric keys, which must somehow be shared with servers at scale.</li>
+</ul>
+<h3 id="12-4-1-one-off-key-provisioning">12.4.1 One-off key provisioning</h3>
+<ul>
+<li>Generate keys <strong>at manufacture</strong> or when a batch is acquired, and burn them into <strong>ROM or EEPROM</strong>
+<ul>
+<li>Store encrypted copies with device identities in a directory such as <strong>LDAP</strong> for API servers</li>
+<li>Protect the factory master keys in an <strong>HSM</strong> (fig 12.9).</li>
+</ul>
+</li>
+<li>Alternatively, <strong>derive</strong> each device key with HKDF from a master key and a unique value such as the <strong>serial number or Ethernet MAC address</strong>
+<ul>
+<li>The device authenticates by MACing that value plus a <strong>timestamp or challenge</strong> (to stop replay), and the server re-derives the key instead of storing millions.</li>
+</ul>
+</li>
+<li>Azure IoT Hub's Device Provisioning Service uses a similar scheme for symmetric-key group enrolment (<a href="http://mng.bz/gg4l" target="_blank" rel="noopener noreferrer">http://mng.bz/gg4l</a>).</li>
+</ul>
+<h3 id="12-4-2-key-distribution-servers">12.4.2 Key distribution servers</h3>
+<ul>
+<li>Devices <strong>enrol</strong> with their initial key and receive new keys, each <strong>encrypted under the previous one</strong>, so low-entropy devices never generate keys themselves
+<ul>
+<li>API servers fetch the same keys</li>
+<li>Teserakt's <strong>E4</strong> (<a href="https://teserakt.io/e4/" target="_blank" rel="noopener noreferrer">https://teserakt.io/e4/</a>) does this over MQTT; its design notes are at <a href="http://mng.bz/5pKz" target="_blank" rel="noopener noreferrer">http://mng.bz/5pKz</a>.</li>
+</ul>
+</li>
+<li>From the sidebar on remote attestation:
+<ul>
+<li>A <strong>TPM</strong> is an HSM type popularised by Microsoft.</li>
+<li>It <strong>attests</strong> make, model and serial number through a challenge-response signed by its <strong>Endorsement Key</strong>, burned in at manufacture.</li>
+<li>It can report <strong>device-state measurements</strong> taken by its own firmware, which is strong evidence of no tampering.</li>
+<li>The chapter later groups TPMs with secure elements and <strong>TEEs</strong> (trusted execution environments) as hardware protection; the end of this sidebar was not captured in this digest.</li>
+</ul>
+</li>
+</ul>
+<h3 id="12-4-3-ratcheting-for-forward-secrecy">12.4.3 Ratcheting for forward secrecy</h3>
+<p><img src="/book-digest/api-security-in-action/img/asia-12-ratchet.svg" alt="Ratcheting" loading="lazy" /></p>
+<ul>
+<li>One key for a device's whole life means a stolen key reveals <strong>all past and future</strong> traffic.</li>
+<li><strong>Ratcheting</strong>
+<ul>
+<li>replaces the symmetric key with a <strong>one-way</strong> function of the old one, for example <code>HKDF.expand(oldKey, &quot;iot-key-ratchet&quot;, 32, &quot;HMAC&quot;)</code></li>
+<li>Old keys cannot be recovered from new ones, which gives forward secrecy without public keys.</li>
+</ul>
+</li>
+<li>Best practice is to derive two keys, a <strong>chain key</strong> for the next ratchet and a separate key for encryption or MAC.</li>
+<li>With AES, reserve an IV that messages never use, such as all <code>0xFF</code> bytes, and encrypt 32 zero bytes with AES-CTR under it to get the new key.</li>
+</ul>
+<pre class="hl"><code><span class="c1">// Ratchet with AES-CTR (listing 12.17)</span>
+<span class="kd">private</span><span class="w"> </span><span class="kd">static</span><span class="w"> </span><span class="kt">byte</span><span class="o">[]</span><span class="w"> </span><span class="nf">ratchet</span><span class="p">(</span><span class="kt">byte</span><span class="o">[]</span><span class="w"> </span><span class="n">oldKey</span><span class="p">)</span><span class="w"> </span><span class="kd">throws</span><span class="w"> </span><span class="n">Exception</span><span class="w"> </span><span class="p">{</span>
+<span class="w">    </span><span class="kd">var</span><span class="w"> </span><span class="n">cipher</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">Cipher</span><span class="p">.</span><span class="na">getInstance</span><span class="p">(</span><span class="s">"AES/CTR/NoPadding"</span><span class="p">);</span>
+<span class="w">    </span><span class="kd">var</span><span class="w"> </span><span class="n">iv</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="k">new</span><span class="w"> </span><span class="kt">byte</span><span class="o">[</span><span class="mi">16</span><span class="o">]</span><span class="p">;</span>
+<span class="w">    </span><span class="n">Arrays</span><span class="p">.</span><span class="na">fill</span><span class="p">(</span><span class="n">iv</span><span class="p">,</span><span class="w"> </span><span class="p">(</span><span class="kt">byte</span><span class="p">)</span><span class="w"> </span><span class="mh">0xFF</span><span class="p">);</span>
+<span class="w">    </span><span class="n">cipher</span><span class="p">.</span><span class="na">init</span><span class="p">(</span><span class="n">Cipher</span><span class="p">.</span><span class="na">ENCRYPT_MODE</span><span class="p">,</span>
+<span class="w">        </span><span class="k">new</span><span class="w"> </span><span class="n">SecretKeySpec</span><span class="p">(</span><span class="n">oldKey</span><span class="p">,</span><span class="w"> </span><span class="s">"AES"</span><span class="p">),</span>
+<span class="w">        </span><span class="k">new</span><span class="w"> </span><span class="n">IvParameterSpec</span><span class="p">(</span><span class="n">iv</span><span class="p">));</span>
+<span class="w">    </span><span class="k">return</span><span class="w"> </span><span class="n">cipher</span><span class="p">.</span><span class="na">doFinal</span><span class="p">(</span><span class="k">new</span><span class="w"> </span><span class="kt">byte</span><span class="o">[</span><span class="mi">32</span><span class="o">]</span><span class="p">);</span>
+<span class="p">}</span>
+</code></pre>
+<ul>
+<li><strong>Scrub the old key</strong> with <code>Arrays.fill(key, (byte) 0)</code>. Java's garbage collector may copy data, so consider <code>ByteBuffer.allocateDirect()</code> for off-heap memory.</li>
+<li>Both sides must ratchet at <strong>well-defined moments</strong>:
+<ul>
+<li>midnight, hourly, or every N messages</li>
+<li>Signal's <strong>double ratchet</strong> (<a href="https://signal.org/docs/specifications/doubleratchet/" target="_blank" rel="noopener noreferrer">https://signal.org/docs/specifications/doubleratchet/</a>) derives a fresh key per message.</li>
+</ul>
+</li>
+<li>Counting messages can <strong>reveal theft</strong>: a server that ratchets earlier than the device has received extra messages made with a stolen key.</li>
+</ul>
+<h3 id="12-4-4-post-compromise-security">12.4.4 Post-compromise security</h3>
+<ul>
+<li><strong>Post-compromise security</strong>
+<ul>
+<li>(future secrecy) restores the safety of <strong>future</strong> messages after a compromise ends</li>
+<li>Forward secrecy, by contrast, protects <strong>past</strong> ones</li>
+<li>It assumes the compromise is temporary, for example a read-only <strong>path traversal</strong> bug (<code>/data/../../../etc/shadow</code>; real exploits are subtler) that gets patched.</li>
+</ul>
+</li>
+<li><strong>Ratcheting does not provide it</strong>: whoever holds the current key computes every future key. A stolen long-term key may need human help, up to replacing or factory-resetting the device.</li>
+<li><strong>Secure hardware</strong> (secure element, TPM, TEE) provides it, because the attacker never extracts the key and loses access when control ends.</li>
+<li>A weaker form <strong>mixes fresh key material</strong> into the ratchet, and it recovers if even one exchange goes unobserved:
+<ul>
+<li><strong>random values encrypted under the old key</strong>: weakest, because an eavesdropper holding the key reads them;</li>
+<li><strong>ephemeral Diffie-Hellman</strong>: resists passive eavesdroppers, but an attacker with the stolen key can still mount an active <strong>man-in-the-middle</strong> attack, which is easier when devices sit where the network can be physically reached.</li>
+</ul>
+</li>
+<li>Madden's view is that most IoT budgets are better spent <strong>preventing compromise</strong>, with secure elements reserved for especially sensitive devices or data.</li>
+</ul>
+<details class="callout c-note"><summary>Pop quiz answers (from the chapter)</summary><div class="callout-body">
+<ul>
+<li>SSLEngine status meaning &quot;send a message&quot;: <strong>NEED_WRAP</strong>.</li>
+<li>Main IoT risk with AES-GCM: <strong>nonce reuse</strong>.</li>
+<li>&quot;Raw PSK suites derive the same keys every session&quot;: <strong>false</strong>; both sides contribute randoms.</li>
+<li>Primitive that gives PSK suites forward secrecy: <strong>Diffie-Hellman key agreement</strong>.</li>
+<li>What MRAE protects against: <strong>nonce reuse</strong>.</li>
+<li>&quot;SIV-AES is just as secure with a repeated nonce&quot;: <strong>false</strong>; the loss is small, but still aim for unique nonces.</li>
+<li>&quot;Ratcheting gives post-compromise security&quot;: <strong>false</strong>; it gives forward secrecy only.</li>
+</ul>
+</div></details>
+<h2 id="summary-points">Summary points</h2>
+<ul>
+<li>Constrained devices need lighter protocols: DTLS for UDP, CCM or ChaCha20-Poly1305 suites, and PSKs, with (EC)DHE where forward secrecy matters.</li>
+<li>Secure messages <strong>end to end</strong> across hops with COSE, NaCl or SIV-AES, and keep transport security as well.</li>
+<li>Where entropy is poor, misuse-resistant modes such as SIV-AES are much safer.</li>
+<li>Manage device keys with provisioning, derivation and key servers; ratchet for forward secrecy; rely on hardware for resilience after compromise.</li>
+</ul>
+<details class="callout c-note"><summary>Terms to carry forward</summary><div class="callout-body">
+<ul>
+<li><strong>IoT / IIoT / constrained device</strong>: the setting.</li>
+<li><strong>UDP / CoAP / DTLS / QUIC / SSLEngine</strong>: transport options.</li>
+<li><strong>AES-GCM nonce reuse / AES-CCM / CCM_8 / ChaCha20-Poly1305 / raw public keys / invalid curve attack</strong>: cipher suite choices and pitfalls.</li>
+<li><strong>PSK / PSK identity / (EC)DHE-PSK / forward secrecy</strong>: pre-shared key TLS.</li>
+<li><strong>End-to-end security / CBOR / COSE / HKDF context / reflection attack / ECDH-SS</strong>: message-level protection.</li>
+<li><strong>NaCl SecretBox / CryptoBox / MRAE / SIV-AES / side channel / fault attack</strong>: robust encryption.</li>
+<li><strong>Key provisioning / key distribution server / TPM / remote attestation</strong>: getting keys onto devices.</li>
+<li><strong>Ratchet / chain key / post-compromise security / MitM</strong>: keeping keys fresh.</li>
+</ul>
+</div></details>
+<h2 id="q-a">Q&amp;A</h2>
+<h2 id="source">Source</h2>
+<ul>
+<li>Neil Madden, <em>API Security in Action</em> (Manning, 2021), chapter 12. O'Reilly: <a href="https://learning.oreilly.com/library/view/api-security-in/9781617296024/" target="_blank" rel="noopener noreferrer">https://learning.oreilly.com/library/view/api-security-in/9781617296024/</a></li>
+<li>RFC 7228:
+<ul>
+<li><a href="https://tools.ietf.org/html/rfc7228" target="_blank" rel="noopener noreferrer">https://tools.ietf.org/html/rfc7228</a></li>
+<li>mbedTLS: <a href="https://tls.mbed.org" target="_blank" rel="noopener noreferrer">https://tls.mbed.org</a></li>
+<li>WolfSSL: <a href="https://www.wolfssl.com" target="_blank" rel="noopener noreferrer">https://www.wolfssl.com</a></li>
+<li>BearSSL: <a href="https://bearssl.org" target="_blank" rel="noopener noreferrer">https://bearssl.org</a> (cost notes <a href="https://bearssl.org/support.html" target="_blank" rel="noopener noreferrer">https://bearssl.org/support.html</a>)</li>
+<li>QUIC: <a href="https://en.wikipedia.org/wiki/QUIC" target="_blank" rel="noopener noreferrer">https://en.wikipedia.org/wiki/QUIC</a></li>
+<li>QUIC IoT studies: <a href="http://mng.bz/X0WG" target="_blank" rel="noopener noreferrer">http://mng.bz/X0WG</a> , <a href="https://eggert.org/papers/2020-ndss-quic-iot.pdf" target="_blank" rel="noopener noreferrer">https://eggert.org/papers/2020-ndss-quic-iot.pdf</a></li>
+<li>Java UDP intro: <a href="http://mng.bz/yr4G" target="_blank" rel="noopener noreferrer">http://mng.bz/yr4G</a></li>
+<li>DtlsDatagramChannel: <a href="http://mng.bz/Mo27" target="_blank" rel="noopener noreferrer">http://mng.bz/Mo27</a></li>
+</ul>
+</li>
+<li>Mozilla TLS guidance:
+<ul>
+<li><a href="https://wiki.mozilla.org/Security/Server_Side_TLS" target="_blank" rel="noopener noreferrer">https://wiki.mozilla.org/Security/Server_Side_TLS</a></li>
+<li>TLS nonces: <a href="https://blog.cloudflare.com/tls-nonce-nse/" target="_blank" rel="noopener noreferrer">https://blog.cloudflare.com/tls-nonce-nse/</a></li>
+<li>RFC 7250 raw public keys: <a href="https://tools.ietf.org/html/rfc7250" target="_blank" rel="noopener noreferrer">https://tools.ietf.org/html/rfc7250</a></li>
+<li>CCM critique: <a href="https://web.cs.ucdavis.edu/~rogaway/papers/ccm.pdf" target="_blank" rel="noopener noreferrer">https://web.cs.ucdavis.edu/~rogaway/papers/ccm.pdf</a></li>
+<li>Bouncy Castle: <a href="https://www.bouncycastle.org/java.html" target="_blank" rel="noopener noreferrer">https://www.bouncycastle.org/java.html</a></li>
+<li>RFC 8422: <a href="https://tools.ietf.org/html/rfc8422" target="_blank" rel="noopener noreferrer">https://tools.ietf.org/html/rfc8422</a></li>
+</ul>
+</li>
+<li>Noise:
+<ul>
+<li><a href="https://noiseprotocol.org" target="_blank" rel="noopener noreferrer">https://noiseprotocol.org</a></li>
+<li>WireGuard: <a href="https://www.wireguard.com" target="_blank" rel="noopener noreferrer">https://www.wireguard.com</a></li>
+<li>COSE RFC 8152: <a href="https://tools.ietf.org/html/rfc8152" target="_blank" rel="noopener noreferrer">https://tools.ietf.org/html/rfc8152</a></li>
+<li>HKDF paper: <a href="https://eprint.iacr.org/2010/264.pdf" target="_blank" rel="noopener noreferrer">https://eprint.iacr.org/2010/264.pdf</a></li>
+<li>FIDO2: <a href="https://fidoalliance.org/fido2/" target="_blank" rel="noopener noreferrer">https://fidoalliance.org/fido2/</a></li>
+<li>COSE registry: <a href="http://mng.bz/awDz" target="_blank" rel="noopener noreferrer">http://mng.bz/awDz</a></li>
+<li>Keccak: <a href="https://keccak.team" target="_blank" rel="noopener noreferrer">https://keccak.team</a></li>
+<li>STROBE: <a href="https://strobe.sourceforge.io" target="_blank" rel="noopener noreferrer">https://strobe.sourceforge.io</a></li>
+<li>NaCl: <a href="https://nacl.cr.yp.to" target="_blank" rel="noopener noreferrer">https://nacl.cr.yp.to</a></li>
+</ul>
+</li>
+<li>KRACK:
+<ul>
+<li><a href="https://www.krackattacks.com" target="_blank" rel="noopener noreferrer">https://www.krackattacks.com</a></li>
+<li>RFC 5297 SIV: <a href="https://tools.ietf.org/html/rfc5297" target="_blank" rel="noopener noreferrer">https://tools.ietf.org/html/rfc5297</a></li>
+<li>Azure DPS: <a href="http://mng.bz/gg4l" target="_blank" rel="noopener noreferrer">http://mng.bz/gg4l</a></li>
+<li>Teserakt E4: <a href="https://teserakt.io/e4/" target="_blank" rel="noopener noreferrer">https://teserakt.io/e4/</a> , <a href="http://mng.bz/5pKz" target="_blank" rel="noopener noreferrer">http://mng.bz/5pKz</a></li>
+<li>Signal double ratchet: <a href="https://signal.org/docs/specifications/doubleratchet/" target="_blank" rel="noopener noreferrer">https://signal.org/docs/specifications/doubleratchet/</a></li>
+</ul>
+</li>
+<li>Diagrams redrawn from figures 12.1, 12.3, 12.6, 12.7 and 12.8 and sections 12.4.3 and 12.4.4.</li>
+</ul>
+<h2 id="related">Related</h2>
+<ul>
+<li><a href="/book-digest/api-security-in-action/asia-06-self-contained-tokens-and-jwts/">API Security in Action 6: Self-contained tokens and JWTs</a></li>
+<li><a href="/book-digest/api-security-in-action/asia-10-microservice-apis-in-kubernetes/">API Security in Action 10: Microservice APIs in Kubernetes</a></li>
+<li><a href="/book-digest/api-security-in-action/asia-11-securing-service-to-service-apis/">API Security in Action 11: Securing service-to-service APIs</a></li>
+<li><a href="/book-digest/api-security-in-action/asia-13-securing-iot-apis/">API Security in Action 13: Securing IoT APIs</a></li>
+</ul>
+<nav class="pager"><a href="/book-digest/api-security-in-action/asia-11-securing-service-to-service-apis/">&larr; API Security in Action 11: Securing service-to-service APIs</a><a href="/book-digest/api-security-in-action/">Contents</a><a href="/book-digest/api-security-in-action/asia-13-securing-iot-apis/">API Security in Action 13: Securing IoT APIs &rarr;</a></nav></main>
+<style>
+main img{cursor:zoom-in}
+#zb{position:fixed;inset:0;background:rgba(0,0,0,.92);z-index:9999;display:none;touch-action:none;overflow:hidden}
+#zb img{position:absolute;left:0;top:0;transform-origin:0 0;max-width:none;background:#fff;border-radius:6px;user-select:none;-webkit-user-drag:none;cursor:grab}
+#zx{position:fixed;top:10px;right:12px;z-index:10000;display:none;font:600 15px system-ui;color:#fff;background:rgba(255,255,255,.18);border:0;border-radius:20px;padding:8px 14px}
+</style>
+<div id="zb"></div><button id="zx" aria-label="Close">Close</button>
+<script>
+(function(){
+var zb=document.getElementById('zb'),zx=document.getElementById('zx'),im=null,s=1,x=0,y=0,mn=1,P={},d0=0,s0=1,last=0,moved=false;
+function ap(){im.style.transform='translate('+x+'px,'+y+'px) scale('+s+')';}
+function fit(){var W=zb.clientWidth,H=zb.clientHeight,w=im.naturalWidth||W,h=im.naturalHeight||H;mn=Math.min(W/w,H/h,1);im.style.width=w+'px';im.style.height=h+'px';s=mn;x=(W-w*s)/2;y=(H-h*s)/2;ap();}
+function clamp(){var W=zb.clientWidth,H=zb.clientHeight,w=im.naturalWidth*s,h=im.naturalHeight*s;x=w<=W?(W-w)/2:Math.min(0,Math.max(W-w,x));y=h<=H?(H-h)/2:Math.min(0,Math.max(H-h,y));}
+function zoomAt(cx,cy,ns){ns=Math.max(mn,Math.min(ns,mn*8));x=cx-(cx-x)*ns/s;y=cy-(cy-y)*ns/s;s=ns;clamp();ap();}
+function open(src,alt){im=new Image();im.alt=alt||'';im.draggable=false;zb.innerHTML='';zb.appendChild(im);zb.style.display='block';zx.style.display='block';document.body.style.overflow='hidden';im.onload=fit;im.src=src;if(im.complete&&im.naturalWidth)fit();}
+function close(){zb.style.display='none';zx.style.display='none';zb.innerHTML='';document.body.style.overflow='';P={};}
+document.addEventListener('click',function(e){var t=e.target;if(t.tagName==='IMG'&&t.closest('main')&&zb.style.display!=='block'){e.preventDefault();open(t.currentSrc||t.src,t.alt);}});
+zx.addEventListener('click',close);
+document.addEventListener('keydown',function(e){if(e.key==='Escape')close();});
+zb.addEventListener('wheel',function(e){e.preventDefault();zoomAt(e.clientX,e.clientY,s*(e.deltaY<0?1.15:1/1.15));},{passive:false});
+zb.addEventListener('pointerdown',function(e){zb.setPointerCapture(e.pointerId);P[e.pointerId]={x:e.clientX,y:e.clientY};moved=false;var k=Object.keys(P);if(k.length===2){var a=P[k[0]],b=P[k[1]];d0=Math.hypot(a.x-b.x,a.y-b.y);s0=s;}});
+zb.addEventListener('pointermove',function(e){if(!P[e.pointerId])return;var k=Object.keys(P),o=P[e.pointerId];if(k.length===1){x+=e.clientX-o.x;y+=e.clientY-o.y;if(Math.abs(e.clientX-o.x)+Math.abs(e.clientY-o.y)>2)moved=true;P[e.pointerId]={x:e.clientX,y:e.clientY};clamp();ap();}else if(k.length===2){P[e.pointerId]={x:e.clientX,y:e.clientY};var a=P[k[0]],b=P[k[1]];moved=true;zoomAt((a.x+b.x)/2,(a.y+b.y)/2,s0*Math.hypot(a.x-b.x,a.y-b.y)/d0);}});
+function up(e){if(!P[e.pointerId])return;var wasOne=Object.keys(P).length===1;delete P[e.pointerId];if(wasOne&&!moved){var n=Date.now();if(n-last<300){zoomAt(e.clientX,e.clientY,s>mn*1.5?mn:mn*3);last=0;}else last=n;}}
+zb.addEventListener('pointerup',up);zb.addEventListener('pointercancel',function(e){delete P[e.pointerId];});
+})();
+</script>
+<script>
+(function(){var d=document.documentElement,b=document.getElementById('th');if(!b)return;
+var mq=window.matchMedia?matchMedia('(prefers-color-scheme: dark)'):null;
+function cur(){return d.getAttribute('data-theme')||(mq&&mq.matches?'dark':'light');}
+function lab(){b.textContent=cur()==='dark'?'Light':'Dark';}
+b.addEventListener('click',function(){var n=cur()==='dark'?'light':'dark';d.setAttribute('data-theme',n);try{localStorage.setItem('theme',n);}catch(e){}lab();});
+if(mq&&mq.addEventListener)mq.addEventListener('change',lab);lab();})();
+</script>
+<script>
+(function(){
+var h=document.documentElement;
+if(!/(^|\s)k(\s|$)/.test(h.className))return;
+try{
+var main=document.querySelector('main');if(!main)return;
+var G=32,W=0,PH=0,pg=0,np=1,fs=1.25,KEY='kpg:'+location.pathname,tm=null;
+function ls(k,v){try{if(v===undefined)return localStorage.getItem(k);localStorage.setItem(k,v);}catch(e){}return null;}
+var s0=parseFloat(ls('kfs'));if(s0>0.8&&s0<2.6)fs=s0;
+var kpn=main.querySelector('#kpn'),dP=kpn?kpn.getAttribute('data-prev'):'',dN=kpn?kpn.getAttribute('data-next'):'',lP=kpn?kpn.getAttribute('data-pl'):'',lN=kpn?kpn.getAttribute('data-nl'):'';
+var kp=document.createElement('div');kp.id='kp';
+while(main.firstChild)kp.appendChild(main.firstChild);
+main.appendChild(kp);
+var f=document.createElement('div');f.id='kf';
+// One bar at the top, so the whole screen below it is for reading: the site's own links (Index, Contents) first, then the page controls
+var nav='',tl=document.querySelectorAll('.top a.btn');
+for(var t=0;t<tl.length;t++){if(tl[t].id==='kt'||tl[t].getAttribute('aria-label'))continue;nav+='<a href="'+tl[t].getAttribute('href')+'">'+(tl[t].textContent||'').replace(/^\s*\u2630\s*/,'')+'</a>';}
+f.innerHTML=nav+'<button id="kfm" type="button">A&minus;</button><button id="kfp" type="button">A+</button><button id="kpv" type="button">&lsaquo; Back</button><span id="kn">1 / 1</span><button id="knx" type="button">Next &rsaquo;</button><a href="?kindle=0">Exit</a>';
+main.parentNode.insertBefore(f,main);
+h.className+=' kp';
+var kn=document.getElementById('kn'),bp=document.getElementById('kpv'),bn=document.getElementById('knx');
+function lay(keep){
+  var fr=np>1?pg/(np-1):0;
+  document.body.style.height=window.innerHeight+'px';
+  document.body.style.fontSize=fs+'em';
+  var cs=getComputedStyle(main);
+  W=Math.floor(main.clientWidth-parseFloat(cs.paddingLeft)-parseFloat(cs.paddingRight));
+  PH=Math.floor(main.clientHeight-parseFloat(cs.paddingTop)-parseFloat(cs.paddingBottom));
+  if(W<100||PH<100)return;
+  kp.style.width=W+'px';kp.style.height=PH+'px';
+  kp.style.webkitColumnWidth=W+'px';kp.style.columnWidth=W+'px';
+  kp.style.webkitColumnGap=G+'px';kp.style.columnGap=G+'px';
+  var im=kp.getElementsByTagName('img');
+  for(var i=0;i<im.length;i++)im[i].style.maxHeight=(PH-12)+'px';
+  var r0=kp.getBoundingClientRect().left,le=kp.lastElementChild,rt=le?le.getBoundingClientRect().right-r0:0;
+  var w=Math.max(kp.scrollWidth,rt);
+  np=Math.max(1,Math.ceil((w+G-4)/(W+G)));
+  pg=keep===false?pg:Math.round(fr*(np-1));
+  pg=Math.max(0,Math.min(np-1,pg));
+}
+function show(){
+  var tx='translateX('+(-pg*(W+G))+'px)';
+  kp.style.webkitTransform=tx;kp.style.transform=tx;
+  kn.textContent=(pg+1)+' / '+np;
+  bp.disabled=pg<=0&&!dP;bn.disabled=pg>=np-1&&!dN;
+  bp.innerHTML=(pg<=0&&dP)?'&lsaquo; Previous '+lP:'&lsaquo; Back';
+  bn.innerHTML=(pg>=np-1&&dN)?'Next '+lN+' &rsaquo;':'Next &rsaquo;';
+  main.scrollLeft=0;main.scrollTop=0;window.scrollTo(0,0);
+  ls(KEY,np>1?String(pg/(np-1)):'0');
+}
+function go(n){pg=Math.max(0,Math.min(np-1,n));show();}
+// At the last page Next goes on to the next chapter (or the next book); at the first page Back goes to the end of the previous one
+function leave(href,toEnd){try{var u=document.createElement('a');u.href=href;ls('kpg:'+u.pathname,toEnd?'1':'0');}catch(e){}location.href=href;}
+function nextP(){if(pg<np-1)go(pg+1);else if(dN)leave(dN,false);}
+function prevP(){if(pg>0)go(pg-1);else if(dP)leave(dP,true);}
+function sched(){clearTimeout(tm);tm=setTimeout(function(){lay(true);show();},60);}
+function toId(id){
+  var el=id&&document.getElementById(id);if(!el)return false;
+  var d=el.getBoundingClientRect().left-kp.getBoundingClientRect().left;
+  go(Math.floor((d+2)/(W+G)));return true;
+}
+function closest(n,sel){
+  var m=Element.prototype.matches||Element.prototype.webkitMatchesSelector||Element.prototype.msMatchesSelector;
+  while(n&&n.nodeType===1){if(m.call(n,sel))return n;n=n.parentNode;}
+  return null;
+}
+lay(false);
+var hid=location.hash?decodeURIComponent(location.hash.slice(1)):'';
+if(!(hid&&toId(hid))){
+  var sv=parseFloat(ls(KEY));
+  if(sv>=0&&sv<=1)pg=Math.round(sv*(np-1));
+  show();
+}
+document.addEventListener('click',function(e){
+  var n=e.target,a=closest(n,'a[href^="#"]');
+  if(a&&closest(a,'#kp')){e.preventDefault();toId(decodeURIComponent(a.getAttribute('href').slice(1)));return;}
+  if(closest(n,'a,button,summary,input,#kf,#zb,#zx,.top')||n.tagName==='IMG')return;
+  if(e.clientX/window.innerWidth<0.3)prevP();else nextP();
+});
+bp.addEventListener('click',prevP);
+bn.addEventListener('click',nextP);
+document.getElementById('kfm').addEventListener('click',function(){fs=Math.max(0.9,Math.round((fs-0.1)*10)/10);ls('kfs',String(fs));lay(true);show();});
+document.getElementById('kfp').addEventListener('click',function(){fs=Math.min(2.4,Math.round((fs+0.1)*10)/10);ls('kfs',String(fs));lay(true);show();});
+document.addEventListener('keydown',function(e){
+  var k=e.key;
+  if(k==='ArrowRight'||k==='PageDown'||k===' ')nextP();
+  else if(k==='ArrowLeft'||k==='PageUp')prevP();
+});
+main.addEventListener('scroll',function(){main.scrollLeft=0;main.scrollTop=0;});
+window.addEventListener('resize',sched);window.addEventListener('orientationchange',sched);window.addEventListener('load',sched);
+document.addEventListener('toggle',sched,true);
+kp.addEventListener('load',function(e){if(e.target&&e.target.tagName==='IMG')sched();},true);
+}catch(err){h.className=h.className.replace(/(^|\s)kp(\s|$)/,' ');}
+})();
+</script></body></html>

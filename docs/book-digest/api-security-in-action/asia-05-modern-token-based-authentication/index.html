@@ -1,0 +1,583 @@
+<!doctype html>
+<html lang="en-GB"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex,nofollow,noarchive,nosnippet">
+<meta name="referrer" content="no-referrer">
+<title>API Security in Action 5: Modern token-based authentication</title>
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/book-digest/style.css">
+<script>
+(function(){var d=document.documentElement,q=location.search,m=null;
+try{var th=localStorage.getItem('theme');if(th=='dark'||th=='light')d.setAttribute('data-theme',th);}catch(e){}
+try{if(/[?&]kindle=1/.test(q)){localStorage.setItem('kmode','1');document.cookie='kmode=1;path=/book-digest;max-age=31536000';}
+else if(/[?&]kindle=0/.test(q)){localStorage.setItem('kmode','0');document.cookie='kmode=0;path=/book-digest;max-age=31536000';}}catch(e){}
+try{m=localStorage.getItem('kmode');}catch(e){}
+if(m===null){var c=document.cookie.match(/(?:^|; )kmode=(\d)/);if(c)m=c[1];}
+if(/[?&]kindle=1/.test(q))m='1';else if(/[?&]kindle=0/.test(q))m='0';
+if(m==='1'||(m!=='0'&&/Kindle|Silk|KF[A-Z]{2,}|Kobo/i.test(navigator.userAgent))){d.className+=' k';d.setAttribute('data-theme','light');}})();
+</script></head><body>
+<div class="top"><a class="btn" href="/book-digest/">&#9776; Index</a><a class="btn" href="/book-digest/api-security-in-action/">Contents</a><span class="ttl">Api Security In Action</span><span class="sp"></span><a class="btn" href="/book-digest/api-security-in-action/asia-04-session-cookie-authentication/" aria-label="Previous">&lsaquo; Prev</a><a class="btn" href="/book-digest/api-security-in-action/asia-06-self-contained-tokens-and-jwts/" aria-label="Next">Next &rsaquo;</a><button class="btn" id="th" type="button" title="Switch between light and dark theme">Dark</button><a class="btn" id="kt" href="?kindle=1" title="Page-turning view for e-readers">Kindle</a></div>
+<main>
+<div id="kpn" hidden data-prev="/book-digest/api-security-in-action/asia-04-session-cookie-authentication/" data-pl="chapter" data-next="/book-digest/api-security-in-action/asia-06-self-contained-tokens-and-jwts/" data-nl="chapter"></div><h1 id="api-security-in-action-5-modern-token-based-authentication">API Security in Action 5: Modern token-based authentication</h1>
+<p>Source: Neil Madden, <em>API Security in Action</em> (Manning, 2021), chapter 5. Previous: <a href="/book-digest/api-security-in-action/asia-04-session-cookie-authentication/">API Security in Action 4: Session cookie authentication</a>. Next: <a href="/book-digest/api-security-in-action/asia-06-self-contained-tokens-and-jwts/">API Security in Action 6: Self-contained tokens and JWTs</a>.</p>
+<div class="callout c-abstract"><div class="callout-title">Takeaways</div><div class="callout-body">
+<ul>
+<li><strong>CORS</strong> (2013) relaxes the same-origin policy. The browser sends an <code>OPTIONS</code> <strong>preflight</strong>, and the API answers with <code>Access-Control-Allow-*</code> headers that echo only <strong>exactly matched</strong> trusted origins, plus <code>Vary: Origin</code>.</li>
+<li>Cookies across origins are fragile:
+<ul>
+<li>They need <code>Allow-Credentials</code> on both responses and <code>credentials: 'include'</code> in the client.</li>
+<li>They clash with SameSite.</li>
+<li>Browsers increasingly block them.</li>
+</ul>
+</li>
+<li>The replacement for each part of the cookie bundle:
+<ul>
+<li>a <strong>database token store</strong>, with 160-bit ids from <code>SecureRandom</code>;</li>
+<li>the <strong>Bearer</strong> scheme (RFC 6750) to send the token;</li>
+<li><strong>Web Storage</strong> (<code>localStorage</code>) to keep it on the client.</li>
+</ul>
+</li>
+<li>Web Storage removes CSRF, but any <strong>XSS</strong> can read it. Madden says there is no reasonable defence once an attacker has XSS, so eliminating XSS comes first; CSP and Trusted Types add hardening.</li>
+<li>Harden the token database in three ways:
+<ul>
+<li><strong>hash</strong> the stored ids (SHA-256);</li>
+<li>add an <strong>HMAC-SHA256 tag</strong> keyed from a PKCS #12 keystore, checked in constant time before any lookup;</li>
+<li>use <strong>least-privilege accounts</strong> (CQRS) and <strong>row-level security</strong>.</li>
+</ul>
+</li>
+</ul>
+</div></div>
+<h2 id="5-1-allowing-cross-domain-requests-with-cors">5.1 Allowing cross-domain requests with CORS</h2>
+<ul>
+<li>Marketing's new domain <code>nat.tr</code> breaks cookie login for three reasons:
+<ul>
+<li>the JSON <code>Content-Type</code> is not a simple request, so the SOP blocks it;</li>
+<li>browsers ignore <code>Set-Cookie</code> on cross-origin responses;</li>
+<li>the new site cannot read the anti-CSRF token.</li>
+</ul>
+</li>
+<li>To simulate this, run a second Natter copy on port 9999: <code>port(...)</code> plus <code>mvn clean compile exec:java -Dexec.args=9999</code>. A different port is a different origin.</li>
+</ul>
+<h3 id="5-1-1-preflight-requests">5.1.1 Preflight requests</h3>
+<p><img src="/book-digest/api-security-in-action/img/asia-05-preflight.svg" alt="CORS preflight" loading="lazy" /></p>
+<ul>
+<li>A <strong>preflight</strong> is an <code>OPTIONS</code> request the browser sends before a request the SOP would block
+<ul>
+<li>It carries <code>Origin</code>, <code>Access-Control-Request-Method</code> and <code>Access-Control-Request-Headers</code></li>
+<li>If the server's answer does not cover the request, or has no CORS headers, the browser blocks it.</li>
+</ul>
+</li>
+</ul>
+<h3 id="5-1-2-cors-headers">5.1.2 CORS headers</h3>
+<table>
+<thead>
+<tr>
+<th>Header</th>
+<th>Sent on</th>
+<th>Meaning</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>Access-Control-Allow-Origin</code></td>
+<td>Both</td>
+<td>One origin, or <code>*</code> for any</td>
+</tr>
+<tr>
+<td><code>Access-Control-Allow-Headers</code></td>
+<td>Preflight</td>
+<td>Non-simple request headers allowed (<code>*</code> allowed)</td>
+</tr>
+<tr>
+<td><code>Access-Control-Allow-Methods</code></td>
+<td>Preflight</td>
+<td>Methods allowed (<code>*</code> allowed)</td>
+</tr>
+<tr>
+<td><code>Access-Control-Allow-Credentials</code></td>
+<td>Both</td>
+<td>Send cookies, saved Basic/Digest passwords and TLS client certificates. With <code>true</code>, no header may use <code>*</code></td>
+</tr>
+<tr>
+<td><code>Access-Control-Max-Age</code></td>
+<td>Preflight</td>
+<td>Cache lifetime for the preflight; browsers cap it (Chrome at 10 minutes at the time)</td>
+</tr>
+<tr>
+<td><code>Access-Control-Expose-Headers</code></td>
+<td>Actual</td>
+<td>Non-standard response headers that scripts may read</td>
+</tr>
+</tbody>
+</table>
+<ul>
+<li><code>Allow-Origin</code> holds a single value
+<ul>
+<li>To allow several origins, compare <code>Origin</code> with an allow-list and <strong>echo it only on an exact match</strong>, which avoids the header-injection risk of chapter 2</li>
+<li>Add <code>Vary: Origin</code> so caches key on the origin.</li>
+</ul>
+</li>
+</ul>
+<h3 id="5-1-3-adding-cors-headers-to-natter">5.1.3 Adding CORS headers to Natter</h3>
+<pre class="hl"><code><span class="c1">// CorsFilter.java (listing 5.1, cookie version)</span>
+<span class="kd">class</span> <span class="nc">CorsFilter</span><span class="w"> </span><span class="kd">implements</span><span class="w"> </span><span class="n">Filter</span><span class="w"> </span><span class="p">{</span>
+<span class="w">    </span><span class="kd">private</span><span class="w"> </span><span class="kd">final</span><span class="w"> </span><span class="n">Set</span><span class="o">&lt;</span><span class="n">String</span><span class="o">&gt;</span><span class="w"> </span><span class="n">allowedOrigins</span><span class="p">;</span>
+
+<span class="w">    </span><span class="n">CorsFilter</span><span class="p">(</span><span class="n">Set</span><span class="o">&lt;</span><span class="n">String</span><span class="o">&gt;</span><span class="w"> </span><span class="n">allowedOrigins</span><span class="p">)</span><span class="w"> </span><span class="p">{</span>
+<span class="w">        </span><span class="k">this</span><span class="p">.</span><span class="na">allowedOrigins</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">allowedOrigins</span><span class="p">;</span>
+<span class="w">    </span><span class="p">}</span>
+
+<span class="w">    </span><span class="nd">@Override</span>
+<span class="w">    </span><span class="kd">public</span><span class="w"> </span><span class="kt">void</span><span class="w"> </span><span class="nf">handle</span><span class="p">(</span><span class="n">Request</span><span class="w"> </span><span class="n">request</span><span class="p">,</span><span class="w"> </span><span class="n">Response</span><span class="w"> </span><span class="n">response</span><span class="p">)</span><span class="w"> </span><span class="p">{</span>
+<span class="w">        </span><span class="kd">var</span><span class="w"> </span><span class="n">origin</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">request</span><span class="p">.</span><span class="na">headers</span><span class="p">(</span><span class="s">"Origin"</span><span class="p">);</span>
+<span class="w">        </span><span class="k">if</span><span class="w"> </span><span class="p">(</span><span class="n">origin</span><span class="w"> </span><span class="o">!=</span><span class="w"> </span><span class="kc">null</span><span class="w"> </span><span class="o">&amp;&amp;</span><span class="w"> </span><span class="n">allowedOrigins</span><span class="p">.</span><span class="na">contains</span><span class="p">(</span><span class="n">origin</span><span class="p">))</span><span class="w"> </span><span class="p">{</span>
+<span class="w">            </span><span class="n">response</span><span class="p">.</span><span class="na">header</span><span class="p">(</span><span class="s">"Access-Control-Allow-Origin"</span><span class="p">,</span><span class="w"> </span><span class="n">origin</span><span class="p">);</span>
+<span class="w">            </span><span class="n">response</span><span class="p">.</span><span class="na">header</span><span class="p">(</span><span class="s">"Access-Control-Allow-Credentials"</span><span class="p">,</span><span class="w"> </span><span class="s">"true"</span><span class="p">);</span>
+<span class="w">            </span><span class="n">response</span><span class="p">.</span><span class="na">header</span><span class="p">(</span><span class="s">"Vary"</span><span class="p">,</span><span class="w"> </span><span class="s">"Origin"</span><span class="p">);</span>
+<span class="w">        </span><span class="p">}</span>
+<span class="w">        </span><span class="k">if</span><span class="w"> </span><span class="p">(</span><span class="n">isPreflightRequest</span><span class="p">(</span><span class="n">request</span><span class="p">))</span><span class="w"> </span><span class="p">{</span>
+<span class="w">            </span><span class="k">if</span><span class="w"> </span><span class="p">(</span><span class="n">origin</span><span class="w"> </span><span class="o">==</span><span class="w"> </span><span class="kc">null</span><span class="w"> </span><span class="o">||</span><span class="w"> </span><span class="o">!</span><span class="n">allowedOrigins</span><span class="p">.</span><span class="na">contains</span><span class="p">(</span><span class="n">origin</span><span class="p">))</span><span class="w"> </span><span class="p">{</span>
+<span class="w">                </span><span class="n">halt</span><span class="p">(</span><span class="mi">403</span><span class="p">);</span>
+<span class="w">            </span><span class="p">}</span>
+<span class="w">            </span><span class="n">response</span><span class="p">.</span><span class="na">header</span><span class="p">(</span><span class="s">"Access-Control-Allow-Headers"</span><span class="p">,</span>
+<span class="w">                </span><span class="s">"Content-Type, Authorization, X-CSRF-Token"</span><span class="p">);</span>
+<span class="w">            </span><span class="n">response</span><span class="p">.</span><span class="na">header</span><span class="p">(</span><span class="s">"Access-Control-Allow-Methods"</span><span class="p">,</span>
+<span class="w">                </span><span class="s">"GET, POST, DELETE"</span><span class="p">);</span>
+<span class="w">            </span><span class="n">halt</span><span class="p">(</span><span class="mi">204</span><span class="p">);</span>
+<span class="w">        </span><span class="p">}</span>
+<span class="w">    </span><span class="p">}</span>
+
+<span class="w">    </span><span class="kd">private</span><span class="w"> </span><span class="kt">boolean</span><span class="w"> </span><span class="nf">isPreflightRequest</span><span class="p">(</span><span class="n">Request</span><span class="w"> </span><span class="n">request</span><span class="p">)</span><span class="w"> </span><span class="p">{</span>
+<span class="w">        </span><span class="k">return</span><span class="w"> </span><span class="s">"OPTIONS"</span><span class="p">.</span><span class="na">equals</span><span class="p">(</span><span class="n">request</span><span class="p">.</span><span class="na">requestMethod</span><span class="p">())</span>
+<span class="w">            </span><span class="o">&amp;&amp;</span><span class="w"> </span><span class="n">request</span><span class="p">.</span><span class="na">headers</span><span class="p">().</span><span class="na">contains</span><span class="p">(</span><span class="s">"Access-Control-Request-Method"</span><span class="p">);</span>
+<span class="w">    </span><span class="p">}</span>
+<span class="p">}</span>
+</code></pre>
+<ul>
+<li>The recommended preflight responses are <strong>403</strong> for a disallowed origin and <strong>204</strong> for an allowed one.</li>
+<li>Register the filter <strong>after rate-limiting and before authentication</strong>, since preflights carry no credentials: <code>before(new CorsFilter(Set.of(&quot;https://localhost:9999&quot;)))</code>
+<ul>
+<li>The same-origin UI on 4567 needs no entry.</li>
+</ul>
+</li>
+<li>Cookies need <strong>both</strong> sides to opt in:
+<ul>
+<li>the API sends <code>Allow-Credentials: true</code> on the preflight <strong>and</strong> the actual response;</li>
+<li>the client's <code>fetch</code> sets <code>credentials: 'include'</code>, or the browser drops <code>Set-Cookie</code>.</li>
+</ul>
+</li>
+<li><strong>CORS and SameSite conflict</strong>:
+<ul>
+<li>a SameSite cookie is never sent cross-site, whatever the CORS policy says, except between sub-domains of one site</li>
+<li>Chrome 80 (February 2020) planned <code>SameSite=lax</code> by default, and the rollout was paused for COVID-19</li>
+<li>Cross-site cookies now need <code>SameSite=none; Secure</code>, which some browsers mishandle</li>
+<li>Madden's conclusion is that cookies are heading for same-site use only.</li>
+</ul>
+</li>
+</ul>
+<h2 id="5-2-tokens-without-cookies">5.2 Tokens without cookies</h2>
+<ul>
+<li>Cookies bundle three parts of token-based authentication. Each needs a replacement:</li>
+</ul>
+<p><img src="/book-digest/api-security-in-action/img/asia-05-replace-cookies.svg" alt="Replacing cookies" loading="lazy" /></p>
+<h3 id="5-2-1-storing-token-state-in-a-database">5.2.1 Storing token state in a database</h3>
+<ul>
+<li>One <code>tokens</code> table holds <code>token_id</code>, <code>user_id</code>, <code>expiry</code> and a JSON <code>attributes</code> column, with <code>SELECT, INSERT, DELETE</code> granted to <code>natter_api_user</code>.</li>
+<li>Many production systems use <strong>Redis</strong> or a NoSQL store instead, because tokens are simple and rarely change
+<ul>
+<li>Whatever the store, <strong>deletion must be consistent</strong>: a revoked token must never come back</li>
+<li>Jepsen (<a href="https://jepsen.io/analyses" target="_blank" rel="noopener noreferrer">https://jepsen.io/analyses</a>) tests databases for this.</li>
+</ul>
+</li>
+<li>Never use a database sequence as a token id, because sequences are predictable. Generate ids from a <strong>cryptographically secure RNG</strong>:
+<ul>
+<li>Java: <code>SecureRandom</code>;</li>
+<li>Linux: <code>/dev/urandom</code> or <code>getrandom(2)</code>;</li>
+<li>Windows: <code>RtlGenRandom()</code>.</li>
+</ul>
+</li>
+<li><strong>Entropy</strong>:
+<ul>
+<li>128 bits means a 1 in 2^128 chance of any one value. 128 bits is the minimum for long-lived secrets</li>
+<li>use 160 or more for many long-lived tokens. Natter uses 20 bytes (160 bits).</li>
+</ul>
+</li>
+<li>Operating systems do not &quot;run out of entropy&quot;; that is a myth. About 256 seeded bits suffice, with two exceptions:
+<ul>
+<li>early boot;</li>
+<li>repeatedly resumed VM snapshots.</li>
+</ul>
+</li>
+<li>Avoid the blocking <code>/dev/random</code>
+<ul>
+<li>the JVM option <code>-Djava.security.egd=file:/dev/urandom</code> uses the non-blocking device. Ferguson, Schneier and Kohno's <em>Cryptography Engineering</em>, chapter 9, covers OS randomness in depth.</li>
+</ul>
+</li>
+</ul>
+<pre class="hl"><code><span class="c1">// DatabaseTokenStore.java (listing 5.3, abridged)</span>
+<span class="kd">public</span><span class="w"> </span><span class="kd">class</span> <span class="nc">DatabaseTokenStore</span><span class="w"> </span><span class="kd">implements</span><span class="w"> </span><span class="n">TokenStore</span><span class="w"> </span><span class="p">{</span>
+<span class="w">    </span><span class="kd">private</span><span class="w"> </span><span class="kd">final</span><span class="w"> </span><span class="n">Database</span><span class="w"> </span><span class="n">database</span><span class="p">;</span>
+<span class="w">    </span><span class="kd">private</span><span class="w"> </span><span class="kd">final</span><span class="w"> </span><span class="n">SecureRandom</span><span class="w"> </span><span class="n">secureRandom</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="k">new</span><span class="w"> </span><span class="n">SecureRandom</span><span class="p">();</span>
+
+<span class="w">    </span><span class="kd">private</span><span class="w"> </span><span class="n">String</span><span class="w"> </span><span class="nf">randomId</span><span class="p">()</span><span class="w"> </span><span class="p">{</span>
+<span class="w">        </span><span class="kd">var</span><span class="w"> </span><span class="n">bytes</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="k">new</span><span class="w"> </span><span class="kt">byte</span><span class="o">[</span><span class="mi">20</span><span class="o">]</span><span class="p">;</span>
+<span class="w">        </span><span class="n">secureRandom</span><span class="p">.</span><span class="na">nextBytes</span><span class="p">(</span><span class="n">bytes</span><span class="p">);</span>
+<span class="w">        </span><span class="k">return</span><span class="w"> </span><span class="n">Base64url</span><span class="p">.</span><span class="na">encode</span><span class="p">(</span><span class="n">bytes</span><span class="p">);</span>
+<span class="w">    </span><span class="p">}</span>
+
+<span class="w">    </span><span class="nd">@Override</span>
+<span class="w">    </span><span class="kd">public</span><span class="w"> </span><span class="n">String</span><span class="w"> </span><span class="nf">create</span><span class="p">(</span><span class="n">Request</span><span class="w"> </span><span class="n">request</span><span class="p">,</span><span class="w"> </span><span class="n">Token</span><span class="w"> </span><span class="n">token</span><span class="p">)</span><span class="w"> </span><span class="p">{</span>
+<span class="w">        </span><span class="kd">var</span><span class="w"> </span><span class="n">tokenId</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">randomId</span><span class="p">();</span>
+<span class="w">        </span><span class="kd">var</span><span class="w"> </span><span class="n">attrs</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="k">new</span><span class="w"> </span><span class="n">JSONObject</span><span class="p">(</span><span class="n">token</span><span class="p">.</span><span class="na">attributes</span><span class="p">).</span><span class="na">toString</span><span class="p">();</span>
+<span class="w">        </span><span class="n">database</span><span class="p">.</span><span class="na">updateUnique</span><span class="p">(</span><span class="s">"INSERT INTO "</span><span class="w"> </span><span class="o">+</span>
+<span class="w">            </span><span class="s">"tokens(token_id, user_id, expiry, attributes) "</span><span class="w"> </span><span class="o">+</span>
+<span class="w">            </span><span class="s">"VALUES(?, ?, ?, ?)"</span><span class="p">,</span><span class="w"> </span><span class="n">tokenId</span><span class="p">,</span><span class="w"> </span><span class="n">token</span><span class="p">.</span><span class="na">username</span><span class="p">,</span>
+<span class="w">            </span><span class="n">token</span><span class="p">.</span><span class="na">expiry</span><span class="p">,</span><span class="w"> </span><span class="n">attrs</span><span class="p">);</span>
+<span class="w">        </span><span class="k">return</span><span class="w"> </span><span class="n">tokenId</span><span class="p">;</span>
+<span class="w">    </span><span class="p">}</span>
+
+<span class="w">    </span><span class="nd">@Override</span>
+<span class="w">    </span><span class="kd">public</span><span class="w"> </span><span class="kt">void</span><span class="w"> </span><span class="nf">revoke</span><span class="p">(</span><span class="n">Request</span><span class="w"> </span><span class="n">request</span><span class="p">,</span><span class="w"> </span><span class="n">String</span><span class="w"> </span><span class="n">tokenId</span><span class="p">)</span><span class="w"> </span><span class="p">{</span>
+<span class="w">        </span><span class="n">database</span><span class="p">.</span><span class="na">update</span><span class="p">(</span><span class="s">"DELETE FROM tokens WHERE token_id = ?"</span><span class="p">,</span><span class="w"> </span><span class="n">tokenId</span><span class="p">);</span>
+<span class="w">    </span><span class="p">}</span>
+<span class="p">}</span>
+</code></pre>
+<h3 id="5-2-2-the-bearer-authentication-scheme">5.2.2 The Bearer authentication scheme</h3>
+<ul>
+<li>A <strong>bearer token</strong> works for whoever holds it. That lets a user hand access to a third party without revealing credentials, and equally lets a thief use a stolen one.</li>
+<li>The scheme is RFC 6750 (from OAuth2): <code>Authorization: Bearer QDAmQ9TStkDCpVK5A9kFowtYn2k</code>.</li>
+<li>Challenges bring the API back into line with the HTTP standard:
+<ul>
+<li><code>WWW-Authenticate: Bearer</code> when credentials are missing;</li>
+<li><code>WWW-Authenticate: Bearer realm=&quot;users&quot;, error=&quot;invalid_token&quot;, error_description=&quot;Token has expired&quot;</code> when the token is bad.</li>
+</ul>
+</li>
+<li>A different <code>realm</code> (<code>users</code> versus <code>admins</code>) tells clients to fetch a token from a different login endpoint.</li>
+<li><code>validateToken</code> and <code>logout</code> read the token from <code>Authorization</code> only when the header starts with <code>&quot;Bearer &quot;</code>, leaving Basic working at the login endpoint.</li>
+</ul>
+<h3 id="5-2-3-deleting-expired-tokens">5.2.3 Deleting expired tokens</h3>
+<ul>
+<li>A table that only grows is also a DoS vector, because an attacker could log in repeatedly
+<ul>
+<li>Run <code>DELETE FROM tokens WHERE expiry &lt; current_timestamp</code> on an <code>expiry</code> index every 10 minutes from a scheduled executor.</li>
+</ul>
+</li>
+<li>A cleanup REST endpoint is an alternative, but it must be authenticated or rate-limited.</li>
+</ul>
+<h3 id="5-2-4-storing-tokens-in-web-storage">5.2.4 Storing tokens in Web Storage</h3>
+<ul>
+<li>HTML5 offers <strong>Web Storage</strong> (<code>localStorage</code>, <code>sessionStorage</code>) and <strong>IndexedDB</strong>. Both hold far more than cookies (about 4 KB per domain), and IndexedDB usually needs user consent.</li>
+<li><code>sessionStorage</code> is <strong>per tab</strong>: a new tab means a new login, and logging out of one tab leaves the others logged in. So use <code>localStorage</code>, which survives restarts.</li>
+<li>Storage is scoped to the <strong>origin</strong>. Sibling sub-domains can share it only if both set <code>document.domain</code> to their parent domain.</li>
+<li>The client changes are small: <code>localStorage.setItem('token', json.token)</code> after login, and <code>localStorage.getItem('token')</code> sent as <code>Authorization: Bearer ...</code>.</li>
+</ul>
+<h3 id="5-2-5-updating-the-cors-filter">5.2.5 Updating the CORS filter</h3>
+<ul>
+<li>Without cookies, drop <code>Access-Control-Allow-Credentials</code> and <code>X-CSRF-Token</code>, and remove <code>credentials: 'include'</code> from <code>login.js</code>
+<ul>
+<li>If the client still requests credentials mode while CORS refuses it, the browser blocks the request entirely.</li>
+</ul>
+</li>
+<li><code>*</code> would now be safe for origins, but Madden keeps the allow-list unless the API really is open to all.</li>
+</ul>
+<h3 id="5-2-6-xss-attacks-on-web-storage">5.2.6 XSS attacks on Web Storage</h3>
+<ul>
+<li>An <code>HttpOnly</code> cookie hides from JavaScript; Web Storage does not
+<ul>
+<li><strong>Exfiltration</strong> means silently sending tokens to the attacker</li>
+<li>The book's listing 5.8 shows an injected script copying every <code>localStorage</code> item into image URLs that point at an attacker's server, because browsers fetch an image's <code>src</code> eagerly</li>
+<li>Madden credits the technique to Jim Manico.</li>
+</ul>
+</li>
+<li><code>HttpOnly</code> gives limited help. XSS can simply <strong>send requests from inside the victim's browser</strong>, which defeats CSRF defences too
+<ul>
+<li>frameworks such as BeEF (<a href="https://beefproject.com" target="_blank" rel="noopener noreferrer">https://beefproject.com</a>) make that routine.</li>
+</ul>
+</li>
+<li>Madden's verdict is that there is no reasonable defence once XSS is exploitable, so preventing XSS comes first. Two hardening technologies help:
+<ul>
+<li><strong>Content-Security-Policy</strong> controls which scripts and resources a page can load.</li>
+<li><strong>Trusted Types</strong>, then an experimental Google proposal, blocks raw strings from reaching sinks such as <code>.innerHTML</code>, which targets DOM-based XSS.</li>
+</ul>
+</li>
+</ul>
+<h2 id="5-3-hardening-database-token-storage">5.3 Hardening database token storage</h2>
+<p><img src="/book-digest/api-security-in-action/img/asia-05-db-threats.svg" alt="Database threats" loading="lazy" /></p>
+<ul>
+<li>A stolen token database exposes <strong>every</strong> logged-in user. First, isolate the database from external clients and use TLS between it and the API.</li>
+</ul>
+<h3 id="5-3-1-hashing-database-tokens">5.3.1 Hashing database tokens</h3>
+<ul>
+<li>Tokens are credentials, so store <code>SHA-256(tokenId)</code>. A fast hash is fine because the ids are high-entropy; the client keeps the unhashed id, and lookups hash the presented value.</li>
+</ul>
+<h3 id="5-3-2-authenticating-tokens-with-hmac">5.3.2 Authenticating tokens with HMAC</h3>
+<ul>
+<li>Hashing still lets an attacker with <strong>write</strong> access insert tokens. Database comparisons are also not constant-time.</li>
+<li>A <strong>MAC</strong> computes a short tag from a message and a <strong>secret key</strong>: change the message and the tag changes, and nobody without the key can compute a valid tag
+<ul>
+<li><strong>HMAC-SHA-256</strong> takes a 256-bit key and produces a 256-bit tag.</li>
+</ul>
+</li>
+<li>Never build your own MAC from a hash; use HMAC. Madden recommends Aumasson's <em>Serious Cryptography</em> for further reading.</li>
+</ul>
+<p><img src="/book-digest/api-security-in-action/img/asia-05-hmac.svg" alt="HMAC tokens" loading="lazy" /></p>
+<pre class="hl"><code><span class="c1">// HmacTokenStore.java (listings 5.10 and 5.11, abridged)</span>
+<span class="kd">public</span><span class="w"> </span><span class="kd">class</span> <span class="nc">HmacTokenStore</span><span class="w"> </span><span class="kd">implements</span><span class="w"> </span><span class="n">TokenStore</span><span class="w"> </span><span class="p">{</span>
+<span class="w">    </span><span class="kd">private</span><span class="w"> </span><span class="kd">final</span><span class="w"> </span><span class="n">TokenStore</span><span class="w"> </span><span class="n">delegate</span><span class="p">;</span>
+<span class="w">    </span><span class="kd">private</span><span class="w"> </span><span class="kd">final</span><span class="w"> </span><span class="n">Key</span><span class="w"> </span><span class="n">macKey</span><span class="p">;</span>
+
+<span class="w">    </span><span class="nd">@Override</span>
+<span class="w">    </span><span class="kd">public</span><span class="w"> </span><span class="n">String</span><span class="w"> </span><span class="nf">create</span><span class="p">(</span><span class="n">Request</span><span class="w"> </span><span class="n">request</span><span class="p">,</span><span class="w"> </span><span class="n">Token</span><span class="w"> </span><span class="n">token</span><span class="p">)</span><span class="w"> </span><span class="p">{</span>
+<span class="w">        </span><span class="kd">var</span><span class="w"> </span><span class="n">tokenId</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">delegate</span><span class="p">.</span><span class="na">create</span><span class="p">(</span><span class="n">request</span><span class="p">,</span><span class="w"> </span><span class="n">token</span><span class="p">);</span>
+<span class="w">        </span><span class="kd">var</span><span class="w"> </span><span class="n">tag</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">hmac</span><span class="p">(</span><span class="n">tokenId</span><span class="p">);</span>
+<span class="w">        </span><span class="k">return</span><span class="w"> </span><span class="n">tokenId</span><span class="w"> </span><span class="o">+</span><span class="w"> </span><span class="sc">'.'</span><span class="w"> </span><span class="o">+</span><span class="w"> </span><span class="n">Base64url</span><span class="p">.</span><span class="na">encode</span><span class="p">(</span><span class="n">tag</span><span class="p">);</span>
+<span class="w">    </span><span class="p">}</span>
+
+<span class="w">    </span><span class="nd">@Override</span>
+<span class="w">    </span><span class="kd">public</span><span class="w"> </span><span class="n">Optional</span><span class="o">&lt;</span><span class="n">Token</span><span class="o">&gt;</span><span class="w"> </span><span class="nf">read</span><span class="p">(</span><span class="n">Request</span><span class="w"> </span><span class="n">request</span><span class="p">,</span><span class="w"> </span><span class="n">String</span><span class="w"> </span><span class="n">tokenId</span><span class="p">)</span><span class="w"> </span><span class="p">{</span>
+<span class="w">        </span><span class="kd">var</span><span class="w"> </span><span class="n">index</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">tokenId</span><span class="p">.</span><span class="na">lastIndexOf</span><span class="p">(</span><span class="sc">'.'</span><span class="p">);</span>
+<span class="w">        </span><span class="k">if</span><span class="w"> </span><span class="p">(</span><span class="n">index</span><span class="w"> </span><span class="o">==</span><span class="w"> </span><span class="o">-</span><span class="mi">1</span><span class="p">)</span><span class="w"> </span><span class="p">{</span>
+<span class="w">            </span><span class="k">return</span><span class="w"> </span><span class="n">Optional</span><span class="p">.</span><span class="na">empty</span><span class="p">();</span>
+<span class="w">        </span><span class="p">}</span>
+<span class="w">        </span><span class="kd">var</span><span class="w"> </span><span class="n">realTokenId</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">tokenId</span><span class="p">.</span><span class="na">substring</span><span class="p">(</span><span class="mi">0</span><span class="p">,</span><span class="w"> </span><span class="n">index</span><span class="p">);</span>
+<span class="w">        </span><span class="kd">var</span><span class="w"> </span><span class="n">provided</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">Base64url</span><span class="p">.</span><span class="na">decode</span><span class="p">(</span><span class="n">tokenId</span><span class="p">.</span><span class="na">substring</span><span class="p">(</span><span class="n">index</span><span class="w"> </span><span class="o">+</span><span class="w"> </span><span class="mi">1</span><span class="p">));</span>
+<span class="w">        </span><span class="kd">var</span><span class="w"> </span><span class="n">computed</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">hmac</span><span class="p">(</span><span class="n">realTokenId</span><span class="p">);</span>
+<span class="w">        </span><span class="k">if</span><span class="w"> </span><span class="p">(</span><span class="o">!</span><span class="n">MessageDigest</span><span class="p">.</span><span class="na">isEqual</span><span class="p">(</span><span class="n">provided</span><span class="p">,</span><span class="w"> </span><span class="n">computed</span><span class="p">))</span><span class="w"> </span><span class="p">{</span>
+<span class="w">            </span><span class="k">return</span><span class="w"> </span><span class="n">Optional</span><span class="p">.</span><span class="na">empty</span><span class="p">();</span>
+<span class="w">        </span><span class="p">}</span>
+<span class="w">        </span><span class="k">return</span><span class="w"> </span><span class="n">delegate</span><span class="p">.</span><span class="na">read</span><span class="p">(</span><span class="n">request</span><span class="p">,</span><span class="w"> </span><span class="n">realTokenId</span><span class="p">);</span>
+<span class="w">    </span><span class="p">}</span>
+
+<span class="w">    </span><span class="kd">private</span><span class="w"> </span><span class="kt">byte</span><span class="o">[]</span><span class="w"> </span><span class="nf">hmac</span><span class="p">(</span><span class="n">String</span><span class="w"> </span><span class="n">tokenId</span><span class="p">)</span><span class="w"> </span><span class="p">{</span>
+<span class="w">        </span><span class="k">try</span><span class="w"> </span><span class="p">{</span>
+<span class="w">            </span><span class="kd">var</span><span class="w"> </span><span class="n">mac</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">Mac</span><span class="p">.</span><span class="na">getInstance</span><span class="p">(</span><span class="n">macKey</span><span class="p">.</span><span class="na">getAlgorithm</span><span class="p">());</span>
+<span class="w">            </span><span class="n">mac</span><span class="p">.</span><span class="na">init</span><span class="p">(</span><span class="n">macKey</span><span class="p">);</span>
+<span class="w">            </span><span class="k">return</span><span class="w"> </span><span class="n">mac</span><span class="p">.</span><span class="na">doFinal</span><span class="p">(</span><span class="n">tokenId</span><span class="p">.</span><span class="na">getBytes</span><span class="p">(</span><span class="n">StandardCharsets</span><span class="p">.</span><span class="na">UTF_8</span><span class="p">));</span>
+<span class="w">        </span><span class="p">}</span><span class="w"> </span><span class="k">catch</span><span class="w"> </span><span class="p">(</span><span class="n">GeneralSecurityException</span><span class="w"> </span><span class="n">e</span><span class="p">)</span><span class="w"> </span><span class="p">{</span>
+<span class="w">            </span><span class="k">throw</span><span class="w"> </span><span class="k">new</span><span class="w"> </span><span class="n">RuntimeException</span><span class="p">(</span><span class="n">e</span><span class="p">);</span>
+<span class="w">        </span><span class="p">}</span>
+<span class="w">    </span><span class="p">}</span>
+<span class="p">}</span>
+</code></pre>
+<ul>
+<li>Every server needs the <strong>same key</strong>, and it must survive restarts
+<ul>
+<li>Keep it in a <strong>keystore</strong>, an encrypted, password-protected file of keys and certificates</li>
+<li>Use PKCS #12 (RFC 7292), the most secure format <code>keytool</code> supports.</li>
+</ul>
+</li>
+<li>Pass the keystore password in as <code>-Dkeystore.password=...</code>, never in source code, so developers do not know the production password
+<ul>
+<li>PKCS #12 uses one password for the store and every key.</li>
+</ul>
+</li>
+</ul>
+<pre class="hl"><code><span class="gp">$ </span>keytool<span class="w"> </span>-genseckey<span class="w"> </span>-keyalg<span class="w"> </span>HmacSHA256<span class="w"> </span>-keysize<span class="w"> </span><span class="m">256</span><span class="w"> </span><span class="se">\</span>
+<span class="w">    </span>-alias<span class="w"> </span>hmac-key<span class="w"> </span>-keystore<span class="w"> </span>keystore.p12<span class="w"> </span><span class="se">\</span>
+<span class="w">    </span>-storetype<span class="w"> </span>PKCS12<span class="w"> </span>-storepass<span class="w"> </span>changeit
+</code></pre>
+<ul>
+<li><code>Main</code> loads the key with <code>KeyStore.getInstance(&quot;PKCS12&quot;)</code> and wraps it: <code>new HmacTokenStore(databaseTokenStore, macKey)</code>.</li>
+<li>Tokens now look like <code>OrosINwKcJs93WcujdzqGxK-d9s.wOaaXO4_...</code>. A missing or altered tag gives <strong>401</strong>.</li>
+</ul>
+<h3 id="5-3-3-protecting-sensitive-attributes">5.3.3 Protecting sensitive attributes</h3>
+<ul>
+<li>Attributes such as login location are useful for access decisions but leak privacy if the database is read.</li>
+<li>Built-in database encryption protects only the raw files: query results come back decrypted, so it does nothing against SQL injection. Encrypting in the API is complex.</li>
+<li>Madden points to CipherSweet (<a href="https://ciphersweet.paragonie.com" target="_blank" rel="noopener noreferrer">https://ciphersweet.paragonie.com</a>), which had no Java version, and notes that all searchable encryption leaks something. His advice:
+<ul>
+<li>prioritise access controls;</li>
+<li>still enable provider encryption on third-party hosting;</li>
+<li>always encrypt backups.</li>
+</ul>
+</li>
+<li>An annotated encrypting store is at <a href="http://mng.bz/4B75" target="_blank" rel="noopener noreferrer">http://mng.bz/4B75</a>.</li>
+<li>Two least-privilege refinements:
+<ul>
+<li><strong>Separate database accounts</strong> for destructive work such as bulk deletion, a split that fits <strong>CQRS</strong> (<a href="https://martinfowler.com/bliki/CQRS.html" target="_blank" rel="noopener noreferrer">https://martinfowler.com/bliki/CQRS.html</a>).</li>
+<li><strong>Row-level security</strong>, so queries only see the current user's tokens. H2 lacks it; PostgreSQL has it (<a href="https://www.postgresql.org/docs/current/ddl-rowsecurity.html" target="_blank" rel="noopener noreferrer">https://www.postgresql.org/docs/current/ddl-rowsecurity.html</a>).</li>
+</ul>
+</li>
+</ul>
+<details class="callout c-note"><summary>Pop quiz answers (from the chapter)</summary><div class="callout-body">
+<ul>
+<li>Cross-site cookie login needs <code>Access-Control-Allow-Credentials: true</code> on <strong>both</strong> the preflight and the actual response.</li>
+<li>A secure random token id is <strong>Base64 of 20 bytes from SecureRandom</strong>. Hashing guessable inputs stays guessable.</li>
+<li>The token scheme is <strong>Bearer</strong>.</li>
+<li>Keep the HMAC key in a <strong>keystore accessible only to the API servers</strong>: never in the same database, never hard-coded, never a password.</li>
+<li>Compare tags with <strong><code>MessageDigest.isEqual</code></strong> (the book's answer text says <code>MessageDigest.equals</code>, a slip).</li>
+<li><strong>CQRS</strong> reduces the impact of SQL injection, because each side can use a minimally privileged database user.</li>
+</ul>
+</div></details>
+<h2 id="summary-points">Summary points</h2>
+<ul>
+<li>CORS enables cross-origin web clients; cross-origin cookies are error-prone and getting harder.</li>
+<li>Database store + Bearer + Web Storage replace cookies, trading CSRF for greater XSS exposure.</li>
+<li>Hash stored tokens, HMAC-tag them with a keystore key, and limit database privileges; attribute encryption is hard.</li>
+</ul>
+<details class="callout c-note"><summary>Terms to carry forward</summary><div class="callout-body">
+<ul>
+<li><strong>CORS / preflight</strong>: the opt-in protocol relaxing the SOP, and its <code>OPTIONS</code> check.</li>
+<li><strong>Bearer token</strong>: a token usable by whoever holds it (RFC 6750).</li>
+<li><strong>Entropy</strong>: the unguessability of a value, in bits.</li>
+<li><strong>Exfiltration</strong>: covertly sending stolen data to an attacker.</li>
+<li><strong>MAC / HMAC</strong>: keyed integrity tag; HMAC builds one from a hash.</li>
+<li><strong>Keystore</strong>: an encrypted file of keys and certificates.</li>
+<li><strong>Row-level security</strong>: database policies filtering rows by caller.</li>
+</ul>
+</div></details>
+<h2 id="q-a">Q&amp;A</h2>
+<h2 id="source">Source</h2>
+<ul>
+<li>Neil Madden, <em>API Security in Action</em> (Manning, 2021), chapter 5. O'Reilly: <a href="https://learning.oreilly.com/library/view/api-security-in/9781617296024/" target="_blank" rel="noopener noreferrer">https://learning.oreilly.com/library/view/api-security-in/9781617296024/</a></li>
+<li>MDN CORS: <a href="https://developer.mozilla.org/en-US/docs/Web/HTTP/CORS" target="_blank" rel="noopener noreferrer">https://developer.mozilla.org/en-US/docs/Web/HTTP/CORS</a> ; SameSite incompatible clients: <a href="https://www.chromium.org/updates/same-site/incompatible-clients" target="_blank" rel="noopener noreferrer">https://www.chromium.org/updates/same-site/incompatible-clients</a></li>
+<li>RFC 6750 (Bearer): <a href="https://tools.ietf.org/html/rfc6750" target="_blank" rel="noopener noreferrer">https://tools.ietf.org/html/rfc6750</a> ; RFC 7292 (PKCS #12): <a href="https://tools.ietf.org/html/rfc7292" target="_blank" rel="noopener noreferrer">https://tools.ietf.org/html/rfc7292</a></li>
+<li>Redis: <a href="https://redis.io" target="_blank" rel="noopener noreferrer">https://redis.io</a> ; Jepsen: <a href="https://jepsen.io/analyses" target="_blank" rel="noopener noreferrer">https://jepsen.io/analyses</a> ; BeEF: <a href="https://beefproject.com" target="_blank" rel="noopener noreferrer">https://beefproject.com</a></li>
+<li>MDN CSP: <a href="https://developer.mozilla.org/en-US/docs/Web/HTTP/CSP" target="_blank" rel="noopener noreferrer">https://developer.mozilla.org/en-US/docs/Web/HTTP/CSP</a> ; Trusted Types: <a href="https://developers.google.com/web/updates/2019/02/trusted-types" target="_blank" rel="noopener noreferrer">https://developers.google.com/web/updates/2019/02/trusted-types</a></li>
+<li>CipherSweet:
+<ul>
+<li><a href="https://ciphersweet.paragonie.com" target="_blank" rel="noopener noreferrer">https://ciphersweet.paragonie.com</a></li>
+<li>CQRS: <a href="https://martinfowler.com/bliki/CQRS.html" target="_blank" rel="noopener noreferrer">https://martinfowler.com/bliki/CQRS.html</a></li>
+<li>PostgreSQL RLS: <a href="https://www.postgresql.org/docs/current/ddl-rowsecurity.html" target="_blank" rel="noopener noreferrer">https://www.postgresql.org/docs/current/ddl-rowsecurity.html</a></li>
+<li>encrypted store branch: <a href="http://mng.bz/4B75" target="_blank" rel="noopener noreferrer">http://mng.bz/4B75</a></li>
+</ul>
+</li>
+<li>Diagrams redrawn from figures 5.2, 5.3, 5.4, 5.7, 5.8 and 5.9.</li>
+</ul>
+<h2 id="related">Related</h2>
+<ul>
+<li><a href="/book-digest/portswigger-web-security-academy/psw-09-cors/">PortSwigger 09: Cross-Origin Resource Sharing (CORS)</a></li>
+<li><a href="/book-digest/web-application-security/was-28-defending-against-xss-attacks/">Web Application Security 28: Defending Against XSS Attacks</a></li>
+<li><a href="/book-digest/api-security-in-action/asia-04-session-cookie-authentication/">API Security in Action 4: Session cookie authentication</a></li>
+<li><a href="/book-digest/api-security-in-action/asia-06-self-contained-tokens-and-jwts/">API Security in Action 6: Self-contained tokens and JWTs</a></li>
+</ul>
+<nav class="pager"><a href="/book-digest/api-security-in-action/asia-04-session-cookie-authentication/">&larr; API Security in Action 4: Session cookie authentication</a><a href="/book-digest/api-security-in-action/">Contents</a><a href="/book-digest/api-security-in-action/asia-06-self-contained-tokens-and-jwts/">API Security in Action 6: Self-contained tokens and JWTs &rarr;</a></nav></main>
+<style>
+main img{cursor:zoom-in}
+#zb{position:fixed;inset:0;background:rgba(0,0,0,.92);z-index:9999;display:none;touch-action:none;overflow:hidden}
+#zb img{position:absolute;left:0;top:0;transform-origin:0 0;max-width:none;background:#fff;border-radius:6px;user-select:none;-webkit-user-drag:none;cursor:grab}
+#zx{position:fixed;top:10px;right:12px;z-index:10000;display:none;font:600 15px system-ui;color:#fff;background:rgba(255,255,255,.18);border:0;border-radius:20px;padding:8px 14px}
+</style>
+<div id="zb"></div><button id="zx" aria-label="Close">Close</button>
+<script>
+(function(){
+var zb=document.getElementById('zb'),zx=document.getElementById('zx'),im=null,s=1,x=0,y=0,mn=1,P={},d0=0,s0=1,last=0,moved=false;
+function ap(){im.style.transform='translate('+x+'px,'+y+'px) scale('+s+')';}
+function fit(){var W=zb.clientWidth,H=zb.clientHeight,w=im.naturalWidth||W,h=im.naturalHeight||H;mn=Math.min(W/w,H/h,1);im.style.width=w+'px';im.style.height=h+'px';s=mn;x=(W-w*s)/2;y=(H-h*s)/2;ap();}
+function clamp(){var W=zb.clientWidth,H=zb.clientHeight,w=im.naturalWidth*s,h=im.naturalHeight*s;x=w<=W?(W-w)/2:Math.min(0,Math.max(W-w,x));y=h<=H?(H-h)/2:Math.min(0,Math.max(H-h,y));}
+function zoomAt(cx,cy,ns){ns=Math.max(mn,Math.min(ns,mn*8));x=cx-(cx-x)*ns/s;y=cy-(cy-y)*ns/s;s=ns;clamp();ap();}
+function open(src,alt){im=new Image();im.alt=alt||'';im.draggable=false;zb.innerHTML='';zb.appendChild(im);zb.style.display='block';zx.style.display='block';document.body.style.overflow='hidden';im.onload=fit;im.src=src;if(im.complete&&im.naturalWidth)fit();}
+function close(){zb.style.display='none';zx.style.display='none';zb.innerHTML='';document.body.style.overflow='';P={};}
+document.addEventListener('click',function(e){var t=e.target;if(t.tagName==='IMG'&&t.closest('main')&&zb.style.display!=='block'){e.preventDefault();open(t.currentSrc||t.src,t.alt);}});
+zx.addEventListener('click',close);
+document.addEventListener('keydown',function(e){if(e.key==='Escape')close();});
+zb.addEventListener('wheel',function(e){e.preventDefault();zoomAt(e.clientX,e.clientY,s*(e.deltaY<0?1.15:1/1.15));},{passive:false});
+zb.addEventListener('pointerdown',function(e){zb.setPointerCapture(e.pointerId);P[e.pointerId]={x:e.clientX,y:e.clientY};moved=false;var k=Object.keys(P);if(k.length===2){var a=P[k[0]],b=P[k[1]];d0=Math.hypot(a.x-b.x,a.y-b.y);s0=s;}});
+zb.addEventListener('pointermove',function(e){if(!P[e.pointerId])return;var k=Object.keys(P),o=P[e.pointerId];if(k.length===1){x+=e.clientX-o.x;y+=e.clientY-o.y;if(Math.abs(e.clientX-o.x)+Math.abs(e.clientY-o.y)>2)moved=true;P[e.pointerId]={x:e.clientX,y:e.clientY};clamp();ap();}else if(k.length===2){P[e.pointerId]={x:e.clientX,y:e.clientY};var a=P[k[0]],b=P[k[1]];moved=true;zoomAt((a.x+b.x)/2,(a.y+b.y)/2,s0*Math.hypot(a.x-b.x,a.y-b.y)/d0);}});
+function up(e){if(!P[e.pointerId])return;var wasOne=Object.keys(P).length===1;delete P[e.pointerId];if(wasOne&&!moved){var n=Date.now();if(n-last<300){zoomAt(e.clientX,e.clientY,s>mn*1.5?mn:mn*3);last=0;}else last=n;}}
+zb.addEventListener('pointerup',up);zb.addEventListener('pointercancel',function(e){delete P[e.pointerId];});
+})();
+</script>
+<script>
+(function(){var d=document.documentElement,b=document.getElementById('th');if(!b)return;
+var mq=window.matchMedia?matchMedia('(prefers-color-scheme: dark)'):null;
+function cur(){return d.getAttribute('data-theme')||(mq&&mq.matches?'dark':'light');}
+function lab(){b.textContent=cur()==='dark'?'Light':'Dark';}
+b.addEventListener('click',function(){var n=cur()==='dark'?'light':'dark';d.setAttribute('data-theme',n);try{localStorage.setItem('theme',n);}catch(e){}lab();});
+if(mq&&mq.addEventListener)mq.addEventListener('change',lab);lab();})();
+</script>
+<script>
+(function(){
+var h=document.documentElement;
+if(!/(^|\s)k(\s|$)/.test(h.className))return;
+try{
+var main=document.querySelector('main');if(!main)return;
+var G=32,W=0,PH=0,pg=0,np=1,fs=1.25,KEY='kpg:'+location.pathname,tm=null;
+function ls(k,v){try{if(v===undefined)return localStorage.getItem(k);localStorage.setItem(k,v);}catch(e){}return null;}
+var s0=parseFloat(ls('kfs'));if(s0>0.8&&s0<2.6)fs=s0;
+var kpn=main.querySelector('#kpn'),dP=kpn?kpn.getAttribute('data-prev'):'',dN=kpn?kpn.getAttribute('data-next'):'',lP=kpn?kpn.getAttribute('data-pl'):'',lN=kpn?kpn.getAttribute('data-nl'):'';
+var kp=document.createElement('div');kp.id='kp';
+while(main.firstChild)kp.appendChild(main.firstChild);
+main.appendChild(kp);
+var f=document.createElement('div');f.id='kf';
+// One bar at the top, so the whole screen below it is for reading: the site's own links (Index, Contents) first, then the page controls
+var nav='',tl=document.querySelectorAll('.top a.btn');
+for(var t=0;t<tl.length;t++){if(tl[t].id==='kt'||tl[t].getAttribute('aria-label'))continue;nav+='<a href="'+tl[t].getAttribute('href')+'">'+(tl[t].textContent||'').replace(/^\s*\u2630\s*/,'')+'</a>';}
+f.innerHTML=nav+'<button id="kfm" type="button">A&minus;</button><button id="kfp" type="button">A+</button><button id="kpv" type="button">&lsaquo; Back</button><span id="kn">1 / 1</span><button id="knx" type="button">Next &rsaquo;</button><a href="?kindle=0">Exit</a>';
+main.parentNode.insertBefore(f,main);
+h.className+=' kp';
+var kn=document.getElementById('kn'),bp=document.getElementById('kpv'),bn=document.getElementById('knx');
+function lay(keep){
+  var fr=np>1?pg/(np-1):0;
+  document.body.style.height=window.innerHeight+'px';
+  document.body.style.fontSize=fs+'em';
+  var cs=getComputedStyle(main);
+  W=Math.floor(main.clientWidth-parseFloat(cs.paddingLeft)-parseFloat(cs.paddingRight));
+  PH=Math.floor(main.clientHeight-parseFloat(cs.paddingTop)-parseFloat(cs.paddingBottom));
+  if(W<100||PH<100)return;
+  kp.style.width=W+'px';kp.style.height=PH+'px';
+  kp.style.webkitColumnWidth=W+'px';kp.style.columnWidth=W+'px';
+  kp.style.webkitColumnGap=G+'px';kp.style.columnGap=G+'px';
+  var im=kp.getElementsByTagName('img');
+  for(var i=0;i<im.length;i++)im[i].style.maxHeight=(PH-12)+'px';
+  var r0=kp.getBoundingClientRect().left,le=kp.lastElementChild,rt=le?le.getBoundingClientRect().right-r0:0;
+  var w=Math.max(kp.scrollWidth,rt);
+  np=Math.max(1,Math.ceil((w+G-4)/(W+G)));
+  pg=keep===false?pg:Math.round(fr*(np-1));
+  pg=Math.max(0,Math.min(np-1,pg));
+}
+function show(){
+  var tx='translateX('+(-pg*(W+G))+'px)';
+  kp.style.webkitTransform=tx;kp.style.transform=tx;
+  kn.textContent=(pg+1)+' / '+np;
+  bp.disabled=pg<=0&&!dP;bn.disabled=pg>=np-1&&!dN;
+  bp.innerHTML=(pg<=0&&dP)?'&lsaquo; Previous '+lP:'&lsaquo; Back';
+  bn.innerHTML=(pg>=np-1&&dN)?'Next '+lN+' &rsaquo;':'Next &rsaquo;';
+  main.scrollLeft=0;main.scrollTop=0;window.scrollTo(0,0);
+  ls(KEY,np>1?String(pg/(np-1)):'0');
+}
+function go(n){pg=Math.max(0,Math.min(np-1,n));show();}
+// At the last page Next goes on to the next chapter (or the next book); at the first page Back goes to the end of the previous one
+function leave(href,toEnd){try{var u=document.createElement('a');u.href=href;ls('kpg:'+u.pathname,toEnd?'1':'0');}catch(e){}location.href=href;}
+function nextP(){if(pg<np-1)go(pg+1);else if(dN)leave(dN,false);}
+function prevP(){if(pg>0)go(pg-1);else if(dP)leave(dP,true);}
+function sched(){clearTimeout(tm);tm=setTimeout(function(){lay(true);show();},60);}
+function toId(id){
+  var el=id&&document.getElementById(id);if(!el)return false;
+  var d=el.getBoundingClientRect().left-kp.getBoundingClientRect().left;
+  go(Math.floor((d+2)/(W+G)));return true;
+}
+function closest(n,sel){
+  var m=Element.prototype.matches||Element.prototype.webkitMatchesSelector||Element.prototype.msMatchesSelector;
+  while(n&&n.nodeType===1){if(m.call(n,sel))return n;n=n.parentNode;}
+  return null;
+}
+lay(false);
+var hid=location.hash?decodeURIComponent(location.hash.slice(1)):'';
+if(!(hid&&toId(hid))){
+  var sv=parseFloat(ls(KEY));
+  if(sv>=0&&sv<=1)pg=Math.round(sv*(np-1));
+  show();
+}
+document.addEventListener('click',function(e){
+  var n=e.target,a=closest(n,'a[href^="#"]');
+  if(a&&closest(a,'#kp')){e.preventDefault();toId(decodeURIComponent(a.getAttribute('href').slice(1)));return;}
+  if(closest(n,'a,button,summary,input,#kf,#zb,#zx,.top')||n.tagName==='IMG')return;
+  if(e.clientX/window.innerWidth<0.3)prevP();else nextP();
+});
+bp.addEventListener('click',prevP);
+bn.addEventListener('click',nextP);
+document.getElementById('kfm').addEventListener('click',function(){fs=Math.max(0.9,Math.round((fs-0.1)*10)/10);ls('kfs',String(fs));lay(true);show();});
+document.getElementById('kfp').addEventListener('click',function(){fs=Math.min(2.4,Math.round((fs+0.1)*10)/10);ls('kfs',String(fs));lay(true);show();});
+document.addEventListener('keydown',function(e){
+  var k=e.key;
+  if(k==='ArrowRight'||k==='PageDown'||k===' ')nextP();
+  else if(k==='ArrowLeft'||k==='PageUp')prevP();
+});
+main.addEventListener('scroll',function(){main.scrollLeft=0;main.scrollTop=0;});
+window.addEventListener('resize',sched);window.addEventListener('orientationchange',sched);window.addEventListener('load',sched);
+document.addEventListener('toggle',sched,true);
+kp.addEventListener('load',function(e){if(e.target&&e.target.tagName==='IMG')sched();},true);
+}catch(err){h.className=h.className.replace(/(^|\s)kp(\s|$)/,' ');}
+})();
+</script></body></html>

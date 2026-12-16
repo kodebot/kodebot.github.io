@@ -1,0 +1,719 @@
+<!doctype html>
+<html lang="en-GB"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex,nofollow,noarchive,nosnippet">
+<meta name="referrer" content="no-referrer">
+<title>API Security in Action 13: Securing IoT APIs</title>
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/book-digest/style.css">
+<script>
+(function(){var d=document.documentElement,q=location.search,m=null;
+try{var th=localStorage.getItem('theme');if(th=='dark'||th=='light')d.setAttribute('data-theme',th);}catch(e){}
+try{if(/[?&]kindle=1/.test(q)){localStorage.setItem('kmode','1');document.cookie='kmode=1;path=/book-digest;max-age=31536000';}
+else if(/[?&]kindle=0/.test(q)){localStorage.setItem('kmode','0');document.cookie='kmode=0;path=/book-digest;max-age=31536000';}}catch(e){}
+try{m=localStorage.getItem('kmode');}catch(e){}
+if(m===null){var c=document.cookie.match(/(?:^|; )kmode=(\d)/);if(c)m=c[1];}
+if(/[?&]kindle=1/.test(q))m='1';else if(/[?&]kindle=0/.test(q))m='0';
+if(m==='1'||(m!=='0'&&/Kindle|Silk|KF[A-Z]{2,}|Kobo/i.test(navigator.userAgent))){d.className+=' k';d.setAttribute('data-theme','light');}})();
+</script></head><body>
+<div class="top"><a class="btn" href="/book-digest/">&#9776; Index</a><a class="btn" href="/book-digest/api-security-in-action/">Contents</a><span class="ttl">Api Security In Action</span><span class="sp"></span><a class="btn" href="/book-digest/api-security-in-action/asia-12-securing-iot-communications/" aria-label="Previous">&lsaquo; Prev</a><button class="btn" id="th" type="button" title="Switch between light and dark theme">Dark</button><a class="btn" id="kt" href="?kindle=1" title="Page-turning view for e-readers">Kindle</a></div>
+<main>
+<div id="kpn" hidden data-prev="/book-digest/api-security-in-action/asia-12-securing-iot-communications/" data-pl="chapter" data-next="/book-digest/aws-security-pillar/awsp-01-security-foundations/" data-nl="book"></div><h1 id="api-security-in-action-13-securing-iot-apis">API Security in Action 13: Securing IoT APIs</h1>
+<p>Source: Neil Madden, <em>API Security in Action</em> (Manning, 2021), chapter 13. Previous: <a href="/book-digest/api-security-in-action/asia-12-securing-iot-communications/">API Security in Action 12: Securing IoT communications</a>.</p>
+<div class="callout c-abstract"><div class="callout-title">Takeaways</div><div class="callout-body">
+<ul>
+<li>Identify devices by a <strong>device profile</strong>, created at manufacture or at <strong>onboarding</strong>, that links an ID and attributes to a credential: an encrypted PSK, or a signed &quot;certificate&quot; such as a JWT.</li>
+<li>On a direct connection, <strong>PSK (D)TLS</strong> authenticates the device. Trust the PSK identity only <strong>after</strong> the handshake.</li>
+<li>End-to-end messages need <strong>entity authentication = message authentication + freshness</strong>. Freshness comes from timestamps, nonces or counters, or <strong>challenge-response</strong>. <strong>OSCORE</strong> standardises end-to-end protection for CoAP.</li>
+<li>REST APIs can block replay with <strong>conditional requests</strong>: an <strong>ETag</strong> (a counter, not a bare hash) inside an encrypted <strong>request object</strong> whose method and headers must match the real request.</li>
+<li>The OAuth2 <strong>device authorization grant</strong> serves devices with no keyboard, and <strong>ACE-OAuth</strong> adapts OAuth2 (CoAP, CBOR, PoP tokens). When disconnected, devices rely on <strong>offline</strong> credentials and policies: one-time codes, signed tokens, <strong>macaroons</strong>.</li>
+</ul>
+</div></div>
+<h2 id="introduction">Introduction</h2>
+<ul>
+<li>Chapter 12 secured device communications
+<ul>
+<li>This chapter secures <strong>APIs</strong>, both on the devices and in the cloud services they call</li>
+<li>It covers OAuth2 adaptations (13.3) and access control while <strong>offline</strong> (13.4).</li>
+</ul>
+</li>
+</ul>
+<h2 id="13-1-authenticating-devices">13.1 Authenticating devices</h2>
+<ul>
+<li>Consumer devices act for a user
+<ul>
+<li><strong>Industrial</strong> devices often act <strong>autonomously</strong>, like a warehouse monitor that reorders stock, under their own authority, much like the service clients of chapter 11.</li>
+</ul>
+</li>
+</ul>
+<h3 id="13-1-1-identifying-devices">13.1.1 Identifying devices</h3>
+<ul>
+<li>Keep a <strong>device profile</strong> with the identifier, attributes and credential, so that after authentication you can look up attributes for access control.</li>
+<li>You could store profiles in an existing user directory such as LDAP, but Madden advises keeping devices <strong>separate from users</strong> to avoid confusion
+<ul>
+<li>A device profile holds a PSK, manufacturer, model and deployment location instead of a password hash and address.</li>
+</ul>
+</li>
+<li>Profiles are created at <strong>manufacture</strong> (fig 13.1) or at <strong>onboarding</strong>, the process of deploying a device and registering it with the services and networks it needs.</li>
+</ul>
+<pre class="hl"><code><span class="c1">// Device.java (listings 13.1 and 13.3, abridged)</span>
+<span class="kd">public</span><span class="w"> </span><span class="kd">class</span> <span class="nc">Device</span><span class="w"> </span><span class="p">{</span>
+<span class="w">    </span><span class="kd">final</span><span class="w"> </span><span class="n">String</span><span class="w"> </span><span class="n">deviceId</span><span class="p">;</span>
+<span class="w">    </span><span class="kd">final</span><span class="w"> </span><span class="n">String</span><span class="w"> </span><span class="n">manufacturer</span><span class="p">;</span>
+<span class="w">    </span><span class="kd">final</span><span class="w"> </span><span class="n">String</span><span class="w"> </span><span class="n">model</span><span class="p">;</span>
+<span class="w">    </span><span class="kd">final</span><span class="w"> </span><span class="kt">byte</span><span class="o">[]</span><span class="w"> </span><span class="n">encryptedPsk</span><span class="p">;</span>
+
+<span class="w">    </span><span class="kd">public</span><span class="w"> </span><span class="kt">byte</span><span class="o">[]</span><span class="w"> </span><span class="nf">getPsk</span><span class="p">(</span><span class="n">Key</span><span class="w"> </span><span class="n">decryptionKey</span><span class="p">)</span><span class="w"> </span><span class="p">{</span>
+<span class="w">        </span><span class="k">try</span><span class="w"> </span><span class="p">(</span><span class="kd">var</span><span class="w"> </span><span class="n">in</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="k">new</span><span class="w"> </span><span class="n">ByteArrayInputStream</span><span class="p">(</span><span class="n">encryptedPsk</span><span class="p">))</span><span class="w"> </span><span class="p">{</span>
+<span class="w">            </span><span class="kd">var</span><span class="w"> </span><span class="n">box</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">SecretBox</span><span class="p">.</span><span class="na">readFrom</span><span class="p">(</span><span class="n">in</span><span class="p">);</span>
+<span class="w">            </span><span class="k">return</span><span class="w"> </span><span class="n">box</span><span class="p">.</span><span class="na">decrypt</span><span class="p">(</span><span class="n">decryptionKey</span><span class="p">);</span>
+<span class="w">        </span><span class="p">}</span><span class="w"> </span><span class="k">catch</span><span class="w"> </span><span class="p">(</span><span class="n">IOException</span><span class="w"> </span><span class="n">e</span><span class="p">)</span><span class="w"> </span><span class="p">{</span>
+<span class="w">            </span><span class="k">throw</span><span class="w"> </span><span class="k">new</span><span class="w"> </span><span class="n">RuntimeException</span><span class="p">(</span><span class="s">"Unable to decrypt PSK"</span><span class="p">,</span><span class="w"> </span><span class="n">e</span><span class="p">);</span>
+<span class="w">        </span><span class="p">}</span>
+<span class="w">    </span><span class="p">}</span>
+
+<span class="w">    </span><span class="kd">static</span><span class="w"> </span><span class="n">Optional</span><span class="o">&lt;</span><span class="n">Device</span><span class="o">&gt;</span><span class="w"> </span><span class="nf">find</span><span class="p">(</span><span class="n">Database</span><span class="w"> </span><span class="n">database</span><span class="p">,</span><span class="w"> </span><span class="n">String</span><span class="w"> </span><span class="n">deviceId</span><span class="p">)</span><span class="w"> </span><span class="p">{</span>
+<span class="w">        </span><span class="k">return</span><span class="w"> </span><span class="n">database</span><span class="p">.</span><span class="na">findOptional</span><span class="p">(</span><span class="n">Device</span><span class="p">.</span><span class="na">class</span><span class="p">,</span>
+<span class="w">            </span><span class="s">"SELECT device_id, manufacturer, model, encrypted_psk "</span>
+<span class="w">                </span><span class="o">+</span><span class="w"> </span><span class="s">"FROM devices WHERE device_id = ?"</span><span class="p">,</span><span class="w"> </span><span class="n">deviceId</span><span class="p">);</span>
+<span class="w">    </span><span class="p">}</span>
+<span class="p">}</span>
+</code></pre>
+<ul>
+<li>The PSK is stored <strong>encrypted with NaCl SecretBox</strong>
+<ul>
+<li>The demo uses an in-memory H2 table <code>devices</code> with one row (<code>test</code>, <code>example</code>, <code>ex001</code>); production would use a database server or LDAP</li>
+<li>The query uses a <strong>bind parameter</strong> against SQL injection, and the columns are selected in constructor order for Dalesbred.</li>
+</ul>
+</li>
+</ul>
+<h3 id="13-1-2-device-certificates">13.1.2 Device certificates</h3>
+<ul>
+<li>Instead of a database, give each device a signed &quot;certificate&quot;
+<ul>
+<li>For symmetric-only devices this can be a <strong>signed JWT</strong> carrying the device details and an <strong>encrypted PSK</strong></li>
+<li>The device presents it as an opaque token; the API trusts the issuer's signature and decrypts the PSK.</li>
+</ul>
+</li>
+</ul>
+<pre class="hl"><code><span class="p">{</span>
+<span class="w">  </span><span class="nt">"iss"</span><span class="p">:</span><span class="w"> </span><span class="s2">"https://example.com/devices"</span><span class="p">,</span>
+<span class="w">  </span><span class="nt">"iat"</span><span class="p">:</span><span class="w"> </span><span class="mi">1590139506</span><span class="p">,</span>
+<span class="w">  </span><span class="nt">"exp"</span><span class="p">:</span><span class="w"> </span><span class="mi">1905672306</span><span class="p">,</span>
+<span class="w">  </span><span class="nt">"sub"</span><span class="p">:</span><span class="w"> </span><span class="s2">"ada37d7b-e895-4d55-9571-4df602e60c27"</span><span class="p">,</span>
+<span class="w">  </span><span class="nt">"psk"</span><span class="p">:</span><span class="w"> </span><span class="s2">"jZvara1OnqqBZrz1HtvHBCNjXvCJptEuIAAAAJInAtaLFnYna9K0WxX4_IGPyztb8VUwo0CI_UmqDQgm"</span>
+<span class="p">}</span>
+</code></pre>
+<ul>
+<li>This scales better than a database, but wrong details and key changes are harder to fix
+<ul>
+<li>A middle ground is <strong>attestation</strong> (chapter 12): prove make and model once, then negotiate a device-specific key.</li>
+</ul>
+</li>
+</ul>
+<h3 id="13-1-3-authenticating-at-the-transport-layer">13.1.3 Authenticating at the transport layer</h3>
+<ul>
+<li>On a <strong>direct</strong> connection, PSK suites give mutual authentication, and capable devices can use client certificates (chapter 11).</li>
+<li>The client sends its <strong>PSK identity</strong> in <code>ClientKeyExchange</code>, and the server uses it to load the device profile and PSK together (fig 13.2).</li>
+</ul>
+<pre class="hl"><code><span class="c1">// DeviceIdentityManager.java (listing 13.5)</span>
+<span class="kd">public</span><span class="w"> </span><span class="kd">class</span> <span class="nc">DeviceIdentityManager</span><span class="w"> </span><span class="kd">implements</span><span class="w"> </span><span class="n">TlsPSKIdentityManager</span><span class="w"> </span><span class="p">{</span>
+<span class="w">    </span><span class="kd">private</span><span class="w"> </span><span class="kd">final</span><span class="w"> </span><span class="n">Database</span><span class="w"> </span><span class="n">database</span><span class="p">;</span>
+<span class="w">    </span><span class="kd">private</span><span class="w"> </span><span class="kd">final</span><span class="w"> </span><span class="n">Key</span><span class="w"> </span><span class="n">pskDecryptionKey</span><span class="p">;</span>
+
+<span class="w">    </span><span class="kd">public</span><span class="w"> </span><span class="nf">DeviceIdentityManager</span><span class="p">(</span><span class="n">Database</span><span class="w"> </span><span class="n">database</span><span class="p">,</span><span class="w"> </span><span class="n">Key</span><span class="w"> </span><span class="n">pskDecryptionKey</span><span class="p">)</span><span class="w"> </span><span class="p">{</span>
+<span class="w">        </span><span class="k">this</span><span class="p">.</span><span class="na">database</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">database</span><span class="p">;</span>
+<span class="w">        </span><span class="k">this</span><span class="p">.</span><span class="na">pskDecryptionKey</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">pskDecryptionKey</span><span class="p">;</span>
+<span class="w">    </span><span class="p">}</span>
+
+<span class="w">    </span><span class="nd">@Override</span>
+<span class="w">    </span><span class="kd">public</span><span class="w"> </span><span class="kt">byte</span><span class="o">[]</span><span class="w"> </span><span class="nf">getHint</span><span class="p">()</span><span class="w"> </span><span class="p">{</span>
+<span class="w">        </span><span class="k">return</span><span class="w"> </span><span class="kc">null</span><span class="p">;</span>
+<span class="w">    </span><span class="p">}</span>
+
+<span class="w">    </span><span class="nd">@Override</span>
+<span class="w">    </span><span class="kd">public</span><span class="w"> </span><span class="kt">byte</span><span class="o">[]</span><span class="w"> </span><span class="nf">getPSK</span><span class="p">(</span><span class="kt">byte</span><span class="o">[]</span><span class="w"> </span><span class="n">identity</span><span class="p">)</span><span class="w"> </span><span class="p">{</span>
+<span class="w">        </span><span class="kd">var</span><span class="w"> </span><span class="n">deviceId</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="k">new</span><span class="w"> </span><span class="n">String</span><span class="p">(</span><span class="n">identity</span><span class="p">,</span><span class="w"> </span><span class="n">UTF_8</span><span class="p">);</span>
+<span class="w">        </span><span class="k">return</span><span class="w"> </span><span class="n">Device</span><span class="p">.</span><span class="na">find</span><span class="p">(</span><span class="n">database</span><span class="p">,</span><span class="w"> </span><span class="n">deviceId</span><span class="p">)</span>
+<span class="w">            </span><span class="p">.</span><span class="na">map</span><span class="p">(</span><span class="n">device</span><span class="w"> </span><span class="o">-&gt;</span><span class="w"> </span><span class="n">device</span><span class="p">.</span><span class="na">getPsk</span><span class="p">(</span><span class="n">pskDecryptionKey</span><span class="p">))</span>
+<span class="w">            </span><span class="p">.</span><span class="na">orElse</span><span class="p">(</span><span class="kc">null</span><span class="p">);</span>
+<span class="w">    </span><span class="p">}</span>
+<span class="p">}</span>
+</code></pre>
+<ul>
+<li>Returning <code>null</code> from <code>getHint()</code> disables <code>ServerKeyExchange</code>, and an unknown device returns <code>null</code>, which <strong>aborts</strong> the handshake
+<ul>
+<li>The client now sends <code>&quot;test&quot;.getBytes(UTF_8)</code> as its identity instead of the chapter 12 hash.</li>
+</ul>
+</li>
+<li>Bouncy Castle does not expose the identity, so add <code>getPeerDeviceIdentity()</code>, which reads <code>context.getSecurityParametersConnection().getPSKIdentity()</code>
+<ul>
+<li>The API then applies chapter 8's identity-based access control.</li>
+</ul>
+</li>
+<li>The book cautions: trust only <strong><code>getSecurityParametersConnection()</code></strong>, the final values. <code>getSecurityParametersHandshake()</code> holds values that are <strong>not yet authenticated</strong>.</li>
+</ul>
+<h2 id="13-2-end-to-end-authentication">13.2 End-to-end authentication</h2>
+<ul>
+<li>Across multi-protocol paths, transport authentication is unavailable
+<ul>
+<li>COSE or NaCl messages (chapter 12) prove origin, and the device ID can ride as <strong>associated data</strong>, authenticated but not encrypted, so the API can find the key</li>
+<li>NaCl's boxes do not support associated data, one of their few drawbacks.</li>
+</ul>
+</li>
+<li>A valid MAC is <strong>not enough</strong>, because of <strong>replay attacks</strong>:
+<ul>
+<li>genuine requests captured and resent later</li>
+<li>Madden's tongue-in-cheek example has a secret agent replaying a &quot;speed up the centrifuge&quot; request hundreds of times until the machine breaks <em>(illustrative)</em>.</li>
+</ul>
+</li>
+<li><strong>Entity authentication</strong> identifies who asked for an operation, and requires <strong>freshness</strong>: entity authentication = message authentication + freshness.</li>
+<li>There are three ways to get freshness:
+<ul>
+<li><strong>Timestamps</strong>: the weakest, because replay works until expiry, and both sides need accurate clocks an attacker cannot influence.</li>
+<li><strong>Unique nonces</strong>
+<ul>
+<li>remembered by the server, often with a timestamp so they can be forgotten after expiry</li>
+<li>A <strong>monotonically increasing counter</strong> needs only the highest value seen, but is hard to synchronise when several clients or servers share a key.</li>
+</ul>
+</li>
+<li><strong>Challenge-response</strong>: the most secure, at the cost of an extra round trip.</li>
+</ul>
+</li>
+</ul>
+<p><img src="/book-digest/api-security-in-action/img/asia-13-challenge.svg" alt="Challenge-response" loading="lazy" /></p>
+<ul>
+<li>TLS and OIDC both use challenge-response once, for the initial authentication (OIDC's <code>nonce</code> in the ID token), then rely on other means
+<ul>
+<li>TLS uses <strong>sequence numbers</strong> and aborts if one goes backwards</li>
+<li>That needs one stateful client-server pair, which end-to-end requests spread across servers do not have.</li>
+</ul>
+</li>
+<li>From the sidebar on delay, reorder and block attacks:
+<ul>
+<li>An attacker can <strong>delay</strong> a nonce-protected &quot;unlock&quot; request to a door lock and deliver it after the user has walked away
+<ul>
+<li>It is not a replay, because the request was never delivered before.</li>
+</ul>
+</li>
+<li>Attacks on CoAP that do not break DTLS are described at <a href="http://mng.bz/nzYK" target="_blank" rel="noopener noreferrer">http://mng.bz/nzYK</a>, and mitigations, including CoAP's <strong>Echo</strong> option, at <a href="http://mng.bz/v9oM" target="_blank" rel="noopener noreferrer">http://mng.bz/v9oM</a>
+<ul>
+<li>Madden's lesson is to threat-model the assumptions.</li>
+</ul>
+</li>
+</ul>
+</li>
+</ul>
+<h3 id="13-2-1-oscore">13.2.1 OSCORE</h3>
+<ul>
+<li><strong>OSCORE</strong>
+<ul>
+<li>(Object Security for Constrained RESTful Environments, RFC 8613, <a href="https://tools.ietf.org/html/rfc8613" target="_blank" rel="noopener noreferrer">https://tools.ietf.org/html/rfc8613</a>) is end-to-end security for IoT API requests, built on <strong>PSKs, CoAP and COSE</strong></li>
+<li>Use it instead of, or ideally <strong>with</strong>, DTLS: it leaves parts of the message unencrypted, and DTLS covers them.</li>
+</ul>
+</li>
+</ul>
+<p><img src="/book-digest/api-security-in-action/img/asia-13-oscore.svg" alt="OSCORE security context" loading="lazy" /></p>
+<ul>
+<li>Each side keeps a <strong>security context</strong> with three parts:
+<ul>
+<li><strong>Common Context</strong>: algorithm, Master Secret (the PSK), optional Master Salt, and the derived <strong>Common IV</strong>;</li>
+<li><strong>Sender Context</strong>: Sender ID, Sender Key, and a <strong>Sender Sequence Number</strong> starting at 0;</li>
+<li><strong>Recipient Context</strong>: Recipient ID, Recipient Key, and a <strong>Replay Window</strong>.</li>
+</ul>
+</li>
+<li>Each side's contexts mirror the other's.</li>
+<li>The book warns that keys and nonces are derived <strong>deterministically</strong>: reusing a context means <strong>catastrophic nonce reuse</strong>
+<ul>
+<li>Persist the state, including across restarts, for the Master Key's lifetime, or negotiate fresh random parameters per session.</li>
+</ul>
+</li>
+<li>IDs are only a few bytes, for example <code>0x00</code> for the client and <code>0x01</code> for the server. An optional <strong>ID Context</strong> maps them to device identities.</li>
+<li>Derivation starts with <strong>HKDF-Extract</strong>, a single HMAC keyed by the salt (all zeros if none) over the master key, which suits non-uniform input
+<ul>
+<li><strong>HKDF-Expand</strong> then runs with a CBOR context array: <code>[id, idContext, algorithm, &quot;Key&quot;, keySize]</code> for each key, and <code>[empty, idContext, algorithm, &quot;IV&quot;, ivLength]</code> for the Common IV.</li>
+</ul>
+</li>
+<li>The default <strong>AES_CCM_16_64_128</strong> takes a 13-byte nonce. The book says HKDF-Expand came from chapter 10; it was chapter 11.</li>
+</ul>
+<pre class="hl"><code><span class="c1">// HKDF.java (extract, listing 13.7)</span>
+<span class="kd">public</span><span class="w"> </span><span class="kd">static</span><span class="w"> </span><span class="n">Key</span><span class="w"> </span><span class="nf">extract</span><span class="p">(</span><span class="kt">byte</span><span class="o">[]</span><span class="w"> </span><span class="n">salt</span><span class="p">,</span><span class="w"> </span><span class="kt">byte</span><span class="o">[]</span><span class="w"> </span><span class="n">inputKeyMaterial</span><span class="p">)</span>
+<span class="w">        </span><span class="kd">throws</span><span class="w"> </span><span class="n">GeneralSecurityException</span><span class="w"> </span><span class="p">{</span>
+<span class="w">    </span><span class="kd">var</span><span class="w"> </span><span class="n">hmac</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">Mac</span><span class="p">.</span><span class="na">getInstance</span><span class="p">(</span><span class="s">"HmacSHA256"</span><span class="p">);</span>
+<span class="w">    </span><span class="k">if</span><span class="w"> </span><span class="p">(</span><span class="n">salt</span><span class="w"> </span><span class="o">==</span><span class="w"> </span><span class="kc">null</span><span class="p">)</span><span class="w"> </span><span class="p">{</span>
+<span class="w">        </span><span class="n">salt</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="k">new</span><span class="w"> </span><span class="kt">byte</span><span class="o">[</span><span class="n">hmac</span><span class="p">.</span><span class="na">getMacLength</span><span class="p">()</span><span class="o">]</span><span class="p">;</span>
+<span class="w">    </span><span class="p">}</span>
+<span class="w">    </span><span class="n">hmac</span><span class="p">.</span><span class="na">init</span><span class="p">(</span><span class="k">new</span><span class="w"> </span><span class="n">SecretKeySpec</span><span class="p">(</span><span class="n">salt</span><span class="p">,</span><span class="w"> </span><span class="s">"HmacSHA256"</span><span class="p">));</span>
+<span class="w">    </span><span class="k">return</span><span class="w"> </span><span class="k">new</span><span class="w"> </span><span class="n">SecretKeySpec</span><span class="p">(</span><span class="n">hmac</span><span class="p">.</span><span class="na">doFinal</span><span class="p">(</span><span class="n">inputKeyMaterial</span><span class="p">),</span><span class="w"> </span><span class="s">"HmacSHA256"</span><span class="p">);</span>
+<span class="p">}</span>
+</code></pre>
+<ul>
+<li>Listing 13.10 checks the derivation against RFC 8613's appendix C.1.1 test vectors (<a href="https://tools.ietf.org/html/rfc8613#appendix-C.1.1" target="_blank" rel="noopener noreferrer">https://tools.ietf.org/html/rfc8613#appendix-C.1.1</a>); never use those keys for real.</li>
+<li>The <strong>per-message nonce</strong> XORs the Common IV with a packed array:
+<ul>
+<li>the Sender ID's length (one byte);</li>
+<li>the Sender ID, left-padded to IV length minus 6;</li>
+<li>the sequence number (the <strong>Partial IV</strong>) as 5 big-endian bytes, at most 2^40.</li>
+</ul>
+</li>
+<li>It looks random but is a deterministic counter, encoded to make accidental reuse unlikely.</li>
+<li>Messages are <strong>COSE_Encrypt0</strong>
+<ul>
+<li>The Partial IV and Sender ID (as <code>kid</code>) travel in <strong>unprotected</strong> headers, yet are authenticated through <strong>external additional authenticated data</strong>: data included in the MAC but not sent, which the recipient must rebuild</li>
+<li>Here it is <code>[1, algorithm, senderId, partialIv, options]</code>.</li>
+</ul>
+</li>
+<li>The recipient rebuilds the nonce and must reject <strong>repeated Partial IVs</strong>:
+<ul>
+<li>over reliable HTTP, require an increasing number;</li>
+<li>over CoAP and UDP, where messages arrive out of order, use RFC 4303's <strong>sliding window</strong> (<a href="http://mng.bz/4BjV" target="_blank" rel="noopener noreferrer">http://mng.bz/4BjV</a>).</li>
+</ul>
+</li>
+<li>A server <strong>cluster</strong> must share that state, or use <strong>sticky load balancing</strong>, which sends each device to one server (fig 13.5)
+<ul>
+<li>Sticky balancing hurts scalability and resilience to servers coming and going, and is generally discouraged.</li>
+</ul>
+</li>
+</ul>
+<h3 id="13-2-2-avoiding-replay-in-rest-apis">13.2.2 Avoiding replay in REST APIs</h3>
+<ul>
+<li>Some requests are harmless to replay:
+<ul>
+<li>cheap reads with confidential responses, and <strong>idempotent</strong> operations, whose repetition has the same effect as doing them once. In HTTP, GET, HEAD, OPTIONS, PUT and DELETE are idempotent</li>
+<li>POST and PATCH generally are not.</li>
+</ul>
+</li>
+<li><strong>Idempotent is not replay-safe.</strong>
+<ul>
+<li>A PUT whose result is unknown gets resent</li>
+<li>meanwhile a colleague DELETEs the page for exposing sensitive data</li>
+<li>the resent PUT <strong>resurrects it</strong>. An attacker can replay old PUTs the same way to restore old versions.</li>
+</ul>
+</li>
+<li><strong>Conditional requests</strong> check that nothing changed in between:
+<ul>
+<li><code>Last-Modified</code> with <code>If-Unmodified-Since</code> returns <strong>412 Precondition Failed</strong> on change, but only to one-second precision.</li>
+<li>An <strong>ETag</strong> with a matching precondition header does the same. The book spells it <code>If-Matches</code>
+<ul>
+<li>the HTTP standard header is <code>If-Match</code> (<a href="https://www.rfc-editor.org/rfc/rfc9110#field.if-match" target="_blank" rel="noopener noreferrer">https://www.rfc-editor.org/rfc/rfc9110#field.if-match</a>).</li>
+</ul>
+</li>
+</ul>
+</li>
+</ul>
+<p><img src="/book-digest/api-security-in-action/img/asia-13-etag.svg" alt="ETag replay protection" loading="lazy" /></p>
+<ul>
+<li>The book warns that a <strong>content-hash ETag</strong> reverts when content reverts, which re-enables old replays. Mix in a counter or timestamp.</li>
+</ul>
+<pre class="hl"><code><span class="c1">// Spark route (listing 13.13)</span>
+<span class="kd">var</span><span class="w"> </span><span class="n">etag</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="k">new</span><span class="w"> </span><span class="n">AtomicInteger</span><span class="p">(</span><span class="mi">42</span><span class="p">);</span>
+<span class="n">put</span><span class="p">(</span><span class="s">"/test"</span><span class="p">,</span><span class="w"> </span><span class="p">(</span><span class="n">request</span><span class="p">,</span><span class="w"> </span><span class="n">response</span><span class="p">)</span><span class="w"> </span><span class="o">-&gt;</span><span class="w"> </span><span class="p">{</span>
+<span class="w">    </span><span class="kd">var</span><span class="w"> </span><span class="n">expectedEtag</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">parseInt</span><span class="p">(</span><span class="n">request</span><span class="p">.</span><span class="na">headers</span><span class="p">(</span><span class="s">"If-Matches"</span><span class="p">));</span>
+<span class="w">    </span><span class="k">if</span><span class="w"> </span><span class="p">(</span><span class="o">!</span><span class="n">etag</span><span class="p">.</span><span class="na">compareAndSet</span><span class="p">(</span><span class="n">expectedEtag</span><span class="p">,</span><span class="w"> </span><span class="n">expectedEtag</span><span class="w"> </span><span class="o">+</span><span class="w"> </span><span class="mi">1</span><span class="p">))</span><span class="w"> </span><span class="p">{</span>
+<span class="w">        </span><span class="n">response</span><span class="p">.</span><span class="na">status</span><span class="p">(</span><span class="mi">412</span><span class="p">);</span>
+<span class="w">        </span><span class="k">return</span><span class="w"> </span><span class="kc">null</span><span class="p">;</span>
+<span class="w">    </span><span class="p">}</span>
+<span class="w">    </span><span class="n">System</span><span class="p">.</span><span class="na">out</span><span class="p">.</span><span class="na">println</span><span class="p">(</span><span class="s">"Updating resource with new content: "</span>
+<span class="w">        </span><span class="o">+</span><span class="w"> </span><span class="n">request</span><span class="p">.</span><span class="na">body</span><span class="p">());</span>
+<span class="w">    </span><span class="n">response</span><span class="p">.</span><span class="na">status</span><span class="p">(</span><span class="mi">200</span><span class="p">);</span>
+<span class="w">    </span><span class="n">response</span><span class="p">.</span><span class="na">header</span><span class="p">(</span><span class="s">"ETag"</span><span class="p">,</span><span class="w"> </span><span class="n">String</span><span class="p">.</span><span class="na">valueOf</span><span class="p">(</span><span class="n">expectedEtag</span><span class="w"> </span><span class="o">+</span><span class="w"> </span><span class="mi">1</span><span class="p">));</span>
+<span class="w">    </span><span class="n">response</span><span class="p">.</span><span class="na">type</span><span class="p">(</span><span class="s">"text/plain"</span><span class="p">);</span>
+<span class="w">    </span><span class="k">return</span><span class="w"> </span><span class="s">"OK"</span><span class="p">;</span>
+<span class="p">});</span>
+</code></pre>
+<ul>
+<li>For <strong>creation</strong>, send <code>If-None-Match: *</code> so that a replay cannot overwrite a later version. CoAP has ETags, <code>If-Match</code> and <code>If-None-Match</code> but no <code>Last-Modified</code>, and calls headers <strong>options</strong>.</li>
+<li>Through untrusted proxies, wrap everything in a <strong>request object</strong>: method, headers and body encrypted and authenticated as one unit (CBOR plus CryptoBox here; OSCORE does the same with COSE-wrapped CoAP)
+<ul>
+<li>Code is at <a href="http://mng.bz/QxWj" target="_blank" rel="noopener noreferrer">http://mng.bz/QxWj</a>.</li>
+</ul>
+</li>
+</ul>
+<pre class="hl"><code><span class="c1">// Request object (listing 13.14)</span>
+<span class="kd">var</span><span class="w"> </span><span class="n">revisionEtag</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s">"42"</span><span class="p">;</span>
+<span class="kd">var</span><span class="w"> </span><span class="n">headers</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">CBORObject</span><span class="p">.</span><span class="na">NewMap</span><span class="p">()</span>
+<span class="w">    </span><span class="p">.</span><span class="na">Add</span><span class="p">(</span><span class="s">"If-Matches"</span><span class="p">,</span><span class="w"> </span><span class="n">revisionEtag</span><span class="p">);</span>
+<span class="kd">var</span><span class="w"> </span><span class="n">body</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">CBORObject</span><span class="p">.</span><span class="na">NewMap</span><span class="p">()</span>
+<span class="w">    </span><span class="p">.</span><span class="na">Add</span><span class="p">(</span><span class="s">"foo"</span><span class="p">,</span><span class="w"> </span><span class="s">"bar"</span><span class="p">)</span>
+<span class="w">    </span><span class="p">.</span><span class="na">Add</span><span class="p">(</span><span class="s">"data"</span><span class="p">,</span><span class="w"> </span><span class="mi">12345</span><span class="p">);</span>
+<span class="kd">var</span><span class="w"> </span><span class="n">request</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">CBORObject</span><span class="p">.</span><span class="na">NewMap</span><span class="p">()</span>
+<span class="w">    </span><span class="p">.</span><span class="na">Add</span><span class="p">(</span><span class="s">"method"</span><span class="p">,</span><span class="w"> </span><span class="s">"PUT"</span><span class="p">)</span>
+<span class="w">    </span><span class="p">.</span><span class="na">Add</span><span class="p">(</span><span class="s">"headers"</span><span class="p">,</span><span class="w"> </span><span class="n">headers</span><span class="p">)</span>
+<span class="w">    </span><span class="p">.</span><span class="na">Add</span><span class="p">(</span><span class="s">"body"</span><span class="p">,</span><span class="w"> </span><span class="n">body</span><span class="p">);</span>
+<span class="kd">var</span><span class="w"> </span><span class="n">sent</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">CryptoBox</span><span class="p">.</span><span class="na">encrypt</span><span class="p">(</span><span class="n">clientKeys</span><span class="p">.</span><span class="na">getPrivate</span><span class="p">(),</span>
+<span class="w">    </span><span class="n">serverKeys</span><span class="p">.</span><span class="na">getPublic</span><span class="p">(),</span><span class="w"> </span><span class="n">request</span><span class="p">.</span><span class="na">EncodeToBytes</span><span class="p">());</span>
+</code></pre>
+<pre class="hl"><code><span class="c1">// Validation filter (listing 13.15)</span>
+<span class="n">before</span><span class="p">((</span><span class="n">request</span><span class="p">,</span><span class="w"> </span><span class="n">response</span><span class="p">)</span><span class="w"> </span><span class="o">-&gt;</span><span class="w"> </span><span class="p">{</span>
+<span class="w">    </span><span class="kd">var</span><span class="w"> </span><span class="n">encryptedRequest</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">CryptoBox</span><span class="p">.</span><span class="na">fromString</span><span class="p">(</span><span class="n">request</span><span class="p">.</span><span class="na">body</span><span class="p">());</span>
+<span class="w">    </span><span class="kd">var</span><span class="w"> </span><span class="n">decrypted</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">encryptedRequest</span><span class="p">.</span><span class="na">decrypt</span><span class="p">(</span>
+<span class="w">        </span><span class="n">serverKeys</span><span class="p">.</span><span class="na">getPrivate</span><span class="p">(),</span><span class="w"> </span><span class="n">clientKeys</span><span class="p">.</span><span class="na">getPublic</span><span class="p">());</span>
+<span class="w">    </span><span class="kd">var</span><span class="w"> </span><span class="n">cbor</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">CBORObject</span><span class="p">.</span><span class="na">DecodeFromBytes</span><span class="p">(</span><span class="n">decrypted</span><span class="p">);</span>
+<span class="w">    </span><span class="k">if</span><span class="w"> </span><span class="p">(</span><span class="o">!</span><span class="n">cbor</span><span class="p">.</span><span class="na">get</span><span class="p">(</span><span class="s">"method"</span><span class="p">).</span><span class="na">AsString</span><span class="p">().</span><span class="na">equals</span><span class="p">(</span><span class="n">request</span><span class="p">.</span><span class="na">requestMethod</span><span class="p">()))</span><span class="w"> </span><span class="p">{</span>
+<span class="w">        </span><span class="n">halt</span><span class="p">(</span><span class="mi">403</span><span class="p">);</span>
+<span class="w">    </span><span class="p">}</span>
+<span class="w">    </span><span class="kd">var</span><span class="w"> </span><span class="n">expectedHeaders</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">cbor</span><span class="p">.</span><span class="na">get</span><span class="p">(</span><span class="s">"headers"</span><span class="p">);</span>
+<span class="w">    </span><span class="k">for</span><span class="w"> </span><span class="p">(</span><span class="kd">var</span><span class="w"> </span><span class="n">headerName</span><span class="w"> </span><span class="p">:</span><span class="w"> </span><span class="n">expectedHeaders</span><span class="p">.</span><span class="na">getKeys</span><span class="p">())</span><span class="w"> </span><span class="p">{</span>
+<span class="w">        </span><span class="k">if</span><span class="w"> </span><span class="p">(</span><span class="o">!</span><span class="n">expectedHeaders</span><span class="p">.</span><span class="na">get</span><span class="p">(</span><span class="n">headerName</span><span class="p">).</span><span class="na">AsString</span><span class="p">()</span>
+<span class="w">                </span><span class="p">.</span><span class="na">equals</span><span class="p">(</span><span class="n">request</span><span class="p">.</span><span class="na">headers</span><span class="p">(</span><span class="n">headerName</span><span class="p">.</span><span class="na">AsString</span><span class="p">())))</span><span class="w"> </span><span class="p">{</span>
+<span class="w">            </span><span class="n">halt</span><span class="p">(</span><span class="mi">403</span><span class="p">);</span>
+<span class="w">        </span><span class="p">}</span>
+<span class="w">    </span><span class="p">}</span>
+<span class="w">    </span><span class="n">request</span><span class="p">.</span><span class="na">attribute</span><span class="p">(</span><span class="s">"decryptedRequest"</span><span class="p">,</span><span class="w"> </span><span class="n">cbor</span><span class="p">.</span><span class="na">get</span><span class="p">(</span><span class="s">"body"</span><span class="p">));</span>
+<span class="p">});</span>
+</code></pre>
+<ul>
+<li>The book cautions:
+<ul>
+<li><strong>check</strong> that the real method and headers match the object</li>
+<li><strong>never replace</strong> them from it. Replacing lets attackers slip past WAFs and other filters, and <strong>never let the object change the method</strong>, because browser security checks rely on it.</li>
+</ul>
+</li>
+</ul>
+<h2 id="13-3-oauth2-for-constrained-environments">13.3 OAuth2 for constrained environments</h2>
+<ul>
+<li>OAuth2 fits <strong>consumer IoT</strong> well:
+<ul>
+<li>a <strong>smart TV</strong> (connected TV) that signs into streaming or social services is a human delegating part of their authority to a device</li>
+<li>Two obstacles remain:</li>
+<li><strong>no screen or keyboard</strong>, or a painful remote control, which the <strong>device authorization grant</strong> solves;</li>
+<li>web-focused <strong>token formats</strong>, which <strong>ACE-OAuth</strong> (Authorization for Constrained Environments using OAuth2) adapts.</li>
+</ul>
+</li>
+</ul>
+<h3 id="13-3-1-the-device-authorization-grant">13.3.1 The device authorization grant</h3>
+<p><img src="/book-digest/api-security-in-action/img/asia-13-device-grant.svg" alt="Device authorization grant" loading="lazy" /></p>
+<ul>
+<li><strong>RFC 8628</strong>
+<ul>
+<li>(<a href="https://tools.ietf.org/html/rfc8628" target="_blank" rel="noopener noreferrer">https://tools.ietf.org/html/rfc8628</a>), the &quot;device flow&quot;, lets the user approve on a <strong>second device</strong> (fig 13.7)</li>
+<li>The device POSTs <code>client_id</code> and <code>scope</code> (with client authentication if confidential) to the <strong>device authorization endpoint</strong>, which returns three things:</li>
+<li>a <strong>device code</strong>: unguessable, kept secret, and later exchanged like an authorization code;</li>
+<li>a short <strong>user code</strong> for the user to type;</li>
+<li>a short <strong>verification URI</strong>, sometimes with <code>verification_uri_complete</code> carrying the code.</li>
+</ul>
+</li>
+<li>The device shows the URI and code, for example as a <strong>QR code</strong> or over Bluetooth to the phone. The user logs in there, enters the code, reviews the scopes, and approves or denies.</li>
+<li>The device is not notified, so it <strong>polls</strong> the token endpoint with <code>grant_type=urn:ietf:params:oauth:grant-type:device_code</code>, <code>client_id</code> and <code>device_code</code>
+<ul>
+<li>It gets either tokens or an error:</li>
+</ul>
+</li>
+</ul>
+<table>
+<thead>
+<tr>
+<th>Error</th>
+<th>Meaning</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>authorization_pending</code></td>
+<td>Not decided yet; poll again later</td>
+</tr>
+<tr>
+<td><code>slow_down</code></td>
+<td>Polling too fast: add <strong>5 seconds</strong> to the interval (an AS may revoke if ignored)</td>
+</tr>
+<tr>
+<td><code>access_denied</code></td>
+<td>The user refused</td>
+</tr>
+<tr>
+<td><code>expired_token</code></td>
+<td>The device code expired; start over</td>
+</tr>
+</tbody>
+</table>
+<pre class="hl"><code><span class="c1">// DeviceGrantClient.java (listing 13.18, polling loop)</span>
+<span class="kd">var</span><span class="w"> </span><span class="n">json</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">beginDeviceAuthorization</span><span class="p">(</span><span class="n">clientId</span><span class="p">,</span><span class="w"> </span><span class="n">scope</span><span class="p">);</span>
+<span class="kd">var</span><span class="w"> </span><span class="n">deviceCode</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">json</span><span class="p">.</span><span class="na">getString</span><span class="p">(</span><span class="s">"device_code"</span><span class="p">);</span>
+<span class="kd">var</span><span class="w"> </span><span class="n">interval</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">json</span><span class="p">.</span><span class="na">optInt</span><span class="p">(</span><span class="s">"interval"</span><span class="p">,</span><span class="w"> </span><span class="mi">5</span><span class="p">);</span>
+<span class="n">System</span><span class="p">.</span><span class="na">out</span><span class="p">.</span><span class="na">println</span><span class="p">(</span><span class="s">"Please open "</span><span class="w"> </span><span class="o">+</span><span class="w"> </span><span class="n">json</span><span class="p">.</span><span class="na">getString</span><span class="p">(</span><span class="s">"verification_uri"</span><span class="p">));</span>
+<span class="n">System</span><span class="p">.</span><span class="na">out</span><span class="p">.</span><span class="na">println</span><span class="p">(</span><span class="s">"And enter code:\n\t"</span><span class="w"> </span><span class="o">+</span><span class="w"> </span><span class="n">json</span><span class="p">.</span><span class="na">getString</span><span class="p">(</span><span class="s">"user_code"</span><span class="p">));</span>
+
+<span class="k">while</span><span class="w"> </span><span class="p">(</span><span class="kc">true</span><span class="p">)</span><span class="w"> </span><span class="p">{</span>
+<span class="w">    </span><span class="n">Thread</span><span class="p">.</span><span class="na">sleep</span><span class="p">(</span><span class="n">TimeUnit</span><span class="p">.</span><span class="na">SECONDS</span><span class="p">.</span><span class="na">toMillis</span><span class="p">(</span><span class="n">interval</span><span class="p">));</span>
+<span class="w">    </span><span class="n">json</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">pollAccessTokenEndpoint</span><span class="p">(</span><span class="n">clientId</span><span class="p">,</span><span class="w"> </span><span class="n">deviceCode</span><span class="p">);</span>
+<span class="w">    </span><span class="kd">var</span><span class="w"> </span><span class="n">error</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">json</span><span class="p">.</span><span class="na">optString</span><span class="p">(</span><span class="s">"error"</span><span class="p">,</span><span class="w"> </span><span class="kc">null</span><span class="p">);</span>
+<span class="w">    </span><span class="k">if</span><span class="w"> </span><span class="p">(</span><span class="n">error</span><span class="w"> </span><span class="o">!=</span><span class="w"> </span><span class="kc">null</span><span class="p">)</span><span class="w"> </span><span class="p">{</span>
+<span class="w">        </span><span class="k">switch</span><span class="w"> </span><span class="p">(</span><span class="n">error</span><span class="p">)</span><span class="w"> </span><span class="p">{</span>
+<span class="w">            </span><span class="k">case</span><span class="w"> </span><span class="s">"slow_down"</span><span class="p">:</span>
+<span class="w">                </span><span class="n">interval</span><span class="w"> </span><span class="o">+=</span><span class="w"> </span><span class="mi">5</span><span class="p">;</span>
+<span class="w">                </span><span class="k">break</span><span class="p">;</span>
+<span class="w">            </span><span class="k">case</span><span class="w"> </span><span class="s">"authorization_pending"</span><span class="p">:</span>
+<span class="w">                </span><span class="k">break</span><span class="p">;</span>
+<span class="w">            </span><span class="k">default</span><span class="p">:</span>
+<span class="w">                </span><span class="n">System</span><span class="p">.</span><span class="na">err</span><span class="p">.</span><span class="na">println</span><span class="p">(</span><span class="s">"Authorization failed: "</span><span class="w"> </span><span class="o">+</span><span class="w"> </span><span class="n">error</span><span class="p">);</span>
+<span class="w">                </span><span class="n">System</span><span class="p">.</span><span class="na">exit</span><span class="p">(</span><span class="mi">1</span><span class="p">);</span>
+<span class="w">                </span><span class="k">break</span><span class="p">;</span>
+<span class="w">        </span><span class="p">}</span>
+<span class="w">    </span><span class="p">}</span><span class="w"> </span><span class="k">else</span><span class="w"> </span><span class="p">{</span>
+<span class="w">        </span><span class="n">System</span><span class="p">.</span><span class="na">out</span><span class="p">.</span><span class="na">println</span><span class="p">(</span><span class="s">"Access token: "</span><span class="w"> </span><span class="o">+</span><span class="w"> </span><span class="n">json</span><span class="p">.</span><span class="na">getString</span><span class="p">(</span><span class="s">"access_token"</span><span class="p">));</span>
+<span class="w">        </span><span class="k">break</span><span class="p">;</span>
+<span class="w">    </span><span class="p">}</span>
+<span class="p">}</span>
+</code></pre>
+<ul>
+<li>ForgeRock AM supports the grant (<a href="http://mng.bz/X0W6" target="_blank" rel="noopener noreferrer">http://mng.bz/X0W6</a>), but implements an older draft that needs an extra <code>response_type=device_code</code>.</li>
+</ul>
+<h3 id="13-3-2-ace-oauth">13.3.2 ACE-OAuth</h3>
+<ul>
+<li>The IETF <strong>ACE</strong> working group's framework (<a href="http://mng.bz/yr4q" target="_blank" rel="noopener noreferrer">http://mng.bz/yr4q</a>) carries OAuth2 over <strong>CoAP with CBOR</strong>
+<ul>
+<li>It uses <strong>COSE</strong> for token formats (typically <strong>CWT</strong>) and for <strong>proof of possession</strong>, and can protect requests with OSCORE.</li>
+</ul>
+</li>
+<li>It was nearing standardisation when the book was written
+<ul>
+<li>It covers the authorization code, client credentials and refresh grants, plus <strong>introspection</strong> over CoAP</li>
+<li>Oddly, the book notes, it did not yet cover the device grant.</li>
+</ul>
+</li>
+<li>Where OAuth2 added PoP late, ACE-OAuth is <strong>PoP from the start</strong>: every token is bound to a key, symmetric or public
+<ul>
+<li>APIs find the key by introspection or in the token itself: a public key, or a COSE-encrypted secret key (RFC 8747, <a href="https://datatracker.ietf.org/doc/html/rfc8747" target="_blank" rel="noopener noreferrer">https://datatracker.ietf.org/doc/html/rfc8747</a>).</li>
+</ul>
+</li>
+</ul>
+<h2 id="13-4-offline-access-control">13.4 Offline access control</h2>
+<ul>
+<li>Devices lose connectivity:
+<ul>
+<li>a <strong>connected car</strong> in a tunnel, or battery-limited devices that avoid the network</li>
+<li>Stopping altogether is usually unacceptable</li>
+<li><strong>Offline authorization</strong> lets a device make local security decisions while disconnected.</li>
+</ul>
+</li>
+<li>The risk is accepting <strong>revoked</strong> tokens. Weigh it against the cost of downtime, and limit the <strong>operations</strong> allowed offline or <strong>how long</strong> a device may run disconnected.</li>
+</ul>
+<h3 id="13-4-1-offline-user-authentication">13.4.1 Offline user authentication</h3>
+<ul>
+<li><strong>Smart lockers</strong> must open for a customer even when the cloud is unreachable, and <strong>technicians</strong> usually arrive when something is already broken, so network services may be down.</li>
+<li><strong>Never send password hashes</strong> to devices. An intercepted hash invites offline dictionary attacks, and a compromised device can simply capture the typed password.</li>
+<li>Instead, send <strong>short-lived, narrowly scoped</strong> credentials
+<ul>
+<li>The user gets a <strong>one-time code</strong> shown as a QR code, the locker receives only its <strong>hash</strong> and compares (fig 13.9)</li>
+<li>The device must still come online periodically to fetch new hashes.</li>
+</ul>
+</li>
+</ul>
+<p><img src="/book-digest/api-security-in-action/img/asia-13-locker.svg" alt="Offline locker" loading="lazy" /></p>
+<ul>
+<li><strong>Signed self-contained tokens</strong>
+<ul>
+<li>avoid even that</li>
+<li>Before leaving, the technician obtains an OAuth2 access token or OIDC ID token carrying a public key or temporary credential, bound to a TLS client certificate (chapter 11) or a CWT PoP key.</li>
+</ul>
+</li>
+<li>On site, over a local link such as <strong>BLE</strong>, the device checks the signature, scope, issuer, audience and expiry, then authenticates the user with the embedded credential and enforces the token's conditions.</li>
+</ul>
+<h3 id="13-4-2-offline-authorization">13.4.2 Offline authorization</h3>
+<ul>
+<li>Simple trust (&quot;anyone with a credential from issuer X gets full access&quot;) can be hard-coded
+<ul>
+<li>Dynamic policies are usually centralised in a policy engine (chapter 8), which an offline device cannot reach</li>
+<li>There are two ways round this:</li>
+<li><strong>Download policies</strong> periodically, for example as <strong>XACML</strong>. XACML is heavy XML, and Madden knows of no standard compact (CBOR) policy language.</li>
+<li><strong>Self-contained tokens</strong>: scopes say which operations are allowed, and <strong>macaroon caveats</strong> (chapter 9) express richer conditions.</li>
+</ul>
+</li>
+<li>Madden's illustrative rental-car example:
+<ul>
+<li>the phone unlocks the car over BLE with a macaroon</li>
+<li>At a remote hotel with no signal, you append caveats for the valet, <strong>expires in 10 minutes</strong> and <strong>within a quarter mile of the hotel</strong>, and the car verifies them locally.</li>
+</ul>
+</li>
+<li><strong>Third-party caveats</strong> also fit IoT: the client fetches the discharge macaroon ahead of time, and the device verifies it without contacting the third party.</li>
+</ul>
+<details class="callout c-note"><summary>Pop quiz answers (from the chapter)</summary><div class="callout-body">
+<ul>
+<li>&quot;A PSK ID is always a UTF-8 string&quot;: <strong>false</strong>; it can be any bytes.</li>
+<li>Why trust the PSK ID only after the handshake: before then it is <strong>unauthenticated</strong> and could be fake.</li>
+<li>What entity authentication adds to message authentication: <strong>freshness</strong>.</li>
+<li>Ways to ensure freshness: <strong>timestamps, unique nonces, challenge-response</strong>.</li>
+<li>Header that checks the ETag: <strong>If-Matches</strong> (the book's spelling; standard HTTP <code>If-Match</code>).</li>
+<li>Grant for devices without input: the <strong>device authorization grant</strong>.</li>
+</ul>
+</div></details>
+<h2 id="summary-points">Summary points</h2>
+<ul>
+<li>Identify devices with profiles holding an encrypted PSK or a certificate, and authenticate at the transport layer where a direct connection exists.</li>
+<li>End-to-end device authentication needs <strong>freshness</strong>, which means per-device state: a counter, recent nonces or challenges.</li>
+<li>REST APIs stop replay with <strong>ETag-bearing request objects</strong>, where the ETag changes on every update.</li>
+<li>The <strong>device grant</strong> and <strong>ACE-OAuth</strong> bring OAuth2 to devices; offline operation relies on self-contained tokens, PoP constraints and embedded policies.</li>
+</ul>
+<details class="callout c-note"><summary>Terms to carry forward</summary><div class="callout-body">
+<ul>
+<li><strong>Device profile / onboarding / device certificate</strong>: device identity records.</li>
+<li><strong>PSK identity / getSecurityParametersConnection</strong>: transport-level device identity.</li>
+<li><strong>Replay attack / freshness / entity authentication / monotonic counter / challenge-response / delay attack</strong>: proving a request is current.</li>
+<li><strong>OSCORE / security context / Common IV / Partial IV / external AAD / replay window / sticky load balancing</strong>: end-to-end CoAP security.</li>
+<li><strong>Idempotent / conditional request / ETag / If-Match / If-None-Match / 412 / request object</strong>: replay-safe REST.</li>
+<li><strong>Device authorization grant / device code / user code / ACE-OAuth / CWT</strong>: OAuth2 for devices.</li>
+<li><strong>Offline authentication / offline authorization / one-time code</strong>: working while disconnected.</li>
+</ul>
+</div></details>
+<h2 id="q-a">Q&amp;A</h2>
+<h2 id="source">Source</h2>
+<ul>
+<li>Neil Madden, <em>API Security in Action</em> (Manning, 2021), chapter 13. O'Reilly: <a href="https://learning.oreilly.com/library/view/api-security-in/9781617296024/" target="_blank" rel="noopener noreferrer">https://learning.oreilly.com/library/view/api-security-in/9781617296024/</a></li>
+<li>CoAP attacks:
+<ul>
+<li><a href="http://mng.bz/nzYK" target="_blank" rel="noopener noreferrer">http://mng.bz/nzYK</a></li>
+<li>CoAP mitigations (Echo option): <a href="http://mng.bz/v9oM" target="_blank" rel="noopener noreferrer">http://mng.bz/v9oM</a></li>
+<li>RFC 8613 OSCORE: <a href="https://tools.ietf.org/html/rfc8613" target="_blank" rel="noopener noreferrer">https://tools.ietf.org/html/rfc8613</a> (test vectors <a href="https://tools.ietf.org/html/rfc8613#appendix-C.1.1" target="_blank" rel="noopener noreferrer">https://tools.ietf.org/html/rfc8613#appendix-C.1.1</a>)</li>
+<li>RFC 4303 replay window: <a href="http://mng.bz/4BjV" target="_blank" rel="noopener noreferrer">http://mng.bz/4BjV</a></li>
+<li>request-object code: <a href="http://mng.bz/QxWj" target="_blank" rel="noopener noreferrer">http://mng.bz/QxWj</a></li>
+</ul>
+</li>
+<li>HTTP <code>If-Match</code> (RFC 9110): <a href="https://www.rfc-editor.org/rfc/rfc9110#field.if-match" target="_blank" rel="noopener noreferrer">https://www.rfc-editor.org/rfc/rfc9110#field.if-match</a></li>
+<li>RFC 8628 device grant:
+<ul>
+<li><a href="https://tools.ietf.org/html/rfc8628" target="_blank" rel="noopener noreferrer">https://tools.ietf.org/html/rfc8628</a></li>
+<li>ForgeRock AM device grant: <a href="http://mng.bz/X0W6" target="_blank" rel="noopener noreferrer">http://mng.bz/X0W6</a></li>
+<li>ACE-OAuth: <a href="http://mng.bz/yr4q" target="_blank" rel="noopener noreferrer">http://mng.bz/yr4q</a></li>
+<li>RFC 8747: <a href="https://datatracker.ietf.org/doc/html/rfc8747" target="_blank" rel="noopener noreferrer">https://datatracker.ietf.org/doc/html/rfc8747</a></li>
+</ul>
+</li>
+<li>Diagrams redrawn from figures 13.3, 13.4, 13.6, 13.7 and 13.9.</li>
+</ul>
+<h2 id="related">Related</h2>
+<ul>
+<li><a href="/book-digest/api-security-in-action/asia-07-oauth2-and-openid-connect/">API Security in Action 7: OAuth2 and OpenID Connect</a></li>
+<li><a href="/book-digest/api-security-in-action/asia-08-identity-based-access-control/">API Security in Action 8: Identity-based access control</a></li>
+<li><a href="/book-digest/api-security-in-action/asia-09-capability-based-security-and-macaroons/">API Security in Action 9: Capability-based security and macaroons</a></li>
+<li><a href="/book-digest/api-security-in-action/asia-11-securing-service-to-service-apis/">API Security in Action 11: Securing service-to-service APIs</a></li>
+<li><a href="/book-digest/api-security-in-action/asia-12-securing-iot-communications/">API Security in Action 12: Securing IoT communications</a></li>
+</ul>
+<nav class="pager"><a href="/book-digest/api-security-in-action/asia-12-securing-iot-communications/">&larr; API Security in Action 12: Securing IoT communications</a><a href="/book-digest/api-security-in-action/">Contents</a><span></span></nav></main>
+<style>
+main img{cursor:zoom-in}
+#zb{position:fixed;inset:0;background:rgba(0,0,0,.92);z-index:9999;display:none;touch-action:none;overflow:hidden}
+#zb img{position:absolute;left:0;top:0;transform-origin:0 0;max-width:none;background:#fff;border-radius:6px;user-select:none;-webkit-user-drag:none;cursor:grab}
+#zx{position:fixed;top:10px;right:12px;z-index:10000;display:none;font:600 15px system-ui;color:#fff;background:rgba(255,255,255,.18);border:0;border-radius:20px;padding:8px 14px}
+</style>
+<div id="zb"></div><button id="zx" aria-label="Close">Close</button>
+<script>
+(function(){
+var zb=document.getElementById('zb'),zx=document.getElementById('zx'),im=null,s=1,x=0,y=0,mn=1,P={},d0=0,s0=1,last=0,moved=false;
+function ap(){im.style.transform='translate('+x+'px,'+y+'px) scale('+s+')';}
+function fit(){var W=zb.clientWidth,H=zb.clientHeight,w=im.naturalWidth||W,h=im.naturalHeight||H;mn=Math.min(W/w,H/h,1);im.style.width=w+'px';im.style.height=h+'px';s=mn;x=(W-w*s)/2;y=(H-h*s)/2;ap();}
+function clamp(){var W=zb.clientWidth,H=zb.clientHeight,w=im.naturalWidth*s,h=im.naturalHeight*s;x=w<=W?(W-w)/2:Math.min(0,Math.max(W-w,x));y=h<=H?(H-h)/2:Math.min(0,Math.max(H-h,y));}
+function zoomAt(cx,cy,ns){ns=Math.max(mn,Math.min(ns,mn*8));x=cx-(cx-x)*ns/s;y=cy-(cy-y)*ns/s;s=ns;clamp();ap();}
+function open(src,alt){im=new Image();im.alt=alt||'';im.draggable=false;zb.innerHTML='';zb.appendChild(im);zb.style.display='block';zx.style.display='block';document.body.style.overflow='hidden';im.onload=fit;im.src=src;if(im.complete&&im.naturalWidth)fit();}
+function close(){zb.style.display='none';zx.style.display='none';zb.innerHTML='';document.body.style.overflow='';P={};}
+document.addEventListener('click',function(e){var t=e.target;if(t.tagName==='IMG'&&t.closest('main')&&zb.style.display!=='block'){e.preventDefault();open(t.currentSrc||t.src,t.alt);}});
+zx.addEventListener('click',close);
+document.addEventListener('keydown',function(e){if(e.key==='Escape')close();});
+zb.addEventListener('wheel',function(e){e.preventDefault();zoomAt(e.clientX,e.clientY,s*(e.deltaY<0?1.15:1/1.15));},{passive:false});
+zb.addEventListener('pointerdown',function(e){zb.setPointerCapture(e.pointerId);P[e.pointerId]={x:e.clientX,y:e.clientY};moved=false;var k=Object.keys(P);if(k.length===2){var a=P[k[0]],b=P[k[1]];d0=Math.hypot(a.x-b.x,a.y-b.y);s0=s;}});
+zb.addEventListener('pointermove',function(e){if(!P[e.pointerId])return;var k=Object.keys(P),o=P[e.pointerId];if(k.length===1){x+=e.clientX-o.x;y+=e.clientY-o.y;if(Math.abs(e.clientX-o.x)+Math.abs(e.clientY-o.y)>2)moved=true;P[e.pointerId]={x:e.clientX,y:e.clientY};clamp();ap();}else if(k.length===2){P[e.pointerId]={x:e.clientX,y:e.clientY};var a=P[k[0]],b=P[k[1]];moved=true;zoomAt((a.x+b.x)/2,(a.y+b.y)/2,s0*Math.hypot(a.x-b.x,a.y-b.y)/d0);}});
+function up(e){if(!P[e.pointerId])return;var wasOne=Object.keys(P).length===1;delete P[e.pointerId];if(wasOne&&!moved){var n=Date.now();if(n-last<300){zoomAt(e.clientX,e.clientY,s>mn*1.5?mn:mn*3);last=0;}else last=n;}}
+zb.addEventListener('pointerup',up);zb.addEventListener('pointercancel',function(e){delete P[e.pointerId];});
+})();
+</script>
+<script>
+(function(){var d=document.documentElement,b=document.getElementById('th');if(!b)return;
+var mq=window.matchMedia?matchMedia('(prefers-color-scheme: dark)'):null;
+function cur(){return d.getAttribute('data-theme')||(mq&&mq.matches?'dark':'light');}
+function lab(){b.textContent=cur()==='dark'?'Light':'Dark';}
+b.addEventListener('click',function(){var n=cur()==='dark'?'light':'dark';d.setAttribute('data-theme',n);try{localStorage.setItem('theme',n);}catch(e){}lab();});
+if(mq&&mq.addEventListener)mq.addEventListener('change',lab);lab();})();
+</script>
+<script>
+(function(){
+var h=document.documentElement;
+if(!/(^|\s)k(\s|$)/.test(h.className))return;
+try{
+var main=document.querySelector('main');if(!main)return;
+var G=32,W=0,PH=0,pg=0,np=1,fs=1.25,KEY='kpg:'+location.pathname,tm=null;
+function ls(k,v){try{if(v===undefined)return localStorage.getItem(k);localStorage.setItem(k,v);}catch(e){}return null;}
+var s0=parseFloat(ls('kfs'));if(s0>0.8&&s0<2.6)fs=s0;
+var kpn=main.querySelector('#kpn'),dP=kpn?kpn.getAttribute('data-prev'):'',dN=kpn?kpn.getAttribute('data-next'):'',lP=kpn?kpn.getAttribute('data-pl'):'',lN=kpn?kpn.getAttribute('data-nl'):'';
+var kp=document.createElement('div');kp.id='kp';
+while(main.firstChild)kp.appendChild(main.firstChild);
+main.appendChild(kp);
+var f=document.createElement('div');f.id='kf';
+// One bar at the top, so the whole screen below it is for reading: the site's own links (Index, Contents) first, then the page controls
+var nav='',tl=document.querySelectorAll('.top a.btn');
+for(var t=0;t<tl.length;t++){if(tl[t].id==='kt'||tl[t].getAttribute('aria-label'))continue;nav+='<a href="'+tl[t].getAttribute('href')+'">'+(tl[t].textContent||'').replace(/^\s*\u2630\s*/,'')+'</a>';}
+f.innerHTML=nav+'<button id="kfm" type="button">A&minus;</button><button id="kfp" type="button">A+</button><button id="kpv" type="button">&lsaquo; Back</button><span id="kn">1 / 1</span><button id="knx" type="button">Next &rsaquo;</button><a href="?kindle=0">Exit</a>';
+main.parentNode.insertBefore(f,main);
+h.className+=' kp';
+var kn=document.getElementById('kn'),bp=document.getElementById('kpv'),bn=document.getElementById('knx');
+function lay(keep){
+  var fr=np>1?pg/(np-1):0;
+  document.body.style.height=window.innerHeight+'px';
+  document.body.style.fontSize=fs+'em';
+  var cs=getComputedStyle(main);
+  W=Math.floor(main.clientWidth-parseFloat(cs.paddingLeft)-parseFloat(cs.paddingRight));
+  PH=Math.floor(main.clientHeight-parseFloat(cs.paddingTop)-parseFloat(cs.paddingBottom));
+  if(W<100||PH<100)return;
+  kp.style.width=W+'px';kp.style.height=PH+'px';
+  kp.style.webkitColumnWidth=W+'px';kp.style.columnWidth=W+'px';
+  kp.style.webkitColumnGap=G+'px';kp.style.columnGap=G+'px';
+  var im=kp.getElementsByTagName('img');
+  for(var i=0;i<im.length;i++)im[i].style.maxHeight=(PH-12)+'px';
+  var r0=kp.getBoundingClientRect().left,le=kp.lastElementChild,rt=le?le.getBoundingClientRect().right-r0:0;
+  var w=Math.max(kp.scrollWidth,rt);
+  np=Math.max(1,Math.ceil((w+G-4)/(W+G)));
+  pg=keep===false?pg:Math.round(fr*(np-1));
+  pg=Math.max(0,Math.min(np-1,pg));
+}
+function show(){
+  var tx='translateX('+(-pg*(W+G))+'px)';
+  kp.style.webkitTransform=tx;kp.style.transform=tx;
+  kn.textContent=(pg+1)+' / '+np;
+  bp.disabled=pg<=0&&!dP;bn.disabled=pg>=np-1&&!dN;
+  bp.innerHTML=(pg<=0&&dP)?'&lsaquo; Previous '+lP:'&lsaquo; Back';
+  bn.innerHTML=(pg>=np-1&&dN)?'Next '+lN+' &rsaquo;':'Next &rsaquo;';
+  main.scrollLeft=0;main.scrollTop=0;window.scrollTo(0,0);
+  ls(KEY,np>1?String(pg/(np-1)):'0');
+}
+function go(n){pg=Math.max(0,Math.min(np-1,n));show();}
+// At the last page Next goes on to the next chapter (or the next book); at the first page Back goes to the end of the previous one
+function leave(href,toEnd){try{var u=document.createElement('a');u.href=href;ls('kpg:'+u.pathname,toEnd?'1':'0');}catch(e){}location.href=href;}
+function nextP(){if(pg<np-1)go(pg+1);else if(dN)leave(dN,false);}
+function prevP(){if(pg>0)go(pg-1);else if(dP)leave(dP,true);}
+function sched(){clearTimeout(tm);tm=setTimeout(function(){lay(true);show();},60);}
+function toId(id){
+  var el=id&&document.getElementById(id);if(!el)return false;
+  var d=el.getBoundingClientRect().left-kp.getBoundingClientRect().left;
+  go(Math.floor((d+2)/(W+G)));return true;
+}
+function closest(n,sel){
+  var m=Element.prototype.matches||Element.prototype.webkitMatchesSelector||Element.prototype.msMatchesSelector;
+  while(n&&n.nodeType===1){if(m.call(n,sel))return n;n=n.parentNode;}
+  return null;
+}
+lay(false);
+var hid=location.hash?decodeURIComponent(location.hash.slice(1)):'';
+if(!(hid&&toId(hid))){
+  var sv=parseFloat(ls(KEY));
+  if(sv>=0&&sv<=1)pg=Math.round(sv*(np-1));
+  show();
+}
+document.addEventListener('click',function(e){
+  var n=e.target,a=closest(n,'a[href^="#"]');
+  if(a&&closest(a,'#kp')){e.preventDefault();toId(decodeURIComponent(a.getAttribute('href').slice(1)));return;}
+  if(closest(n,'a,button,summary,input,#kf,#zb,#zx,.top')||n.tagName==='IMG')return;
+  if(e.clientX/window.innerWidth<0.3)prevP();else nextP();
+});
+bp.addEventListener('click',prevP);
+bn.addEventListener('click',nextP);
+document.getElementById('kfm').addEventListener('click',function(){fs=Math.max(0.9,Math.round((fs-0.1)*10)/10);ls('kfs',String(fs));lay(true);show();});
+document.getElementById('kfp').addEventListener('click',function(){fs=Math.min(2.4,Math.round((fs+0.1)*10)/10);ls('kfs',String(fs));lay(true);show();});
+document.addEventListener('keydown',function(e){
+  var k=e.key;
+  if(k==='ArrowRight'||k==='PageDown'||k===' ')nextP();
+  else if(k==='ArrowLeft'||k==='PageUp')prevP();
+});
+main.addEventListener('scroll',function(){main.scrollLeft=0;main.scrollTop=0;});
+window.addEventListener('resize',sched);window.addEventListener('orientationchange',sched);window.addEventListener('load',sched);
+document.addEventListener('toggle',sched,true);
+kp.addEventListener('load',function(e){if(e.target&&e.target.tagName==='IMG')sched();},true);
+}catch(err){h.className=h.className.replace(/(^|\s)kp(\s|$)/,' ');}
+})();
+</script></body></html>

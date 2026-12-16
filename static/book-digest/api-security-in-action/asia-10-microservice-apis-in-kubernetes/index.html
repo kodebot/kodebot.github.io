@@ -1,0 +1,825 @@
+<!doctype html>
+<html lang="en-GB"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex,nofollow,noarchive,nosnippet">
+<meta name="referrer" content="no-referrer">
+<title>API Security in Action 10: Microservice APIs in Kubernetes</title>
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/book-digest/style.css">
+<script>
+(function(){var d=document.documentElement,q=location.search,m=null;
+try{var th=localStorage.getItem('theme');if(th=='dark'||th=='light')d.setAttribute('data-theme',th);}catch(e){}
+try{if(/[?&]kindle=1/.test(q)){localStorage.setItem('kmode','1');document.cookie='kmode=1;path=/book-digest;max-age=31536000';}
+else if(/[?&]kindle=0/.test(q)){localStorage.setItem('kmode','0');document.cookie='kmode=0;path=/book-digest;max-age=31536000';}}catch(e){}
+try{m=localStorage.getItem('kmode');}catch(e){}
+if(m===null){var c=document.cookie.match(/(?:^|; )kmode=(\d)/);if(c)m=c[1];}
+if(/[?&]kindle=1/.test(q))m='1';else if(/[?&]kindle=0/.test(q))m='0';
+if(m==='1'||(m!=='0'&&/Kindle|Silk|KF[A-Z]{2,}|Kobo/i.test(navigator.userAgent))){d.className+=' k';d.setAttribute('data-theme','light');}})();
+</script></head><body>
+<div class="top"><a class="btn" href="/book-digest/">&#9776; Index</a><a class="btn" href="/book-digest/api-security-in-action/">Contents</a><span class="ttl">Api Security In Action</span><span class="sp"></span><a class="btn" href="/book-digest/api-security-in-action/asia-09-capability-based-security-and-macaroons/" aria-label="Previous">&lsaquo; Prev</a><a class="btn" href="/book-digest/api-security-in-action/asia-11-securing-service-to-service-apis/" aria-label="Next">Next &rsaquo;</a><button class="btn" id="th" type="button" title="Switch between light and dark theme">Dark</button><a class="btn" id="kt" href="?kindle=1" title="Page-turning view for e-readers">Kindle</a></div>
+<main>
+<div id="kpn" hidden data-prev="/book-digest/api-security-in-action/asia-09-capability-based-security-and-macaroons/" data-pl="chapter" data-next="/book-digest/api-security-in-action/asia-11-securing-service-to-service-apis/" data-nl="chapter"></div><h1 id="api-security-in-action-10-microservice-apis-in-kubernetes">API Security in Action 10: Microservice APIs in Kubernetes</h1>
+<p>Source: Neil Madden, <em>API Security in Action</em> (Manning, 2021), chapter 10. Previous: <a href="/book-digest/api-security-in-action/asia-09-capability-based-security-and-macaroons/">API Security in Action 9: Capability-based security and macaroons</a>. Next: <a href="/book-digest/api-security-in-action/asia-11-securing-service-to-service-apis/">API Security in Action 11: Securing service-to-service APIs</a>.</p>
+<div class="callout c-abstract"><div class="callout-title">Takeaways</div><div class="callout-body">
+<ul>
+<li>A <strong>microservice</strong> is an independently deployed component that talks to others over APIs. Kubernetes runs them as <strong>pods</strong> (groups of containers) on <strong>nodes</strong>, reached through <strong>services</strong> (stable virtual IP plus DNS name).</li>
+<li>Harden containers in three ways:
+<ul>
+<li><strong>minimal base images</strong> (distroless), so an attacker finds no <code>curl</code> or shell;</li>
+<li>a <strong>non-root UID</strong>;</li>
+<li>a <code>securityContext</code> that blocks privilege escalation, makes the root filesystem read-only and drops all Linux capabilities.</li>
+</ul>
+</li>
+<li>Any API that fetches user-supplied URLs invites <strong>SSRF</strong>:
+<ul>
+<li>prefer <strong>allowlists</strong> over blocklists;</li>
+<li>validate <strong>every redirect</strong>;</li>
+<li>defend against <strong>DNS rebinding</strong> by checking the <code>Host</code> header and using TLS.</li>
+</ul>
+</li>
+<li>A <strong>service mesh</strong> (Linkerd, Istio) injects sidecar proxies that run the PKI and upgrade pod-to-pod HTTP to <strong>mTLS</strong>. <strong>Network policies</strong> allowlist pod connections to slow <strong>lateral movement</strong>.</li>
+<li>An <strong>ingress controller</strong> is the single front door: TLS termination, rate-limiting, audit logging, and mTLS onwards when it joins the mesh.</li>
+</ul>
+</div></div>
+<h2 id="introduction">Introduction</h2>
+<ul>
+<li><strong>Microservices</strong>
+<ul>
+<li>are contrasted with a <strong>monolith</strong>, where everything ships as one unit</li>
+<li>Madden's fictional web store (fig 10.1) has a web-facing API that calls stock, payments and shipping services, and may also call a third-party payment processor.</li>
+</ul>
+</li>
+<li>The chapter deploys Natter to Kubernetes, hardens containers and the network, and runs TLS at scale with Linkerd (<a href="https://linkerd.io" target="_blank" rel="noopener noreferrer">https://linkerd.io</a>).</li>
+</ul>
+<h2 id="10-1-microservice-apis-on-kubernetes">10.1 Microservice APIs on Kubernetes</h2>
+<p><img src="/book-digest/api-security-in-action/img/asia-10-k8s.svg" alt="Kubernetes building blocks" loading="lazy" /></p>
+<ul>
+<li>A Kubernetes (<a href="https://kubernetes.io" target="_blank" rel="noopener noreferrer">https://kubernetes.io</a>) <strong>cluster</strong> is a set of <strong>nodes</strong>, which are physical machines or VMs
+<ul>
+<li>Kubernetes replicates apps across nodes to meet goals you set, such as &quot;always three copies&quot;.</li>
+</ul>
+</li>
+<li>An app is one or more <strong>pods</strong>. A pod holds one or more <strong>Linux containers</strong>, each normally running a single process, such as an HTTP server.</li>
+<li><strong>Containers</strong>
+<ul>
+<li>give a process its own view of files, network and users</li>
+<li>This allows conflicting component versions side by side and makes it harder for an attacker to break out, with lower overhead than VMs</li>
+<li>Docker (<a href="https://www.docker.com" target="_blank" rel="noopener noreferrer">https://www.docker.com</a>) is the best-known tool; NCC Group publishes a free 123-page hardening guide (<a href="http://mng.bz/wpQQ" target="_blank" rel="noopener noreferrer">http://mng.bz/wpQQ</a>).</li>
+</ul>
+</li>
+<li>The rule is one main container per pod, with two exceptions:
+<ul>
+<li>an <strong>init container</strong> runs to completion <strong>before</strong> the main one (for example, waiting for a dependency);</li>
+<li>a <strong>sidecar</strong> runs <strong>alongside</strong> it (for example, a reverse proxy, or syncing files on a shared volume).</li>
+</ul>
+</li>
+<li>Pods move between nodes, so their IPs change
+<ul>
+<li>A <strong>service</strong> gives a fixed virtual IP, and cluster DNS maps names such as <code>payments.myapp.svc.example.com</code> to it</li>
+<li>Services are internal by default and can be published through a reverse proxy or load balancer.</li>
+</ul>
+</li>
+</ul>
+<h2 id="10-2-deploying-natter-on-kubernetes">10.2 Deploying Natter on Kubernetes</h2>
+<ul>
+<li>The new feature is <strong>link previews</strong>:
+<ul>
+<li>a separate microservice fetches links in messages and reads the title plus Open Graph (<a href="https://ogp.me" target="_blank" rel="noopener noreferrer">https://ogp.me</a>) description and image</li>
+<li>It runs as its own service so an independent team can own it.</li>
+</ul>
+</li>
+<li>Three services result:
+<ul>
+<li><code>natter-database-service</code> (H2);</li>
+<li><code>natter-link-preview-service</code>;</li>
+<li><code>natter-api-service</code>.</li>
+</ul>
+</li>
+<li>Fetching and parsing arbitrary internet content is risky, so isolating it is <strong>privilege separation</strong>: move risky operations into a separate, less-privileged process, which limits the damage if that process is compromised.</li>
+</ul>
+<h3 id="10-2-1-building-the-h2-database-as-a-docker-container">10.2.1 Building the H2 database as a Docker container</h3>
+<ul>
+<li>A <strong>container image</strong> is a snapshot from which identical containers are made. Images are built in <strong>layers</strong> on a <strong>base image</strong> such as Debian, so shared layers are downloaded once.</li>
+<li>The Dockerfile uses a <strong>multistage build</strong>: a full-featured image downloads and <strong>verifies the SHA-256</strong> of the H2 release, then only the binaries are copied into Google's <strong>distroless</strong> Java 11 image, which has no shell.</li>
+<li><strong>Minimal images</strong>
+<ul>
+<li>(Alpine, distroless) shrink the attack surface: an attacker &quot;would be quite happy to find curl&quot; (Madden, section 10.2.1), and distroless has none</li>
+<li>Fewer components also means fewer security patches.</li>
+</ul>
+</li>
+</ul>
+<pre class="hl"><code><span class="c"># Dockerfile (docker/h2, listing 10.1)</span>
+<span class="k">FROM</span><span class="w"> </span><span class="s">curlimages/curl:7.66.0</span><span class="w"> </span><span class="k">AS</span><span class="w"> </span><span class="s">build-env</span>
+<span class="k">ENV</span><span class="w"> </span>RELEASE<span class="w"> </span>h2-2018-03-18.zip
+<span class="k">ENV</span><span class="w"> </span>SHA256<span class="w"> </span><span class="se">\</span>
+<span class="w">    </span>a45e7824b4f54f5d9d65fb89f22e1e75ecadb15ea4dcf8c5d432b80af59ea759
+<span class="k">WORKDIR</span><span class="w"> </span><span class="s">/tmp</span>
+<span class="k">RUN</span><span class="w"> </span><span class="nb">echo</span><span class="w"> </span><span class="s2">"</span><span class="nv">$SHA256</span><span class="s2"> </span><span class="nv">$RELEASE</span><span class="s2">"</span><span class="w"> </span>&gt;<span class="w"> </span><span class="nv">$RELEASE</span>.sha256<span class="w"> </span><span class="o">&amp;&amp;</span><span class="w"> </span><span class="se">\</span>
+<span class="w">    </span>curl<span class="w"> </span>-sSL<span class="w"> </span>https://www.h2database.com/<span class="nv">$RELEASE</span><span class="w"> </span>-o<span class="w"> </span><span class="nv">$RELEASE</span><span class="w"> </span><span class="o">&amp;&amp;</span><span class="w"> </span><span class="se">\</span>
+<span class="w">    </span>sha256sum<span class="w"> </span>-b<span class="w"> </span>-c<span class="w"> </span><span class="nv">$RELEASE</span>.sha256<span class="w"> </span><span class="o">&amp;&amp;</span><span class="w"> </span><span class="se">\</span>
+<span class="w">    </span>unzip<span class="w"> </span><span class="nv">$RELEASE</span><span class="w"> </span><span class="o">&amp;&amp;</span><span class="w"> </span>rm<span class="w"> </span>-f<span class="w"> </span><span class="nv">$RELEASE</span>
+
+<span class="k">FROM</span><span class="w"> </span><span class="s">gcr.io/distroless/java:11</span>
+<span class="k">WORKDIR</span><span class="w"> </span><span class="s">/opt</span>
+<span class="k">COPY</span><span class="w"> </span>--from<span class="o">=</span>build-env<span class="w"> </span>/tmp/h2/bin<span class="w"> </span>/opt/h2
+<span class="k">USER</span><span class="w"> </span><span class="s">1000:1000</span>
+<span class="k">EXPOSE</span><span class="w"> </span><span class="s">9092</span>
+<span class="k">ENTRYPOINT</span><span class="w"> </span><span class="o">[</span><span class="s2">"java"</span>,<span class="w"> </span><span class="s2">"-Djava.security.egd=file:/dev/urandom"</span>,<span class="w"> </span><span class="se">\</span>
+<span class="w">    </span><span class="s2">"-cp"</span>,<span class="w"> </span><span class="s2">"/opt/h2/h2-1.4.197.jar"</span>,<span class="w"> </span><span class="se">\</span>
+<span class="w">    </span><span class="s2">"org.h2.tools.Server"</span>,<span class="w"> </span><span class="s2">"-tcp"</span>,<span class="w"> </span><span class="s2">"-tcpAllowOthers"</span><span class="o">]</span>
+</code></pre>
+<ul>
+<li>From the sidebar on users and UIDs:
+<ul>
+<li>Linux checks permissions by numeric <strong>UID/GID</strong>; root is always 0.</li>
+<li>By default, container UIDs equal host UIDs, so <strong>container root is host root</strong>. Run as an unused UID, which has no host permissions if the process escapes.</li>
+<li>A <strong>user namespace</strong> remaps container UID 0 to an unprivileged host UID such as 20000 (<a href="https://docs.docker.com/engine/security/userns-remap/" target="_blank" rel="noopener noreferrer">https://docs.docker.com/engine/security/userns-remap/</a>)
+<ul>
+<li>Kubernetes did not support this when the book was written.</li>
+</ul>
+</li>
+</ul>
+</li>
+<li>For local builds:
+<ul>
+<li><code>minikube start --kubernetes-version=1.16.2 --memory=4096</code>, then <code>eval $(minikube docker-env)</code> so images go straight to Minikube's Docker daemon</li>
+<li>In production a pipeline would push tested, vulnerability-scanned images to a registry (Vehent, <em>Securing DevOps</em>, <a href="http://mng.bz/qN52" target="_blank" rel="noopener noreferrer">http://mng.bz/qN52</a>).</li>
+</ul>
+</li>
+</ul>
+<h3 id="10-2-2-deploying-the-database-to-kubernetes">10.2.2 Deploying the database to Kubernetes</h3>
+<ul>
+<li>First create a <strong>namespace</strong> (<code>natter-api</code>)
+<ul>
+<li>It isolates unrelated services and is the unit for later policies</li>
+<li>Declarative YAML kept in Git makes security configuration reviewable; <code>kubectl apply -f</code> makes the cluster match it.</li>
+</ul>
+</li>
+<li>A <strong>deployment</strong> says which pods run, how many, and with what security attributes. Its <code>selector</code> labels must match the pod <code>template</code> labels.</li>
+</ul>
+<pre class="hl"><code><span class="c1"># natter-database-deployment.yaml (listing 10.3)</span>
+<span class="nt">apiVersion</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">apps/v1</span>
+<span class="nt">kind</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">Deployment</span>
+<span class="nt">metadata</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">natter-database-deployment</span>
+<span class="w">  </span><span class="nt">namespace</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">natter-api</span>
+<span class="nt">spec</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">selector</span><span class="p">:</span>
+<span class="w">    </span><span class="nt">matchLabels</span><span class="p">:</span>
+<span class="w">      </span><span class="nt">app</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">natter-database</span>
+<span class="w">  </span><span class="nt">replicas</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">1</span>
+<span class="w">  </span><span class="nt">template</span><span class="p">:</span>
+<span class="w">    </span><span class="nt">metadata</span><span class="p">:</span>
+<span class="w">      </span><span class="nt">labels</span><span class="p">:</span>
+<span class="w">        </span><span class="nt">app</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">natter-database</span>
+<span class="w">    </span><span class="nt">spec</span><span class="p">:</span>
+<span class="w">      </span><span class="nt">securityContext</span><span class="p">:</span>
+<span class="w">        </span><span class="nt">runAsNonRoot</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">true</span>
+<span class="w">      </span><span class="nt">containers</span><span class="p">:</span>
+<span class="w">        </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">natter-database</span>
+<span class="w">          </span><span class="nt">image</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">apisecurityinaction/h2database:latest</span>
+<span class="w">          </span><span class="nt">imagePullPolicy</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">Never</span>
+<span class="w">          </span><span class="nt">securityContext</span><span class="p">:</span>
+<span class="w">            </span><span class="nt">allowPrivilegeEscalation</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">false</span>
+<span class="w">            </span><span class="nt">readOnlyRootFilesystem</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">true</span>
+<span class="w">            </span><span class="nt">capabilities</span><span class="p">:</span>
+<span class="w">              </span><span class="nt">drop</span><span class="p">:</span>
+<span class="w">                </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">all</span>
+<span class="w">          </span><span class="nt">ports</span><span class="p">:</span>
+<span class="w">            </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">containerPort</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">9092</span>
+</code></pre>
+<table>
+<thead>
+<tr>
+<th>Setting</th>
+<th>What it prevents</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>runAsNonRoot: true</code></td>
+<td>Accidentally running as root, which is host root and can sometimes escape</td>
+</tr>
+<tr>
+<td><code>allowPrivilegeEscalation: false</code></td>
+<td>Gaining privileges, for example via set-UID files</td>
+</tr>
+<tr>
+<td><code>readOnlyRootFilesystem: true</code></td>
+<td>Altering system files (mount a volume if writes are needed)</td>
+</tr>
+<tr>
+<td><code>capabilities: drop: [all]</code></td>
+<td>Using root's sub-privileges (Linux capabilities, unrelated to chapter 9's)</td>
+</tr>
+</tbody>
+</table>
+<ul>
+<li>For more, see AppArmor, SELinux and seccomp; <a href="http://mng.bz/mN12" target="_blank" rel="noopener noreferrer">http://mng.bz/mN12</a>; and Ian Lewis's talk (<a href="https://www.youtube.com/watch?v=v6a37uzFrCw" target="_blank" rel="noopener noreferrer">https://www.youtube.com/watch?v=v6a37uzFrCw</a>).</li>
+<li><code>imagePullPolicy: Never</code> exists only for local Minikube images.</li>
+<li>A <strong>service</strong> (default type ClusterIP, internal only) selects <code>app: natter-database</code> and exposes port 9092. <code>targetPort</code> can map to a different pod port.</li>
+</ul>
+<h3 id="10-2-3-building-the-natter-api-as-a-docker-container">10.2.3 Building the Natter API as a Docker container</h3>
+<ul>
+<li>The <strong>Jib</strong> Maven plugin (<a href="https://github.com/GoogleContainerTools/jib" target="_blank" rel="noopener noreferrer">https://github.com/GoogleContainerTools/jib</a>) builds the image with no Dockerfile:
+<ul>
+<li>distroless Java 11 base;</li>
+<li>main class;</li>
+<li><code>-Djava.security.egd=file:/dev/urandom</code>;</li>
+<li>port 4567;</li>
+<li>user <code>1000:1000</code>.</li>
+</ul>
+</li>
+<li>TLS is disabled for now (<code>secure(...)</code> commented out) and returns through the mesh in 10.3.</li>
+<li>The keystore is copied in via <code>src/main/jib</code>. The book warns that this is poor security, because anyone with the image gets the keys; chapter 11 fixes it.</li>
+<li>The JDBC URL becomes <code>jdbc:h2:tcp://natter-database-service:9092/mem:natter</code>
+<ul>
+<li>Build with <code>mvn clean compile jib:dockerBuild</code></li>
+<li>The deployment uses the same <code>securityContext</code>, but a <strong>different label</strong> (<code>app: natter-api</code>) so it is not swept into the database deployment.</li>
+</ul>
+</li>
+<li>A <strong>NodePort</strong> service exposes it on every node at <code>nodePort: 30567</code>, which must be in the range 30000 to 32767. <code>minikube service --url natter-api-service --namespace=natter-api</code> prints the URL.</li>
+</ul>
+<h3 id="10-2-4-the-link-preview-microservice">10.2.4 The link-preview microservice</h3>
+<ul>
+<li><code>LinkPreviewer</code> uses <strong>jsoup</strong> (<a href="https://jsoup.org" target="_blank" rel="noopener noreferrer">https://jsoup.org</a>, 1.13.1) to serve <code>GET /preview?url=...</code>
+<ul>
+<li>It reads <code>doc.title()</code>, <code>og:description</code>, <code>og:image</code> and <code>doc.location()</code> (the final URL after redirects), with a 3-second timeout.</li>
+</ul>
+</li>
+<li>Errors map to status codes:
+<ul>
+<li>bad or malformed URL: <strong>400</strong>;</li>
+<li>unknown host: <strong>404</strong>;</li>
+<li>anything else: <strong>502</strong>.</li>
+</ul>
+</li>
+<li>Two warnings: make sure <code>file://</code> URLs cannot read the server's disk (jsoup accepts only HTTP(S)), and this first version is <strong>SSRF-vulnerable</strong>.</li>
+</ul>
+<pre class="hl"><code><span class="c1">// LinkPreviewer.java (listing 10.9, handler only)</span>
+<span class="n">get</span><span class="p">(</span><span class="s">"/preview"</span><span class="p">,</span><span class="w"> </span><span class="p">(</span><span class="n">request</span><span class="p">,</span><span class="w"> </span><span class="n">response</span><span class="p">)</span><span class="w"> </span><span class="o">-&gt;</span><span class="w"> </span><span class="p">{</span>
+<span class="w">    </span><span class="kd">var</span><span class="w"> </span><span class="n">url</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">request</span><span class="p">.</span><span class="na">queryParams</span><span class="p">(</span><span class="s">"url"</span><span class="p">);</span>
+<span class="w">    </span><span class="kd">var</span><span class="w"> </span><span class="n">doc</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">Jsoup</span><span class="p">.</span><span class="na">connect</span><span class="p">(</span><span class="n">url</span><span class="p">).</span><span class="na">timeout</span><span class="p">(</span><span class="mi">3000</span><span class="p">).</span><span class="na">get</span><span class="p">();</span>
+<span class="w">    </span><span class="kd">var</span><span class="w"> </span><span class="n">title</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">doc</span><span class="p">.</span><span class="na">title</span><span class="p">();</span>
+<span class="w">    </span><span class="kd">var</span><span class="w"> </span><span class="n">desc</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">doc</span><span class="p">.</span><span class="na">head</span><span class="p">().</span><span class="na">selectFirst</span><span class="p">(</span><span class="s">"meta[property='og:description']"</span><span class="p">);</span>
+<span class="w">    </span><span class="kd">var</span><span class="w"> </span><span class="n">img</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">doc</span><span class="p">.</span><span class="na">head</span><span class="p">().</span><span class="na">selectFirst</span><span class="p">(</span><span class="s">"meta[property='og:image']"</span><span class="p">);</span>
+<span class="w">    </span><span class="k">return</span><span class="w"> </span><span class="k">new</span><span class="w"> </span><span class="n">JSONObject</span><span class="p">()</span>
+<span class="w">        </span><span class="p">.</span><span class="na">put</span><span class="p">(</span><span class="s">"url"</span><span class="p">,</span><span class="w"> </span><span class="n">doc</span><span class="p">.</span><span class="na">location</span><span class="p">())</span>
+<span class="w">        </span><span class="p">.</span><span class="na">putOpt</span><span class="p">(</span><span class="s">"title"</span><span class="p">,</span><span class="w"> </span><span class="n">title</span><span class="p">)</span>
+<span class="w">        </span><span class="p">.</span><span class="na">putOpt</span><span class="p">(</span><span class="s">"description"</span><span class="p">,</span><span class="w"> </span><span class="n">desc</span><span class="w"> </span><span class="o">==</span><span class="w"> </span><span class="kc">null</span><span class="w"> </span><span class="o">?</span><span class="w"> </span><span class="kc">null</span><span class="w"> </span><span class="p">:</span><span class="w"> </span><span class="n">desc</span><span class="p">.</span><span class="na">attr</span><span class="p">(</span><span class="s">"content"</span><span class="p">))</span>
+<span class="w">        </span><span class="p">.</span><span class="na">putOpt</span><span class="p">(</span><span class="s">"image"</span><span class="p">,</span><span class="w"> </span><span class="n">img</span><span class="w"> </span><span class="o">==</span><span class="w"> </span><span class="kc">null</span><span class="w"> </span><span class="o">?</span><span class="w"> </span><span class="kc">null</span><span class="w"> </span><span class="p">:</span><span class="w"> </span><span class="n">img</span><span class="p">.</span><span class="na">attr</span><span class="p">(</span><span class="s">"content"</span><span class="p">));</span>
+<span class="p">});</span>
+</code></pre>
+<h3 id="10-2-5-deploying-the-new-microservice">10.2.5 Deploying the new microservice</h3>
+<ul>
+<li>Build it with Jib, overriding <code>-Djib.to.image</code> and <code>-Djib.container.mainClass</code>, then apply a deployment and a <code>natter-link-preview-service</code> on port 4567.</li>
+<li>The text is inconsistent here
+<ul>
+<li>The build names the image <code>link-preview</code>, the deployment uses <code>link-preview-service</code>, and the service selects <code>app: link-preview</code> while the pods carry <code>app: link-preview-service</code></li>
+<li>Align the names when following along.</li>
+</ul>
+</li>
+</ul>
+<h3 id="10-2-6-calling-the-link-preview-microservice">10.2.6 Calling the link-preview microservice</h3>
+<ul>
+<li><code>fetchLinkPreview</code> sends <code>GET http://natter-link-preview-service:4567/preview?url=&lt;URL-encoded link&gt;</code> with Java's <code>HttpClient</code> and returns the JSON on 200, otherwise null.</li>
+<li><code>readMessage</code> scans the text with <code>https?://\S+</code> and adds each preview to a new <code>links</code> field. Doing this on every read is inefficient, and the book chose it for the demo.</li>
+<li>The image is unversioned, so you need <code>minikube stop</code> and <code>minikube start</code> to pick up the rebuild, which also wipes the in-memory database
+<ul>
+<li>A BBC link then returns its title, description and image.</li>
+</ul>
+</li>
+</ul>
+<h2 id="10-2-7-preventing-ssrf-attacks">10.2.7 Preventing SSRF attacks</h2>
+<ul>
+<li><strong>Server-side request forgery (SSRF)</strong>:
+<ul>
+<li>an attacker submits URLs that an API fetches <strong>from inside the trusted network</strong></li>
+<li>With them the attacker can probe internal services, steal credentials they return, or trigger side effects (fig 10.4).</li>
+</ul>
+</li>
+<li>Capital One announced a breach in July 2019 (<a href="http://mng.bz/6AmD" target="_blank" rel="noopener noreferrer">http://mng.bz/6AmD</a>)
+<ul>
+<li>According to an analysis (<a href="https://ejj.io/blog/capital-one" target="_blank" rel="noopener noreferrer">https://ejj.io/blog/capital-one</a>), an SSRF in a web application firewall pulled credentials from the <strong>AWS metadata service</strong> (plain HTTP on the local network), and those credentials unlocked the storage buckets.</li>
+</ul>
+</li>
+<li>Many internal services trust any request from inside; even <strong>etcd</strong> is sometimes reachable unauthenticated
+<ul>
+<li>The best defence is <strong>zero trust networking</strong>: authenticate every request wherever it comes from</li>
+<li>Madden says the term originated with Forrester and was popularised by Google's <strong>BeyondCorp</strong> (<a href="https://cloud.google.com/beyondcorp/" target="_blank" rel="noopener noreferrer">https://cloud.google.com/beyondcorp/</a>), and that it is now also a buzzword.</li>
+</ul>
+</li>
+<li>Validation comes in two forms:
+<ul>
+<li>An <strong>allowlist</strong> of hostnames, domains or, ideally, <strong>exact URLs</strong> is the most secure, but not always feasible.</li>
+<li>A <strong>blocklist</strong> of internal targets is weaker, because you can forget services and new ones appear. Use it only when an allowlist is impossible, which is the case for link previews.</li>
+</ul>
+</li>
+<li>Address classes to block:
+<ul>
+<li><strong>loopback</strong> such as 127.0.0.1, which reaches other containers in the same pod;</li>
+<li><strong>link-local</strong> 169.254.x.x and fe80::;</li>
+<li><strong>private-use</strong> ranges such as 10.x.x.x, deprecated IPv6 site-local fec0::, and IPv6 unique local fd00::;</li>
+<li><strong>multicast</strong> and the wildcard 0.0.0.0.</li>
+</ul>
+</li>
+<li>The book lists &quot;169.198.x.x&quot; as private-use
+<ul>
+<li>The RFC 1918 private ranges are 10/8, 172.16/12 and 192.168/16 (<a href="https://www.rfc-editor.org/rfc/rfc1918" target="_blank" rel="noopener noreferrer">https://www.rfc-editor.org/rfc/rfc1918</a>), so this looks like a slip for 192.168.</li>
+</ul>
+</li>
+<li>Check <strong>every</strong> address the host resolves to. <code>InetAddress</code> has helpers for all classes except IPv6 unique-local addresses, which you test by hand (first bytes <code>0xFD 0x00</code>).</li>
+</ul>
+<pre class="hl"><code><span class="c1">// LinkPreviewer.java (listing 10.15)</span>
+<span class="kd">private</span><span class="w"> </span><span class="kd">static</span><span class="w"> </span><span class="kt">boolean</span><span class="w"> </span><span class="nf">isBlockedAddress</span><span class="p">(</span><span class="n">String</span><span class="w"> </span><span class="n">uri</span><span class="p">)</span>
+<span class="w">        </span><span class="kd">throws</span><span class="w"> </span><span class="n">UnknownHostException</span><span class="w"> </span><span class="p">{</span>
+<span class="w">    </span><span class="kd">var</span><span class="w"> </span><span class="n">host</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">URI</span><span class="p">.</span><span class="na">create</span><span class="p">(</span><span class="n">uri</span><span class="p">).</span><span class="na">getHost</span><span class="p">();</span>
+<span class="w">    </span><span class="k">for</span><span class="w"> </span><span class="p">(</span><span class="kd">var</span><span class="w"> </span><span class="n">ipAddr</span><span class="w"> </span><span class="p">:</span><span class="w"> </span><span class="n">InetAddress</span><span class="p">.</span><span class="na">getAllByName</span><span class="p">(</span><span class="n">host</span><span class="p">))</span><span class="w"> </span><span class="p">{</span>
+<span class="w">        </span><span class="k">if</span><span class="w"> </span><span class="p">(</span><span class="n">ipAddr</span><span class="p">.</span><span class="na">isLoopbackAddress</span><span class="p">()</span>
+<span class="w">                </span><span class="o">||</span><span class="w"> </span><span class="n">ipAddr</span><span class="p">.</span><span class="na">isLinkLocalAddress</span><span class="p">()</span>
+<span class="w">                </span><span class="o">||</span><span class="w"> </span><span class="n">ipAddr</span><span class="p">.</span><span class="na">isSiteLocalAddress</span><span class="p">()</span>
+<span class="w">                </span><span class="o">||</span><span class="w"> </span><span class="n">ipAddr</span><span class="p">.</span><span class="na">isMulticastAddress</span><span class="p">()</span>
+<span class="w">                </span><span class="o">||</span><span class="w"> </span><span class="n">ipAddr</span><span class="p">.</span><span class="na">isAnyLocalAddress</span><span class="p">()</span>
+<span class="w">                </span><span class="o">||</span><span class="w"> </span><span class="n">isUniqueLocalAddress</span><span class="p">(</span><span class="n">ipAddr</span><span class="p">))</span><span class="w"> </span><span class="p">{</span>
+<span class="w">            </span><span class="k">return</span><span class="w"> </span><span class="kc">true</span><span class="p">;</span>
+<span class="w">        </span><span class="p">}</span>
+<span class="w">    </span><span class="p">}</span>
+<span class="w">    </span><span class="k">return</span><span class="w"> </span><span class="kc">false</span><span class="p">;</span>
+<span class="p">}</span>
+
+<span class="kd">private</span><span class="w"> </span><span class="kd">static</span><span class="w"> </span><span class="kt">boolean</span><span class="w"> </span><span class="nf">isUniqueLocalAddress</span><span class="p">(</span><span class="n">InetAddress</span><span class="w"> </span><span class="n">ipAddr</span><span class="p">)</span><span class="w"> </span><span class="p">{</span>
+<span class="w">    </span><span class="k">return</span><span class="w"> </span><span class="n">ipAddr</span><span class="w"> </span><span class="k">instanceof</span><span class="w"> </span><span class="n">Inet6Address</span>
+<span class="w">        </span><span class="o">&amp;&amp;</span><span class="w"> </span><span class="p">(</span><span class="n">ipAddr</span><span class="p">.</span><span class="na">getAddress</span><span class="p">()</span><span class="o">[</span><span class="mi">0</span><span class="o">]</span><span class="w"> </span><span class="o">&amp;</span><span class="w"> </span><span class="mh">0xFF</span><span class="p">)</span><span class="w"> </span><span class="o">==</span><span class="w"> </span><span class="mh">0xFD</span>
+<span class="w">        </span><span class="o">&amp;&amp;</span><span class="w"> </span><span class="p">(</span><span class="n">ipAddr</span><span class="p">.</span><span class="na">getAddress</span><span class="p">()</span><span class="o">[</span><span class="mi">1</span><span class="o">]</span><span class="w"> </span><span class="o">&amp;</span><span class="w"> </span><span class="mh">0xFF</span><span class="p">)</span><span class="w"> </span><span class="o">==</span><span class="w"> </span><span class="mh">0x00</span><span class="p">;</span>
+<span class="p">}</span>
+</code></pre>
+<ul>
+<li>Checking only the first URL leaves two gaps:
+<ul>
+<li>jsoup <strong>follows redirects</strong>, so a public site can redirect to an internal address;</li>
+<li>an allowlisted site with an <strong>open redirect</strong> does the same. An open redirect is a site that redirects to an attacker-supplied URL, as login and OAuth flows can
+<ul>
+<li>validate such parameters against a list.</li>
+</ul>
+</li>
+</ul>
+</li>
+<li>The fix is to disable automatic redirects and <strong>validate every hop</strong>, with a cap of 10.</li>
+</ul>
+<pre class="hl"><code><span class="c1">// LinkPreviewer.java (listing 10.16)</span>
+<span class="kd">private</span><span class="w"> </span><span class="kd">static</span><span class="w"> </span><span class="n">Document</span><span class="w"> </span><span class="nf">fetch</span><span class="p">(</span><span class="n">String</span><span class="w"> </span><span class="n">url</span><span class="p">)</span><span class="w"> </span><span class="kd">throws</span><span class="w"> </span><span class="n">IOException</span><span class="w"> </span><span class="p">{</span>
+<span class="w">    </span><span class="n">Document</span><span class="w"> </span><span class="n">doc</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="kc">null</span><span class="p">;</span>
+<span class="w">    </span><span class="kt">int</span><span class="w"> </span><span class="n">retries</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="mi">0</span><span class="p">;</span>
+<span class="w">    </span><span class="k">while</span><span class="w"> </span><span class="p">(</span><span class="n">doc</span><span class="w"> </span><span class="o">==</span><span class="w"> </span><span class="kc">null</span><span class="w"> </span><span class="o">&amp;&amp;</span><span class="w"> </span><span class="n">retries</span><span class="o">++</span><span class="w"> </span><span class="o">&lt;</span><span class="w"> </span><span class="mi">10</span><span class="p">)</span><span class="w"> </span><span class="p">{</span>
+<span class="w">        </span><span class="k">if</span><span class="w"> </span><span class="p">(</span><span class="n">isBlockedAddress</span><span class="p">(</span><span class="n">url</span><span class="p">))</span><span class="w"> </span><span class="p">{</span>
+<span class="w">            </span><span class="k">throw</span><span class="w"> </span><span class="k">new</span><span class="w"> </span><span class="n">IllegalArgumentException</span><span class="p">(</span>
+<span class="w">                </span><span class="s">"URL refers to local/private address"</span><span class="p">);</span>
+<span class="w">        </span><span class="p">}</span>
+<span class="w">        </span><span class="kd">var</span><span class="w"> </span><span class="n">res</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">Jsoup</span><span class="p">.</span><span class="na">connect</span><span class="p">(</span><span class="n">url</span><span class="p">).</span><span class="na">followRedirects</span><span class="p">(</span><span class="kc">false</span><span class="p">)</span>
+<span class="w">            </span><span class="p">.</span><span class="na">timeout</span><span class="p">(</span><span class="mi">3000</span><span class="p">).</span><span class="na">method</span><span class="p">(</span><span class="n">GET</span><span class="p">).</span><span class="na">execute</span><span class="p">();</span>
+<span class="w">        </span><span class="k">if</span><span class="w"> </span><span class="p">(</span><span class="n">res</span><span class="p">.</span><span class="na">statusCode</span><span class="p">()</span><span class="w"> </span><span class="o">/</span><span class="w"> </span><span class="mi">100</span><span class="w"> </span><span class="o">==</span><span class="w"> </span><span class="mi">3</span><span class="p">)</span><span class="w"> </span><span class="p">{</span>
+<span class="w">            </span><span class="n">url</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">res</span><span class="p">.</span><span class="na">header</span><span class="p">(</span><span class="s">"Location"</span><span class="p">);</span>
+<span class="w">        </span><span class="p">}</span><span class="w"> </span><span class="k">else</span><span class="w"> </span><span class="p">{</span>
+<span class="w">            </span><span class="n">doc</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">res</span><span class="p">.</span><span class="na">parse</span><span class="p">();</span>
+<span class="w">        </span><span class="p">}</span>
+<span class="w">    </span><span class="p">}</span>
+<span class="w">    </span><span class="k">if</span><span class="w"> </span><span class="p">(</span><span class="n">doc</span><span class="w"> </span><span class="o">==</span><span class="w"> </span><span class="kc">null</span><span class="p">)</span><span class="w"> </span><span class="p">{</span>
+<span class="w">        </span><span class="k">throw</span><span class="w"> </span><span class="k">new</span><span class="w"> </span><span class="n">IOException</span><span class="p">(</span><span class="s">"too many redirects"</span><span class="p">);</span>
+<span class="w">    </span><span class="p">}</span>
+<span class="w">    </span><span class="k">return</span><span class="w"> </span><span class="n">doc</span><span class="p">;</span>
+<span class="p">}</span>
+</code></pre>
+<h2 id="10-2-8-dns-rebinding-attacks">10.2.8 DNS rebinding attacks</h2>
+<p><img src="/book-digest/api-security-in-action/img/asia-10-rebinding.svg" alt="DNS rebinding" loading="lazy" /></p>
+<ul>
+<li>In <strong>DNS rebinding</strong>, the attacker controls DNS for their domain
+<ul>
+<li>The validation lookup gets a public IP with a very short TTL, and the fetch's second lookup gets an <strong>internal</strong> IP, so the check passes and the request still lands inside (fig 10.5).</li>
+</ul>
+</li>
+<li>It is hard to stop on the calling side, but you can protect your own APIs in three ways:
+<ul>
+<li><strong>Validate the <code>Host</code> header</strong> against the expected names; under rebinding it carries the attacker's hostname.</li>
+<li>Use <strong>TLS everywhere</strong>: the internal server's certificate will not match the attacker's hostname.</li>
+<li>Configure DNS servers or firewalls to drop <strong>external answers that resolve to internal IPs</strong>.</li>
+</ul>
+</li>
+<li>Listing 10.17 accepts only the external name, the short service name, the namespace-qualified name and the <code>.svc.cluster.local</code> name, each with its port, and otherwise returns <code>halt(400)</code>
+<ul>
+<li>Add the Minikube IP and port, or an <code>/etc/hosts</code> alias <code>api.natter.local</code>, for curl testing.</li>
+</ul>
+</li>
+</ul>
+<pre class="hl"><code><span class="c1">// Main.java and LinkPreviewer.java (listing 10.17)</span>
+<span class="kd">var</span><span class="w"> </span><span class="n">expectedHostNames</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">Set</span><span class="p">.</span><span class="na">of</span><span class="p">(</span>
+<span class="w">    </span><span class="s">"api.natter.com"</span><span class="p">,</span>
+<span class="w">    </span><span class="s">"api.natter.com:30567"</span><span class="p">,</span>
+<span class="w">    </span><span class="s">"natter-link-preview-service:4567"</span><span class="p">,</span>
+<span class="w">    </span><span class="s">"natter-link-preview-service.natter-api:4567"</span><span class="p">,</span>
+<span class="w">    </span><span class="s">"natter-link-preview-service.natter-api.svc.cluster.local:4567"</span><span class="p">);</span>
+<span class="n">before</span><span class="p">((</span><span class="n">request</span><span class="p">,</span><span class="w"> </span><span class="n">response</span><span class="p">)</span><span class="w"> </span><span class="o">-&gt;</span><span class="w"> </span><span class="p">{</span>
+<span class="w">    </span><span class="k">if</span><span class="w"> </span><span class="p">(</span><span class="o">!</span><span class="n">expectedHostNames</span><span class="p">.</span><span class="na">contains</span><span class="p">(</span><span class="n">request</span><span class="p">.</span><span class="na">host</span><span class="p">()))</span><span class="w"> </span><span class="p">{</span>
+<span class="w">        </span><span class="n">halt</span><span class="p">(</span><span class="mi">400</span><span class="p">);</span>
+<span class="w">    </span><span class="p">}</span>
+<span class="p">});</span>
+</code></pre>
+<h2 id="10-3-securing-microservice-communications">10.3 Securing microservice communications</h2>
+<ul>
+<li>Even an attacker who cannot escape a container can <strong>sniff and send</strong> traffic, for example to capture the H2 password and go around the API.</li>
+</ul>
+<h3 id="10-3-1-securing-communications-with-tls">10.3.1 Securing communications with TLS</h3>
+<ul>
+<li><strong>Network segmentation</strong>
+<ul>
+<li>splits a network with switches, routers and firewalls so traffic is visible only within a segment</li>
+<li>It is static, so Kubernetes clusters usually have none internally, and a privileged attacker can see all pod traffic.</li>
+</ul>
+</li>
+<li>TLS everywhere stops snooping and DNS rebinding. Its certificate authentication also defeats two spoofing attacks that firewalls stop only at the perimeter:
+<ul>
+<li><strong>DNS cache poisoning</strong>: forged DNS answers change what a name resolves to.</li>
+<li><strong>ARP spoofing</strong>: changes which MAC address an IP resolves to.</li>
+</ul>
+</li>
+<li>TLS needs a <strong>PKI</strong>, the processes for creating, distributing, managing and revoking certificates. Running one is error-prone:
+<ul>
+<li>keys and certificates must reach every service and stay secret;</li>
+<li>a private <strong>CA</strong> must itself be secured, possibly as a hierarchy, and public services need a public CA;</li>
+<li>servers must present the right chain, and clients must trust your root;</li>
+<li>revocation needs <strong>CRLs</strong> or <strong>OCSP</strong>;</li>
+<li>certificates need <strong>automatic renewal</strong>, and short lifetimes keep CRLs small.</li>
+</ul>
+</li>
+<li>From the sidebar on intermediate CAs:
+<ul>
+<li>Keep the <strong>root CA key offline</strong> and use it only to sign an <strong>intermediate CA</strong>, which issues service certificates online.</li>
+<li>If the intermediate is compromised, revoke and reissue it instead of rebuilding the cluster.</li>
+<li>Servers must send the intermediate certificate with their own.</li>
+<li>Per-cluster intermediates can carry <strong>name constraints</strong> (<a href="http://mng.bz/oR8r" target="_blank" rel="noopener noreferrer">http://mng.bz/oR8r</a>), though not every client supports them.</li>
+</ul>
+</li>
+</ul>
+<h3 id="10-3-2-using-a-service-mesh-for-tls">10.3.2 Using a service mesh for TLS</h3>
+<ul>
+<li>General PKI tools such as Cloudflare's cfssl (<a href="https://cfssl.org" target="_blank" rel="noopener noreferrer">https://cfssl.org</a>) and HashiCorp Vault (<a href="http://mng.bz/nzrg" target="_blank" rel="noopener noreferrer">http://mng.bz/nzrg</a>) take real integration effort
+<ul>
+<li>A <strong>service mesh</strong> such as Istio (<a href="https://istio.io" target="_blank" rel="noopener noreferrer">https://istio.io</a>) or Linkerd handles it inside Kubernetes</li>
+<li>It also brings load balancing, monitoring, logging and retries.</li>
+</ul>
+</li>
+</ul>
+<p><img src="/book-digest/api-security-in-action/img/asia-10-mesh.svg" alt="Service mesh with sidecar proxies" loading="lazy" /></p>
+<ul>
+<li>The mesh injects a <strong>sidecar proxy</strong> into every pod to intercept all traffic in and out.
+<ul>
+<li>The client's proxy upgrades plain HTTP to TLS, and the receiver's proxy terminates it, so the apps stay unchanged.</li>
+<li>A central CA in the <strong>control plane</strong> (which configures, manages and monitors the proxies) issues and renews certificates from Kubernetes service metadata.</li>
+<li>The proxies and the services form the <strong>data plane</strong>.</li>
+<li>Most meshes did not support revocation at the time, so the book advises short-lived certificates.</li>
+</ul>
+</li>
+<li>Madden chose <strong>Linkerd</strong> over Istio because it is simpler, and he argues the simplicity leaves fewer chances to introduce vulnerabilities.
+<ol>
+<li><code>brew install linkerd</code></li>
+<li><code>linkerd check --pre</code></li>
+<li><code>linkerd install | kubectl apply -f -</code></li>
+<li><code>linkerd check</code></li>
+</ol>
+</li>
+<li>To turn it on, annotate the namespace with <code>linkerd.io/inject: enabled</code>, then run <code>kubectl rollout restart deployment ...</code> for each deployment.</li>
+<li><code>linkerd tap ns/natter-api</code> shows <code>tls=not_provided_by_remote</code> on the curl hop and <code>tls=true</code> on the API-to-preview hop.</li>
+<li>From the sidebar on <strong>mutual TLS</strong>:
+<ul>
+<li>mTLS is <strong>not by itself more secure</strong> than TLS at the transport layer. A server certificate stops fake servers, and the server initiates no connections that need protecting.</li>
+<li>Its value is a <strong>strongly authenticated client identity</strong> that the server can use for authorisation; chapter 11 combines it with OAuth2.</li>
+</ul>
+</li>
+<li>Linkerd upgrades only <strong>HTTP</strong>, because it routes on the <code>Host</code> header, so the H2 connection stays unencrypted
+<ul>
+<li>Istio handles other protocols, and the book expected Linkerd to follow in 2.7</li>
+<li>For more, see Posta, <em>Istio in Action</em>.</li>
+</ul>
+</li>
+</ul>
+<h3 id="10-3-3-locking-down-network-connections">10.3.3 Locking down network connections</h3>
+<ul>
+<li>TLS does not stop an attacker connecting to any service from another compromised namespace, for example to guess the H2 password. <strong>Lateral movement</strong> is hopping from system to system after the first compromise
+<ul>
+<li>MITRE ATT&amp;CK (<a href="https://attack.mitre.org" target="_blank" rel="noopener noreferrer">https://attack.mitre.org</a>) catalogues such tactics.</li>
+</ul>
+</li>
+<li>A <strong>network policy</strong> (<a href="http://mng.bz/v94J" target="_blank" rel="noopener noreferrer">http://mng.bz/v94J</a>) allowlists <strong>ingress</strong> (into a pod) and <strong>egress</strong> (out of a pod). Minikube cannot enforce policies. Its parts:
+<ul>
+<li><strong><code>podSelector</code></strong> says which pods the policy covers; <code>{}</code> means all. A pod no policy selects allows everything.</li>
+<li><strong><code>policyTypes</code></strong>: declare both Ingress and Egress, because an unlisted type stays open.</li>
+<li><strong><code>ingress</code></strong> rules list allowed sources (<code>from</code>) and <code>ports</code>.</li>
+<li><strong><code>egress</code></strong> rules list allowed destinations (<code>to</code>) and <code>ports</code>.</li>
+</ul>
+</li>
+<li>Policies govern <strong>new connections</strong>; replies on allowed connections pass. What a pod may do is the <strong>union</strong> of all policies selecting it, so review them together.</li>
+</ul>
+<pre class="hl"><code><span class="c1"># database-network-policy.yaml (listing 10.19, illustration)</span>
+<span class="nt">apiVersion</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">networking.k8s.io/v1</span>
+<span class="nt">kind</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">NetworkPolicy</span>
+<span class="nt">metadata</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">database-network-policy</span>
+<span class="w">  </span><span class="nt">namespace</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">natter-api</span>
+<span class="nt">spec</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">podSelector</span><span class="p">:</span>
+<span class="w">    </span><span class="nt">matchLabels</span><span class="p">:</span>
+<span class="w">      </span><span class="nt">app</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">natter-database</span>
+<span class="w">  </span><span class="nt">policyTypes</span><span class="p">:</span>
+<span class="w">    </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">Ingress</span>
+<span class="w">    </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">Egress</span>
+<span class="w">  </span><span class="nt">ingress</span><span class="p">:</span>
+<span class="w">    </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">from</span><span class="p">:</span>
+<span class="w">        </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">podSelector</span><span class="p">:</span>
+<span class="w">            </span><span class="nt">matchLabels</span><span class="p">:</span>
+<span class="w">              </span><span class="nt">app</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">natter-api</span>
+<span class="w">      </span><span class="nt">ports</span><span class="p">:</span>
+<span class="w">        </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">protocol</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">TCP</span>
+<span class="w">          </span><span class="nt">port</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">9092</span>
+</code></pre>
+<ul>
+<li>With no egress rules, <strong>all outbound traffic from the database is blocked</strong>.</li>
+<li>Hosted Kubernetes on Google, Amazon and Microsoft supports enforcement
+<ul>
+<li>self-hosted clusters can use Calico (<a href="https://www.projectcalico.org" target="_blank" rel="noopener noreferrer">https://www.projectcalico.org</a>) or Cilium (<a href="https://cilium.readthedocs.io/en/v1.6/" target="_blank" rel="noopener noreferrer">https://cilium.readthedocs.io/en/v1.6/</a>).</li>
+</ul>
+</li>
+<li><strong>Istio authorisation policies</strong> (<a href="http://mng.bz/4BKa" target="_blank" rel="noopener noreferrer">http://mng.bz/4BKa</a>) work on mTLS service identities and can restrict HTTP methods and paths, for example GET only, which lets a security team enforce controls cluster-wide.</li>
+<li>They <strong>do not replace API authorisation</strong>: SSRF requests come from a legitimate service, so the proxies authenticate them like any other.</li>
+</ul>
+<h2 id="10-4-securing-incoming-requests">10.4 Securing incoming requests</h2>
+<p><img src="/book-digest/api-security-in-action/img/asia-10-layers.svg" alt="Defences by layer" loading="lazy" /></p>
+<ul>
+<li>An <strong>ingress controller</strong> is a reverse proxy or load balancer for traffic from outside, and often also acts as an <strong>API gateway</strong>
+<ul>
+<li>It can terminate TLS, rate-limit and write audit logs before forwarding inside (fig 10.7)</li>
+<li>It usually serves the <strong>whole cluster</strong>, so enabling it affects every namespace.</li>
+</ul>
+</li>
+<li>On Minikube, run <code>kubectl annotate namespace kube-system linkerd.io/inject=enabled</code> (so the ingress joins the mesh), then <code>minikube addons enable ingress</code>, which starts NGINX (<a href="https://nginx.org" target="_blank" rel="noopener noreferrer">https://nginx.org</a>).</li>
+<li>The <code>Ingress</code> resource routes <code>api.natter.local</code> to <code>natter-api-service:4567</code>
+<ul>
+<li>The <code>upstream-vhost</code> annotation <strong>rewrites the <code>Host</code> header</strong> to the internal name so that Linkerd can apply mTLS</li>
+<li>Other features are listed at <a href="http://mng.bz/Qxqw" target="_blank" rel="noopener noreferrer">http://mng.bz/Qxqw</a>.</li>
+</ul>
+</li>
+<li>Without a mesh, the ingress may open its own TLS to the backends, or use <strong>SSL passthrough</strong>; Istio has its own <strong>Istio Gateway</strong>.</li>
+</ul>
+<pre class="hl"><code><span class="c1"># natter-ingress.yaml (listing 10.20)</span>
+<span class="nt">apiVersion</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">extensions/v1beta1</span>
+<span class="nt">kind</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">Ingress</span>
+<span class="nt">metadata</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">api-ingress</span>
+<span class="w">  </span><span class="nt">namespace</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">natter-api</span>
+<span class="w">  </span><span class="nt">annotations</span><span class="p">:</span>
+<span class="w">    </span><span class="nt">nginx.ingress.kubernetes.io/upstream-vhost</span><span class="p">:</span>
+<span class="w">      </span><span class="s">"$service_name.$namespace.svc.cluster.local:$service_port"</span>
+<span class="nt">spec</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">tls</span><span class="p">:</span>
+<span class="w">    </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">hosts</span><span class="p">:</span>
+<span class="w">        </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">api.natter.local</span>
+<span class="w">      </span><span class="nt">secretName</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">natter-tls</span>
+<span class="w">  </span><span class="nt">rules</span><span class="p">:</span>
+<span class="w">    </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">host</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">api.natter.local</span>
+<span class="w">      </span><span class="nt">http</span><span class="p">:</span>
+<span class="w">        </span><span class="nt">paths</span><span class="p">:</span>
+<span class="w">          </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">backend</span><span class="p">:</span>
+<span class="w">              </span><span class="nt">serviceName</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">natter-api-service</span>
+<span class="w">              </span><span class="nt">servicePort</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">4567</span>
+</code></pre>
+<ul>
+<li>For the certificate, <code>mkcert api.natter.local</code> writes <strong>PEM</strong> files (Privacy Enhanced Mail format)
+<ul>
+<li><code>kubectl create secret tls natter-tls -n natter-api --key=... --cert=...</code> stores them as a <strong>Kubernetes secret</strong>, the standard way to hand credentials to pods as files or environment variables (more in chapter 11).</li>
+</ul>
+</li>
+<li>After that, <code>curl https://api.natter.local/users</code> works, and <code>linkerd tap</code> shows <code>tls=true</code> from the ingress onwards. Every hop is protected except H2.</li>
+<li>In production, <strong>cert-manager</strong> (<a href="https://docs.cert-manager.io/en/latest/" target="_blank" rel="noopener noreferrer">https://docs.cert-manager.io/en/latest/</a>) obtains certificates from Let's Encrypt or a private CA such as Vault.</li>
+</ul>
+<details class="callout c-note"><summary>Pop quiz answers (from the chapter)</summary><div class="callout-body">
+<ul>
+<li>A pod contains <strong>containers</strong>.</li>
+<li>&quot;A sidecar runs to completion before the main container&quot;: <strong>false</strong>; that describes an init container.</li>
+<li>Container best practices: <strong>non-root, no privilege escalation, drop capabilities, read-only root FS, sandboxing</strong>. Picking the most-downloaded base image is not one.</li>
+<li>Most secure SSRF defence: <strong>strict URL allowlist</strong>.</li>
+<li>Why use an intermediate CA: <strong>the root key stays offline</strong>, and a compromised CA can be <strong>revoked and rotated</strong> without rebuilding the cluster.</li>
+<li>Can a service mesh upgrade requests to TLS automatically: <strong>true</strong>.</li>
+<li>Ingress controller tasks: <strong>rate-limiting, audit logging, load balancing, TLS termination</strong>. Business logic and database connections are not its job.</li>
+</ul>
+</div></details>
+<h2 id="summary-points">Summary points</h2>
+<ul>
+<li>Pods are groups of containers scheduled on nodes, and a service fronts pod replicas.</li>
+<li>A security context keeps containers non-root and unprivileged, and the book's summary adds that a <strong>pod security policy</strong> can enforce this cluster-wide.</li>
+<li>Validate user-supplied URLs against SSRF, preferring allowlists and checking redirects; stop DNS rebinding with <code>Host</code> validation and TLS.</li>
+<li>A service mesh gives mTLS everywhere; network policies (or Istio policies) limit lateral movement; an ingress controller applies consistent TLS and rate limits at the edge.</li>
+</ul>
+<details class="callout c-note"><summary>Terms to carry forward</summary><div class="callout-body">
+<ul>
+<li><strong>Node / pod / container / service / namespace / deployment</strong>: the Kubernetes vocabulary.</li>
+<li><strong>Init container / sidecar</strong>: runs before the main container, or alongside it.</li>
+<li><strong>Privilege separation</strong>: risky work in a less-privileged process.</li>
+<li><strong>Multistage build / distroless</strong>: build fat, ship thin.</li>
+<li><strong>SSRF / open redirect / DNS rebinding</strong>: ways to make a server fetch internal URLs.</li>
+<li><strong>Zero trust</strong>: authenticate every request regardless of network.</li>
+<li><strong>PKI / intermediate CA / CRL / OCSP</strong>: certificate lifecycle.</li>
+<li><strong>Service mesh / control plane / data plane / mTLS</strong>: sidecar-managed TLS.</li>
+<li><strong>Lateral movement / network policy / ingress / egress</strong>: containing a breach.</li>
+<li><strong>Ingress controller / Kubernetes secret</strong>: the edge gateway and credential distribution.</li>
+</ul>
+</div></details>
+<h2 id="q-a">Q&amp;A</h2>
+<h2 id="source">Source</h2>
+<ul>
+<li>Neil Madden, <em>API Security in Action</em> (Manning, 2021), chapter 10. O'Reilly: <a href="https://learning.oreilly.com/library/view/api-security-in/9781617296024/" target="_blank" rel="noopener noreferrer">https://learning.oreilly.com/library/view/api-security-in/9781617296024/</a></li>
+<li>Kubernetes:
+<ul>
+<li><a href="https://kubernetes.io" target="_blank" rel="noopener noreferrer">https://kubernetes.io</a></li>
+<li>Docker: <a href="https://www.docker.com" target="_blank" rel="noopener noreferrer">https://www.docker.com</a></li>
+<li>NCC Group container hardening: <a href="http://mng.bz/wpQQ" target="_blank" rel="noopener noreferrer">http://mng.bz/wpQQ</a></li>
+<li>Docker user namespaces: <a href="https://docs.docker.com/engine/security/userns-remap/" target="_blank" rel="noopener noreferrer">https://docs.docker.com/engine/security/userns-remap/</a></li>
+<li>Vehent, <em>Securing DevOps</em>: <a href="http://mng.bz/qN52" target="_blank" rel="noopener noreferrer">http://mng.bz/qN52</a></li>
+</ul>
+</li>
+<li>Pod security context:
+<ul>
+<li><a href="http://mng.bz/mN12" target="_blank" rel="noopener noreferrer">http://mng.bz/mN12</a></li>
+<li>Ian Lewis talk: <a href="https://www.youtube.com/watch?v=v6a37uzFrCw" target="_blank" rel="noopener noreferrer">https://www.youtube.com/watch?v=v6a37uzFrCw</a></li>
+<li>Jib: <a href="https://github.com/GoogleContainerTools/jib" target="_blank" rel="noopener noreferrer">https://github.com/GoogleContainerTools/jib</a></li>
+<li>jsoup: <a href="https://jsoup.org" target="_blank" rel="noopener noreferrer">https://jsoup.org</a></li>
+<li>Open Graph: <a href="https://ogp.me" target="_blank" rel="noopener noreferrer">https://ogp.me</a></li>
+<li>book code: <a href="http://mng.bz/7Gly" target="_blank" rel="noopener noreferrer">http://mng.bz/7Gly</a></li>
+</ul>
+</li>
+<li>Capital One breach:
+<ul>
+<li><a href="http://mng.bz/6AmD" target="_blank" rel="noopener noreferrer">http://mng.bz/6AmD</a></li>
+<li>analysis: <a href="https://ejj.io/blog/capital-one" target="_blank" rel="noopener noreferrer">https://ejj.io/blog/capital-one</a></li>
+<li>BeyondCorp: <a href="https://cloud.google.com/beyondcorp/" target="_blank" rel="noopener noreferrer">https://cloud.google.com/beyondcorp/</a></li>
+<li>RFC 1918 private ranges (for the 169.198 slip): <a href="https://www.rfc-editor.org/rfc/rfc1918" target="_blank" rel="noopener noreferrer">https://www.rfc-editor.org/rfc/rfc1918</a></li>
+</ul>
+</li>
+<li>Name constraints:
+<ul>
+<li><a href="http://mng.bz/oR8r" target="_blank" rel="noopener noreferrer">http://mng.bz/oR8r</a></li>
+<li>cfssl: <a href="https://cfssl.org" target="_blank" rel="noopener noreferrer">https://cfssl.org</a></li>
+<li>Vault: <a href="http://mng.bz/nzrg" target="_blank" rel="noopener noreferrer">http://mng.bz/nzrg</a></li>
+<li>Istio: <a href="https://istio.io" target="_blank" rel="noopener noreferrer">https://istio.io</a></li>
+<li>Linkerd: <a href="https://linkerd.io" target="_blank" rel="noopener noreferrer">https://linkerd.io</a></li>
+<li>Istio authorisation: <a href="http://mng.bz/4BKa" target="_blank" rel="noopener noreferrer">http://mng.bz/4BKa</a></li>
+</ul>
+</li>
+<li>MITRE ATT&amp;CK:
+<ul>
+<li><a href="https://attack.mitre.org" target="_blank" rel="noopener noreferrer">https://attack.mitre.org</a></li>
+<li>Network policies: <a href="http://mng.bz/v94J" target="_blank" rel="noopener noreferrer">http://mng.bz/v94J</a></li>
+<li>Calico: <a href="https://www.projectcalico.org" target="_blank" rel="noopener noreferrer">https://www.projectcalico.org</a></li>
+<li>Cilium: <a href="https://cilium.readthedocs.io/en/v1.6/" target="_blank" rel="noopener noreferrer">https://cilium.readthedocs.io/en/v1.6/</a></li>
+<li>NGINX: <a href="https://nginx.org" target="_blank" rel="noopener noreferrer">https://nginx.org</a></li>
+<li>ingress features: <a href="http://mng.bz/Qxqw" target="_blank" rel="noopener noreferrer">http://mng.bz/Qxqw</a></li>
+<li>cert-manager: <a href="https://docs.cert-manager.io/en/latest/" target="_blank" rel="noopener noreferrer">https://docs.cert-manager.io/en/latest/</a></li>
+<li>persistent volumes: <a href="http://mng.bz/5pZ1" target="_blank" rel="noopener noreferrer">http://mng.bz/5pZ1</a></li>
+</ul>
+</li>
+<li>Diagrams redrawn from figures 10.2, 10.5 and 10.6 and sections 10.2 to 10.4.</li>
+</ul>
+<h2 id="related">Related</h2>
+<ul>
+<li><a href="/book-digest/api-security-in-action/asia-03-securing-the-natter-api/">API Security in Action 3: Securing the Natter API</a></li>
+<li><a href="/book-digest/api-security-in-action/asia-09-capability-based-security-and-macaroons/">API Security in Action 9: Capability-based security and macaroons</a></li>
+<li><a href="/book-digest/api-security-in-action/asia-11-securing-service-to-service-apis/">API Security in Action 11: Securing service-to-service APIs</a></li>
+<li><a href="/book-digest/portswigger-web-security-academy/psw-04-ssrf/">PortSwigger 04: Server-Side Request Forgery (SSRF)</a></li>
+</ul>
+<nav class="pager"><a href="/book-digest/api-security-in-action/asia-09-capability-based-security-and-macaroons/">&larr; API Security in Action 9: Capability-based security and macaroons</a><a href="/book-digest/api-security-in-action/">Contents</a><a href="/book-digest/api-security-in-action/asia-11-securing-service-to-service-apis/">API Security in Action 11: Securing service-to-service APIs &rarr;</a></nav></main>
+<style>
+main img{cursor:zoom-in}
+#zb{position:fixed;inset:0;background:rgba(0,0,0,.92);z-index:9999;display:none;touch-action:none;overflow:hidden}
+#zb img{position:absolute;left:0;top:0;transform-origin:0 0;max-width:none;background:#fff;border-radius:6px;user-select:none;-webkit-user-drag:none;cursor:grab}
+#zx{position:fixed;top:10px;right:12px;z-index:10000;display:none;font:600 15px system-ui;color:#fff;background:rgba(255,255,255,.18);border:0;border-radius:20px;padding:8px 14px}
+</style>
+<div id="zb"></div><button id="zx" aria-label="Close">Close</button>
+<script>
+(function(){
+var zb=document.getElementById('zb'),zx=document.getElementById('zx'),im=null,s=1,x=0,y=0,mn=1,P={},d0=0,s0=1,last=0,moved=false;
+function ap(){im.style.transform='translate('+x+'px,'+y+'px) scale('+s+')';}
+function fit(){var W=zb.clientWidth,H=zb.clientHeight,w=im.naturalWidth||W,h=im.naturalHeight||H;mn=Math.min(W/w,H/h,1);im.style.width=w+'px';im.style.height=h+'px';s=mn;x=(W-w*s)/2;y=(H-h*s)/2;ap();}
+function clamp(){var W=zb.clientWidth,H=zb.clientHeight,w=im.naturalWidth*s,h=im.naturalHeight*s;x=w<=W?(W-w)/2:Math.min(0,Math.max(W-w,x));y=h<=H?(H-h)/2:Math.min(0,Math.max(H-h,y));}
+function zoomAt(cx,cy,ns){ns=Math.max(mn,Math.min(ns,mn*8));x=cx-(cx-x)*ns/s;y=cy-(cy-y)*ns/s;s=ns;clamp();ap();}
+function open(src,alt){im=new Image();im.alt=alt||'';im.draggable=false;zb.innerHTML='';zb.appendChild(im);zb.style.display='block';zx.style.display='block';document.body.style.overflow='hidden';im.onload=fit;im.src=src;if(im.complete&&im.naturalWidth)fit();}
+function close(){zb.style.display='none';zx.style.display='none';zb.innerHTML='';document.body.style.overflow='';P={};}
+document.addEventListener('click',function(e){var t=e.target;if(t.tagName==='IMG'&&t.closest('main')&&zb.style.display!=='block'){e.preventDefault();open(t.currentSrc||t.src,t.alt);}});
+zx.addEventListener('click',close);
+document.addEventListener('keydown',function(e){if(e.key==='Escape')close();});
+zb.addEventListener('wheel',function(e){e.preventDefault();zoomAt(e.clientX,e.clientY,s*(e.deltaY<0?1.15:1/1.15));},{passive:false});
+zb.addEventListener('pointerdown',function(e){zb.setPointerCapture(e.pointerId);P[e.pointerId]={x:e.clientX,y:e.clientY};moved=false;var k=Object.keys(P);if(k.length===2){var a=P[k[0]],b=P[k[1]];d0=Math.hypot(a.x-b.x,a.y-b.y);s0=s;}});
+zb.addEventListener('pointermove',function(e){if(!P[e.pointerId])return;var k=Object.keys(P),o=P[e.pointerId];if(k.length===1){x+=e.clientX-o.x;y+=e.clientY-o.y;if(Math.abs(e.clientX-o.x)+Math.abs(e.clientY-o.y)>2)moved=true;P[e.pointerId]={x:e.clientX,y:e.clientY};clamp();ap();}else if(k.length===2){P[e.pointerId]={x:e.clientX,y:e.clientY};var a=P[k[0]],b=P[k[1]];moved=true;zoomAt((a.x+b.x)/2,(a.y+b.y)/2,s0*Math.hypot(a.x-b.x,a.y-b.y)/d0);}});
+function up(e){if(!P[e.pointerId])return;var wasOne=Object.keys(P).length===1;delete P[e.pointerId];if(wasOne&&!moved){var n=Date.now();if(n-last<300){zoomAt(e.clientX,e.clientY,s>mn*1.5?mn:mn*3);last=0;}else last=n;}}
+zb.addEventListener('pointerup',up);zb.addEventListener('pointercancel',function(e){delete P[e.pointerId];});
+})();
+</script>
+<script>
+(function(){var d=document.documentElement,b=document.getElementById('th');if(!b)return;
+var mq=window.matchMedia?matchMedia('(prefers-color-scheme: dark)'):null;
+function cur(){return d.getAttribute('data-theme')||(mq&&mq.matches?'dark':'light');}
+function lab(){b.textContent=cur()==='dark'?'Light':'Dark';}
+b.addEventListener('click',function(){var n=cur()==='dark'?'light':'dark';d.setAttribute('data-theme',n);try{localStorage.setItem('theme',n);}catch(e){}lab();});
+if(mq&&mq.addEventListener)mq.addEventListener('change',lab);lab();})();
+</script>
+<script>
+(function(){
+var h=document.documentElement;
+if(!/(^|\s)k(\s|$)/.test(h.className))return;
+try{
+var main=document.querySelector('main');if(!main)return;
+var G=32,W=0,PH=0,pg=0,np=1,fs=1.25,KEY='kpg:'+location.pathname,tm=null;
+function ls(k,v){try{if(v===undefined)return localStorage.getItem(k);localStorage.setItem(k,v);}catch(e){}return null;}
+var s0=parseFloat(ls('kfs'));if(s0>0.8&&s0<2.6)fs=s0;
+var kpn=main.querySelector('#kpn'),dP=kpn?kpn.getAttribute('data-prev'):'',dN=kpn?kpn.getAttribute('data-next'):'',lP=kpn?kpn.getAttribute('data-pl'):'',lN=kpn?kpn.getAttribute('data-nl'):'';
+var kp=document.createElement('div');kp.id='kp';
+while(main.firstChild)kp.appendChild(main.firstChild);
+main.appendChild(kp);
+var f=document.createElement('div');f.id='kf';
+// One bar at the top, so the whole screen below it is for reading: the site's own links (Index, Contents) first, then the page controls
+var nav='',tl=document.querySelectorAll('.top a.btn');
+for(var t=0;t<tl.length;t++){if(tl[t].id==='kt'||tl[t].getAttribute('aria-label'))continue;nav+='<a href="'+tl[t].getAttribute('href')+'">'+(tl[t].textContent||'').replace(/^\s*\u2630\s*/,'')+'</a>';}
+f.innerHTML=nav+'<button id="kfm" type="button">A&minus;</button><button id="kfp" type="button">A+</button><button id="kpv" type="button">&lsaquo; Back</button><span id="kn">1 / 1</span><button id="knx" type="button">Next &rsaquo;</button><a href="?kindle=0">Exit</a>';
+main.parentNode.insertBefore(f,main);
+h.className+=' kp';
+var kn=document.getElementById('kn'),bp=document.getElementById('kpv'),bn=document.getElementById('knx');
+function lay(keep){
+  var fr=np>1?pg/(np-1):0;
+  document.body.style.height=window.innerHeight+'px';
+  document.body.style.fontSize=fs+'em';
+  var cs=getComputedStyle(main);
+  W=Math.floor(main.clientWidth-parseFloat(cs.paddingLeft)-parseFloat(cs.paddingRight));
+  PH=Math.floor(main.clientHeight-parseFloat(cs.paddingTop)-parseFloat(cs.paddingBottom));
+  if(W<100||PH<100)return;
+  kp.style.width=W+'px';kp.style.height=PH+'px';
+  kp.style.webkitColumnWidth=W+'px';kp.style.columnWidth=W+'px';
+  kp.style.webkitColumnGap=G+'px';kp.style.columnGap=G+'px';
+  var im=kp.getElementsByTagName('img');
+  for(var i=0;i<im.length;i++)im[i].style.maxHeight=(PH-12)+'px';
+  var r0=kp.getBoundingClientRect().left,le=kp.lastElementChild,rt=le?le.getBoundingClientRect().right-r0:0;
+  var w=Math.max(kp.scrollWidth,rt);
+  np=Math.max(1,Math.ceil((w+G-4)/(W+G)));
+  pg=keep===false?pg:Math.round(fr*(np-1));
+  pg=Math.max(0,Math.min(np-1,pg));
+}
+function show(){
+  var tx='translateX('+(-pg*(W+G))+'px)';
+  kp.style.webkitTransform=tx;kp.style.transform=tx;
+  kn.textContent=(pg+1)+' / '+np;
+  bp.disabled=pg<=0&&!dP;bn.disabled=pg>=np-1&&!dN;
+  bp.innerHTML=(pg<=0&&dP)?'&lsaquo; Previous '+lP:'&lsaquo; Back';
+  bn.innerHTML=(pg>=np-1&&dN)?'Next '+lN+' &rsaquo;':'Next &rsaquo;';
+  main.scrollLeft=0;main.scrollTop=0;window.scrollTo(0,0);
+  ls(KEY,np>1?String(pg/(np-1)):'0');
+}
+function go(n){pg=Math.max(0,Math.min(np-1,n));show();}
+// At the last page Next goes on to the next chapter (or the next book); at the first page Back goes to the end of the previous one
+function leave(href,toEnd){try{var u=document.createElement('a');u.href=href;ls('kpg:'+u.pathname,toEnd?'1':'0');}catch(e){}location.href=href;}
+function nextP(){if(pg<np-1)go(pg+1);else if(dN)leave(dN,false);}
+function prevP(){if(pg>0)go(pg-1);else if(dP)leave(dP,true);}
+function sched(){clearTimeout(tm);tm=setTimeout(function(){lay(true);show();},60);}
+function toId(id){
+  var el=id&&document.getElementById(id);if(!el)return false;
+  var d=el.getBoundingClientRect().left-kp.getBoundingClientRect().left;
+  go(Math.floor((d+2)/(W+G)));return true;
+}
+function closest(n,sel){
+  var m=Element.prototype.matches||Element.prototype.webkitMatchesSelector||Element.prototype.msMatchesSelector;
+  while(n&&n.nodeType===1){if(m.call(n,sel))return n;n=n.parentNode;}
+  return null;
+}
+lay(false);
+var hid=location.hash?decodeURIComponent(location.hash.slice(1)):'';
+if(!(hid&&toId(hid))){
+  var sv=parseFloat(ls(KEY));
+  if(sv>=0&&sv<=1)pg=Math.round(sv*(np-1));
+  show();
+}
+document.addEventListener('click',function(e){
+  var n=e.target,a=closest(n,'a[href^="#"]');
+  if(a&&closest(a,'#kp')){e.preventDefault();toId(decodeURIComponent(a.getAttribute('href').slice(1)));return;}
+  if(closest(n,'a,button,summary,input,#kf,#zb,#zx,.top')||n.tagName==='IMG')return;
+  if(e.clientX/window.innerWidth<0.3)prevP();else nextP();
+});
+bp.addEventListener('click',prevP);
+bn.addEventListener('click',nextP);
+document.getElementById('kfm').addEventListener('click',function(){fs=Math.max(0.9,Math.round((fs-0.1)*10)/10);ls('kfs',String(fs));lay(true);show();});
+document.getElementById('kfp').addEventListener('click',function(){fs=Math.min(2.4,Math.round((fs+0.1)*10)/10);ls('kfs',String(fs));lay(true);show();});
+document.addEventListener('keydown',function(e){
+  var k=e.key;
+  if(k==='ArrowRight'||k==='PageDown'||k===' ')nextP();
+  else if(k==='ArrowLeft'||k==='PageUp')prevP();
+});
+main.addEventListener('scroll',function(){main.scrollLeft=0;main.scrollTop=0;});
+window.addEventListener('resize',sched);window.addEventListener('orientationchange',sched);window.addEventListener('load',sched);
+document.addEventListener('toggle',sched,true);
+kp.addEventListener('load',function(e){if(e.target&&e.target.tagName==='IMG')sched();},true);
+}catch(err){h.className=h.className.replace(/(^|\s)kp(\s|$)/,' ');}
+})();
+</script></body></html>

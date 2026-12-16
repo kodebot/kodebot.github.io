@@ -1,0 +1,235 @@
+<!doctype html>
+<html lang="en-GB"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex,nofollow,noarchive,nosnippet">
+<meta name="referrer" content="no-referrer">
+<title>PortSwigger 13: HTTP Host Header Attacks</title>
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/book-digest/style.css">
+<script>
+(function(){var d=document.documentElement,q=location.search,m=null;
+try{var th=localStorage.getItem('theme');if(th=='dark'||th=='light')d.setAttribute('data-theme',th);}catch(e){}
+try{if(/[?&]kindle=1/.test(q)){localStorage.setItem('kmode','1');document.cookie='kmode=1;path=/book-digest;max-age=31536000';}
+else if(/[?&]kindle=0/.test(q)){localStorage.setItem('kmode','0');document.cookie='kmode=0;path=/book-digest;max-age=31536000';}}catch(e){}
+try{m=localStorage.getItem('kmode');}catch(e){}
+if(m===null){var c=document.cookie.match(/(?:^|; )kmode=(\d)/);if(c)m=c[1];}
+if(/[?&]kindle=1/.test(q))m='1';else if(/[?&]kindle=0/.test(q))m='0';
+if(m==='1'||(m!=='0'&&/Kindle|Silk|KF[A-Z]{2,}|Kobo/i.test(navigator.userAgent))){d.className+=' k';d.setAttribute('data-theme','light');}})();
+</script></head><body>
+<div class="top"><a class="btn" href="/book-digest/">&#9776; Index</a><a class="btn" href="/book-digest/portswigger-web-security-academy/">Contents</a><span class="ttl">Portswigger Web Security Academy</span><span class="sp"></span><a class="btn" href="/book-digest/portswigger-web-security-academy/psw-12-ssti/" aria-label="Previous">&lsaquo; Prev</a><a class="btn" href="/book-digest/portswigger-web-security-academy/psw-14-request-smuggling/" aria-label="Next">Next &rsaquo;</a><button class="btn" id="th" type="button" title="Switch between light and dark theme">Dark</button><a class="btn" id="kt" href="?kindle=1" title="Page-turning view for e-readers">Kindle</a></div>
+<main>
+<div id="kpn" hidden data-prev="/book-digest/portswigger-web-security-academy/psw-12-ssti/" data-pl="chapter" data-next="/book-digest/portswigger-web-security-academy/psw-14-request-smuggling/" data-nl="chapter"></div><h1 id="portswigger-13-http-host-header-attacks">PortSwigger 13: HTTP Host Header Attacks</h1>
+<p>Source: PortSwigger Web Security Academy, &quot;HTTP Host header attacks&quot; (<a href="http://portswigger.net/web-security/host-header" target="_blank" rel="noopener noreferrer">portswigger.net/web-security/host-header</a>). Pairs with <a href="/book-digest/web-application-security/was-22-secure-application-configuration/">Web Application Security 22: Secure Application Configuration</a> / <a href="/book-digest/portswigger-web-security-academy/psw-04-ssrf/">PortSwigger 04: Server-Side Request Forgery (SSRF)</a>. Previous: <a href="/book-digest/portswigger-web-security-academy/psw-12-ssti/">PortSwigger 12: Server-Side Template Injection (SSTI)</a>. Next: <a href="/book-digest/portswigger-web-security-academy/psw-14-request-smuggling/">PortSwigger 14: HTTP Request Smuggling</a>.</p>
+<div class="callout c-abstract"><div class="callout-title">Takeaways</div><div class="callout-body">
+<ul>
+<li>The <code>Host</code> header is <strong>user-controllable</strong> input, yet apps often trust it implicitly to decide which domain they are on.</li>
+<li>Trusting it enables <strong>password reset poisoning</strong>, <strong>web cache poisoning</strong>, <strong>auth bypass</strong>, <strong>routing-based SSRF</strong>, classic injection, and virtual-host brute-forcing.</li>
+<li>It is routed input: many sites share one IP (virtual hosting, CDN/reverse proxy), so the header picks the back-end.</li>
+<li>Even a validated <code>Host</code> can be overridden by <code>X-Forwarded-Host</code>, often supported by default.</li>
+<li>Fix by avoiding the header (prefer <strong>relative URLs</strong>), reading the domain from <strong>config</strong>, allowlisting the Host, and dropping override headers.</li>
+</ul>
+</div></div>
+<h2 id="what-it-is">What it is</h2>
+<p><img src="/book-digest/portswigger-web-security-academy/img/psw-13-why.svg" alt="Why the header exists" loading="lazy" /></p>
+<ul>
+<li>The <code>Host</code> header (mandatory since HTTP/1.1) names the domain the client wants
+<ul>
+<li>Because many sites share one IP (<strong>virtual hosting</strong>, or routing through a load balancer / reverse proxy / CDN), the server reads <code>Host</code> to route to the right back-end, like an apartment number behind one street address.</li>
+</ul>
+</li>
+<li>A <strong>Host header attack</strong> exploits code that handles this value unsafely. Off-the-shelf apps that do not know their own domain often read it from the header to build absolute URLs, e.g.:</li>
+</ul>
+<pre class="hl"><code><span class="x">&lt;a href="https://</span><span class="cp">&lt;?</span><span class="o">=</span> <span class="nv">$_SERVER</span><span class="p">[</span><span class="s1">'HOST'</span><span class="p">]</span> <span class="cp">?&gt;</span><span class="x">/support"&gt;Contact support&lt;/a&gt;</span>
+</code></pre>
+<ul>
+<li>Since the attacker controls <code>Host</code> (and sometimes override headers), unvalidated use makes it a vector for other bugs
+<ul>
+<li>The root cause is usually the <strong>flawed assumption that the header is not user-controllable</strong>, often an insecure configuration rather than insecure code.</li>
+</ul>
+</li>
+</ul>
+<h2 id="what-it-enables">What it enables</h2>
+<p><img src="/book-digest/portswigger-web-security-academy/img/psw-13-attacks.svg" alt="Attacks" loading="lazy" /></p>
+<ul>
+<li><strong>Password reset poisoning</strong>: the reset email's link is built from <code>Host</code>, so a spoofed host sends the victim's reset token to the attacker.</li>
+<li><strong>Web cache poisoning</strong>: a poisoned absolute URL derived from <code>Host</code> is cached and served to everyone (see <a href="/book-digest/portswigger-web-security-academy/psw-18-web-cache/">PortSwigger 18: Web Cache Poisoning and Deception</a>).</li>
+<li><strong>Authentication bypass</strong>: logic that trusts <code>Host</code> for access decisions.</li>
+<li><strong>Routing-based SSRF</strong>: the proxy forwards to an attacker-chosen host (see <a href="/book-digest/portswigger-web-security-academy/psw-04-ssrf/">PortSwigger 04: Server-Side Request Forgery (SSRF)</a>).</li>
+<li><strong>Classic injection</strong>: the <code>Host</code> value reaches SQL or similar sinks; and <strong>virtual-host brute-forcing</strong> reaches internal-only sites on the same server.</li>
+</ul>
+<h2 id="how-to-prevent-and-in-spring">How to prevent (and in Spring)</h2>
+<p><img src="/book-digest/portswigger-web-security-academy/img/psw-13-fix.svg" alt="Prevention" loading="lazy" /></p>
+<ul>
+<li><strong>Avoid the Host header in server-side code</strong>; check whether each URL must be absolute, as <strong>relative URLs</strong> remove web cache poisoning in particular.</li>
+<li>For required absolute URLs, read the domain from a <strong>configuration file</strong>, not the header (kills password reset poisoning).</li>
+<li>If you must use <code>Host</code>, <strong>validate against an allowlist</strong> of permitted domains and reject/redirect unknown hosts (framework support, e.g. Django's <code>ALLOWED_HOSTS</code>).</li>
+<li><strong>Do not support override headers</strong> such as <code>X-Forwarded-Host</code>; they may be on by default.</li>
+<li>Configure proxies/load balancers to forward only to <strong>allowlisted domains</strong>, and avoid co-hosting internal-only vhosts with public content.</li>
+<li>In Spring, build links from a configured base URL and validate the host:</li>
+</ul>
+<pre class="hl"><code><span class="c1">// read the canonical domain from config, never from the request Host header</span>
+<span class="nd">@Value</span><span class="p">(</span><span class="s">"${app.base-url}"</span><span class="p">)</span>
+<span class="kd">private</span><span class="w"> </span><span class="n">String</span><span class="w"> </span><span class="n">baseUrl</span><span class="p">;</span>
+
+<span class="n">String</span><span class="w"> </span><span class="n">resetLink</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">baseUrl</span><span class="w"> </span><span class="o">+</span><span class="w"> </span><span class="s">"/reset?token="</span><span class="w"> </span><span class="o">+</span><span class="w"> </span><span class="n">token</span><span class="p">;</span>
+</code></pre>
+<ul>
+<li>You solve the labs; this note is the mechanism and fix.</li>
+</ul>
+<h2 id="summary-points">Summary points</h2>
+<ul>
+<li>Treat <code>Host</code> (and <code>X-Forwarded-Host</code>) as untrusted input, because it is.</li>
+<li>Relative URLs and config-driven domains remove most of the attack surface.</li>
+<li>Allowlist hosts and restrict proxy forwarding to stop routing-based attacks.</li>
+</ul>
+<details class="callout c-note"><summary>Terms to carry forward</summary><div class="callout-body">
+<ul>
+<li><strong>Virtual hosting</strong>: multiple domains served from one IP, routed by <code>Host</code>.</li>
+<li><strong>Host header injection</strong>: injecting a payload directly into <code>Host</code>.</li>
+<li><strong>Password reset poisoning</strong>: reset link built from an attacker-controlled Host.</li>
+<li><strong>X-Forwarded-Host</strong>: an override header that can bypass Host validation.</li>
+</ul>
+</div></details>
+<h2 id="q-a">Q&amp;A</h2>
+<h2 id="source">Source</h2>
+<ul>
+<li>PortSwigger Web Security Academy, &quot;HTTP Host header attacks&quot;. <a href="https://portswigger.net/web-security/host-header" target="_blank" rel="noopener noreferrer">https://portswigger.net/web-security/host-header</a> (free; labs need an account, which the user solves).</li>
+<li>Django ALLOWED_HOSTS: <a href="https://docs.djangoproject.com/en/stable/ref/settings/#allowed-hosts" target="_blank" rel="noopener noreferrer">https://docs.djangoproject.com/en/stable/ref/settings/#allowed-hosts</a></li>
+<li>Diagrams drawn from the topic text.</li>
+</ul>
+<h2 id="related">Related</h2>
+<ul>
+<li><a href="/book-digest/web-application-security/was-22-secure-application-configuration/">Web Application Security 22: Secure Application Configuration</a></li>
+<li><a href="/book-digest/portswigger-web-security-academy/psw-04-ssrf/">PortSwigger 04: Server-Side Request Forgery (SSRF)</a></li>
+<li><a href="/book-digest/portswigger-web-security-academy/psw-18-web-cache/">PortSwigger 18: Web Cache Poisoning and Deception</a></li>
+</ul>
+<nav class="pager"><a href="/book-digest/portswigger-web-security-academy/psw-12-ssti/">&larr; PortSwigger 12: Server-Side Template Injection (SSTI)</a><a href="/book-digest/portswigger-web-security-academy/">Contents</a><a href="/book-digest/portswigger-web-security-academy/psw-14-request-smuggling/">PortSwigger 14: HTTP Request Smuggling &rarr;</a></nav></main>
+<style>
+main img{cursor:zoom-in}
+#zb{position:fixed;inset:0;background:rgba(0,0,0,.92);z-index:9999;display:none;touch-action:none;overflow:hidden}
+#zb img{position:absolute;left:0;top:0;transform-origin:0 0;max-width:none;background:#fff;border-radius:6px;user-select:none;-webkit-user-drag:none;cursor:grab}
+#zx{position:fixed;top:10px;right:12px;z-index:10000;display:none;font:600 15px system-ui;color:#fff;background:rgba(255,255,255,.18);border:0;border-radius:20px;padding:8px 14px}
+</style>
+<div id="zb"></div><button id="zx" aria-label="Close">Close</button>
+<script>
+(function(){
+var zb=document.getElementById('zb'),zx=document.getElementById('zx'),im=null,s=1,x=0,y=0,mn=1,P={},d0=0,s0=1,last=0,moved=false;
+function ap(){im.style.transform='translate('+x+'px,'+y+'px) scale('+s+')';}
+function fit(){var W=zb.clientWidth,H=zb.clientHeight,w=im.naturalWidth||W,h=im.naturalHeight||H;mn=Math.min(W/w,H/h,1);im.style.width=w+'px';im.style.height=h+'px';s=mn;x=(W-w*s)/2;y=(H-h*s)/2;ap();}
+function clamp(){var W=zb.clientWidth,H=zb.clientHeight,w=im.naturalWidth*s,h=im.naturalHeight*s;x=w<=W?(W-w)/2:Math.min(0,Math.max(W-w,x));y=h<=H?(H-h)/2:Math.min(0,Math.max(H-h,y));}
+function zoomAt(cx,cy,ns){ns=Math.max(mn,Math.min(ns,mn*8));x=cx-(cx-x)*ns/s;y=cy-(cy-y)*ns/s;s=ns;clamp();ap();}
+function open(src,alt){im=new Image();im.alt=alt||'';im.draggable=false;zb.innerHTML='';zb.appendChild(im);zb.style.display='block';zx.style.display='block';document.body.style.overflow='hidden';im.onload=fit;im.src=src;if(im.complete&&im.naturalWidth)fit();}
+function close(){zb.style.display='none';zx.style.display='none';zb.innerHTML='';document.body.style.overflow='';P={};}
+document.addEventListener('click',function(e){var t=e.target;if(t.tagName==='IMG'&&t.closest('main')&&zb.style.display!=='block'){e.preventDefault();open(t.currentSrc||t.src,t.alt);}});
+zx.addEventListener('click',close);
+document.addEventListener('keydown',function(e){if(e.key==='Escape')close();});
+zb.addEventListener('wheel',function(e){e.preventDefault();zoomAt(e.clientX,e.clientY,s*(e.deltaY<0?1.15:1/1.15));},{passive:false});
+zb.addEventListener('pointerdown',function(e){zb.setPointerCapture(e.pointerId);P[e.pointerId]={x:e.clientX,y:e.clientY};moved=false;var k=Object.keys(P);if(k.length===2){var a=P[k[0]],b=P[k[1]];d0=Math.hypot(a.x-b.x,a.y-b.y);s0=s;}});
+zb.addEventListener('pointermove',function(e){if(!P[e.pointerId])return;var k=Object.keys(P),o=P[e.pointerId];if(k.length===1){x+=e.clientX-o.x;y+=e.clientY-o.y;if(Math.abs(e.clientX-o.x)+Math.abs(e.clientY-o.y)>2)moved=true;P[e.pointerId]={x:e.clientX,y:e.clientY};clamp();ap();}else if(k.length===2){P[e.pointerId]={x:e.clientX,y:e.clientY};var a=P[k[0]],b=P[k[1]];moved=true;zoomAt((a.x+b.x)/2,(a.y+b.y)/2,s0*Math.hypot(a.x-b.x,a.y-b.y)/d0);}});
+function up(e){if(!P[e.pointerId])return;var wasOne=Object.keys(P).length===1;delete P[e.pointerId];if(wasOne&&!moved){var n=Date.now();if(n-last<300){zoomAt(e.clientX,e.clientY,s>mn*1.5?mn:mn*3);last=0;}else last=n;}}
+zb.addEventListener('pointerup',up);zb.addEventListener('pointercancel',function(e){delete P[e.pointerId];});
+})();
+</script>
+<script>
+(function(){var d=document.documentElement,b=document.getElementById('th');if(!b)return;
+var mq=window.matchMedia?matchMedia('(prefers-color-scheme: dark)'):null;
+function cur(){return d.getAttribute('data-theme')||(mq&&mq.matches?'dark':'light');}
+function lab(){b.textContent=cur()==='dark'?'Light':'Dark';}
+b.addEventListener('click',function(){var n=cur()==='dark'?'light':'dark';d.setAttribute('data-theme',n);try{localStorage.setItem('theme',n);}catch(e){}lab();});
+if(mq&&mq.addEventListener)mq.addEventListener('change',lab);lab();})();
+</script>
+<script>
+(function(){
+var h=document.documentElement;
+if(!/(^|\s)k(\s|$)/.test(h.className))return;
+try{
+var main=document.querySelector('main');if(!main)return;
+var G=32,W=0,PH=0,pg=0,np=1,fs=1.25,KEY='kpg:'+location.pathname,tm=null;
+function ls(k,v){try{if(v===undefined)return localStorage.getItem(k);localStorage.setItem(k,v);}catch(e){}return null;}
+var s0=parseFloat(ls('kfs'));if(s0>0.8&&s0<2.6)fs=s0;
+var kpn=main.querySelector('#kpn'),dP=kpn?kpn.getAttribute('data-prev'):'',dN=kpn?kpn.getAttribute('data-next'):'',lP=kpn?kpn.getAttribute('data-pl'):'',lN=kpn?kpn.getAttribute('data-nl'):'';
+var kp=document.createElement('div');kp.id='kp';
+while(main.firstChild)kp.appendChild(main.firstChild);
+main.appendChild(kp);
+var f=document.createElement('div');f.id='kf';
+// One bar at the top, so the whole screen below it is for reading: the site's own links (Index, Contents) first, then the page controls
+var nav='',tl=document.querySelectorAll('.top a.btn');
+for(var t=0;t<tl.length;t++){if(tl[t].id==='kt'||tl[t].getAttribute('aria-label'))continue;nav+='<a href="'+tl[t].getAttribute('href')+'">'+(tl[t].textContent||'').replace(/^\s*\u2630\s*/,'')+'</a>';}
+f.innerHTML=nav+'<button id="kfm" type="button">A&minus;</button><button id="kfp" type="button">A+</button><button id="kpv" type="button">&lsaquo; Back</button><span id="kn">1 / 1</span><button id="knx" type="button">Next &rsaquo;</button><a href="?kindle=0">Exit</a>';
+main.parentNode.insertBefore(f,main);
+h.className+=' kp';
+var kn=document.getElementById('kn'),bp=document.getElementById('kpv'),bn=document.getElementById('knx');
+function lay(keep){
+  var fr=np>1?pg/(np-1):0;
+  document.body.style.height=window.innerHeight+'px';
+  document.body.style.fontSize=fs+'em';
+  var cs=getComputedStyle(main);
+  W=Math.floor(main.clientWidth-parseFloat(cs.paddingLeft)-parseFloat(cs.paddingRight));
+  PH=Math.floor(main.clientHeight-parseFloat(cs.paddingTop)-parseFloat(cs.paddingBottom));
+  if(W<100||PH<100)return;
+  kp.style.width=W+'px';kp.style.height=PH+'px';
+  kp.style.webkitColumnWidth=W+'px';kp.style.columnWidth=W+'px';
+  kp.style.webkitColumnGap=G+'px';kp.style.columnGap=G+'px';
+  var im=kp.getElementsByTagName('img');
+  for(var i=0;i<im.length;i++)im[i].style.maxHeight=(PH-12)+'px';
+  var r0=kp.getBoundingClientRect().left,le=kp.lastElementChild,rt=le?le.getBoundingClientRect().right-r0:0;
+  var w=Math.max(kp.scrollWidth,rt);
+  np=Math.max(1,Math.ceil((w+G-4)/(W+G)));
+  pg=keep===false?pg:Math.round(fr*(np-1));
+  pg=Math.max(0,Math.min(np-1,pg));
+}
+function show(){
+  var tx='translateX('+(-pg*(W+G))+'px)';
+  kp.style.webkitTransform=tx;kp.style.transform=tx;
+  kn.textContent=(pg+1)+' / '+np;
+  bp.disabled=pg<=0&&!dP;bn.disabled=pg>=np-1&&!dN;
+  bp.innerHTML=(pg<=0&&dP)?'&lsaquo; Previous '+lP:'&lsaquo; Back';
+  bn.innerHTML=(pg>=np-1&&dN)?'Next '+lN+' &rsaquo;':'Next &rsaquo;';
+  main.scrollLeft=0;main.scrollTop=0;window.scrollTo(0,0);
+  ls(KEY,np>1?String(pg/(np-1)):'0');
+}
+function go(n){pg=Math.max(0,Math.min(np-1,n));show();}
+// At the last page Next goes on to the next chapter (or the next book); at the first page Back goes to the end of the previous one
+function leave(href,toEnd){try{var u=document.createElement('a');u.href=href;ls('kpg:'+u.pathname,toEnd?'1':'0');}catch(e){}location.href=href;}
+function nextP(){if(pg<np-1)go(pg+1);else if(dN)leave(dN,false);}
+function prevP(){if(pg>0)go(pg-1);else if(dP)leave(dP,true);}
+function sched(){clearTimeout(tm);tm=setTimeout(function(){lay(true);show();},60);}
+function toId(id){
+  var el=id&&document.getElementById(id);if(!el)return false;
+  var d=el.getBoundingClientRect().left-kp.getBoundingClientRect().left;
+  go(Math.floor((d+2)/(W+G)));return true;
+}
+function closest(n,sel){
+  var m=Element.prototype.matches||Element.prototype.webkitMatchesSelector||Element.prototype.msMatchesSelector;
+  while(n&&n.nodeType===1){if(m.call(n,sel))return n;n=n.parentNode;}
+  return null;
+}
+lay(false);
+var hid=location.hash?decodeURIComponent(location.hash.slice(1)):'';
+if(!(hid&&toId(hid))){
+  var sv=parseFloat(ls(KEY));
+  if(sv>=0&&sv<=1)pg=Math.round(sv*(np-1));
+  show();
+}
+document.addEventListener('click',function(e){
+  var n=e.target,a=closest(n,'a[href^="#"]');
+  if(a&&closest(a,'#kp')){e.preventDefault();toId(decodeURIComponent(a.getAttribute('href').slice(1)));return;}
+  if(closest(n,'a,button,summary,input,#kf,#zb,#zx,.top')||n.tagName==='IMG')return;
+  if(e.clientX/window.innerWidth<0.3)prevP();else nextP();
+});
+bp.addEventListener('click',prevP);
+bn.addEventListener('click',nextP);
+document.getElementById('kfm').addEventListener('click',function(){fs=Math.max(0.9,Math.round((fs-0.1)*10)/10);ls('kfs',String(fs));lay(true);show();});
+document.getElementById('kfp').addEventListener('click',function(){fs=Math.min(2.4,Math.round((fs+0.1)*10)/10);ls('kfs',String(fs));lay(true);show();});
+document.addEventListener('keydown',function(e){
+  var k=e.key;
+  if(k==='ArrowRight'||k==='PageDown'||k===' ')nextP();
+  else if(k==='ArrowLeft'||k==='PageUp')prevP();
+});
+main.addEventListener('scroll',function(){main.scrollLeft=0;main.scrollTop=0;});
+window.addEventListener('resize',sched);window.addEventListener('orientationchange',sched);window.addEventListener('load',sched);
+document.addEventListener('toggle',sched,true);
+kp.addEventListener('load',function(e){if(e.target&&e.target.tagName==='IMG')sched();},true);
+}catch(err){h.className=h.className.replace(/(^|\s)kp(\s|$)/,' ');}
+})();
+</script></body></html>

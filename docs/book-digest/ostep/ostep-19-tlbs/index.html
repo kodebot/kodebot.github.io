@@ -1,0 +1,420 @@
+<!doctype html>
+<html lang="en-GB"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex,nofollow,noarchive,nosnippet">
+<meta name="referrer" content="no-referrer">
+<title>OSTEP 19: Paging: Faster Translations (TLBs)</title>
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/book-digest/style.css">
+<script>
+(function(){var d=document.documentElement,q=location.search,m=null;
+try{var th=localStorage.getItem('theme');if(th=='dark'||th=='light')d.setAttribute('data-theme',th);}catch(e){}
+try{if(/[?&]kindle=1/.test(q)){localStorage.setItem('kmode','1');document.cookie='kmode=1;path=/book-digest;max-age=31536000';}
+else if(/[?&]kindle=0/.test(q)){localStorage.setItem('kmode','0');document.cookie='kmode=0;path=/book-digest;max-age=31536000';}}catch(e){}
+try{m=localStorage.getItem('kmode');}catch(e){}
+if(m===null){var c=document.cookie.match(/(?:^|; )kmode=(\d)/);if(c)m=c[1];}
+if(/[?&]kindle=1/.test(q))m='1';else if(/[?&]kindle=0/.test(q))m='0';
+if(m==='1'||(m!=='0'&&/Kindle|Silk|KF[A-Z]{2,}|Kobo/i.test(navigator.userAgent))){d.className+=' k';d.setAttribute('data-theme','light');}})();
+</script></head><body>
+<div class="top"><a class="btn" href="/book-digest/">&#9776; Index</a><a class="btn" href="/book-digest/ostep/">Contents</a><span class="ttl">OSTEP (Operating Systems: Three Easy Pieces)</span><span class="sp"></span><a class="btn" href="/book-digest/ostep/ostep-18-paging-introduction/" aria-label="Previous">&lsaquo; Prev</a><a class="btn" href="/book-digest/ostep/ostep-20-smaller-tables/" aria-label="Next">Next &rsaquo;</a><button class="btn" id="th" type="button" title="Switch between light and dark theme">Dark</button><a class="btn" id="kt" href="?kindle=1" title="Page-turning view for e-readers">Kindle</a></div>
+<main>
+<div id="kpn" hidden data-prev="/book-digest/ostep/ostep-18-paging-introduction/" data-pl="chapter" data-next="/book-digest/ostep/ostep-20-smaller-tables/" data-nl="chapter"></div><h1 id="ostep-19-paging-faster-translations-tlbs">OSTEP 19: Paging: Faster Translations (TLBs)</h1>
+<p>Source: Remzi H. Arpaci-Dusseau and Andrea C. Arpaci-Dusseau, <em>Operating Systems: Three Easy Pieces</em>, version 1.10 (Arpaci-Dusseau Books, 2008 to 2023), chapter 19. Previous: <a href="/book-digest/ostep/ostep-18-paging-introduction/">OSTEP 18: Paging: Introduction</a>. Next: <a href="/book-digest/ostep/ostep-20-smaller-tables/">OSTEP 20: Paging: Smaller Tables</a>.</p>
+<div class="callout c-abstract"><div class="callout-title">Takeaways</div><div class="callout-body">
+<ul>
+<li>A <strong>translation-lookaside buffer (TLB)</strong> is a small, fast hardware cache of virtual-to-physical translations in the MMU. A <strong>hit</strong> skips the page-table read; a <strong>miss</strong> pays it.</li>
+<li>TLBs work because of <strong>spatial</strong> and <strong>temporal locality</strong>. Ten array reads across three pages give 70% hits on the first pass.</li>
+<li>Misses are handled either by <strong>hardware</strong> (x86 walks the page table from CR3) or by <strong>software</strong> (MIPS, SPARC raise an exception and an OS handler fills the TLB with privileged instructions).</li>
+<li>On a context switch, translations of the old process must not be used: either <strong>flush</strong> the TLB or tag entries with an <strong>address-space identifier (ASID)</strong>.</li>
+<li>Programs touching more pages than the TLB holds exceed its <strong>coverage</strong> and slow down; RAM is not always equally fast (Culler's Law).</li>
+</ul>
+</div></div>
+<h2 id="the-crux-how-to-speed-up-address-translation">The crux: how to speed up address translation</h2>
+<p>Going to memory for a translation before every fetch, load and store is prohibitively slow. The OS needs hardware help: the <strong>TLB</strong>, a part of the MMU that is really an <strong>address-translation cache</strong>. The book cites Couleur's account of inventing it at GE in 1964 and says that, because of their performance impact, TLBs in a real sense make virtual memory possible.</p>
+<h2 id="19-1-tlb-basic-algorithm">19.1 TLB basic algorithm</h2>
+<p><img src="/book-digest/ostep/img/ostep-19-flow.svg" alt="TLB hit and miss" loading="lazy" /></p>
+<pre class="hl"><code><span class="c1">// Figure 19.1: hardware-managed TLB, linear page table</span>
+<span class="n">VPN</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="p">(</span><span class="n">VirtualAddress</span><span class="w"> </span><span class="o">&amp;</span><span class="w"> </span><span class="n">VPN_MASK</span><span class="p">)</span><span class="w"> </span><span class="o">&gt;&gt;</span><span class="w"> </span><span class="n">SHIFT</span><span class="p">;</span>
+<span class="p">(</span><span class="n">Success</span><span class="p">,</span><span class="w"> </span><span class="n">TlbEntry</span><span class="p">)</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">TLB_Lookup</span><span class="p">(</span><span class="n">VPN</span><span class="p">);</span>
+<span class="k">if</span><span class="w"> </span><span class="p">(</span><span class="n">Success</span><span class="w"> </span><span class="o">==</span><span class="w"> </span><span class="n">True</span><span class="p">)</span><span class="w"> </span><span class="p">{</span>
+<span class="w">    </span><span class="c1">// TLB hit</span>
+<span class="w">    </span><span class="k">if</span><span class="w"> </span><span class="p">(</span><span class="n">CanAccess</span><span class="p">(</span><span class="n">TlbEntry</span><span class="p">.</span><span class="n">ProtectBits</span><span class="p">)</span><span class="w"> </span><span class="o">==</span><span class="w"> </span><span class="n">True</span><span class="p">)</span><span class="w"> </span><span class="p">{</span>
+<span class="w">        </span><span class="n">Offset</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">VirtualAddress</span><span class="w"> </span><span class="o">&amp;</span><span class="w"> </span><span class="n">OFFSET_MASK</span><span class="p">;</span>
+<span class="w">        </span><span class="n">PhysAddr</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="p">(</span><span class="n">TlbEntry</span><span class="p">.</span><span class="n">PFN</span><span class="w"> </span><span class="o">&lt;&lt;</span><span class="w"> </span><span class="n">SHIFT</span><span class="p">)</span><span class="w"> </span><span class="o">|</span><span class="w"> </span><span class="n">Offset</span><span class="p">;</span>
+<span class="w">        </span><span class="n">Register</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">AccessMemory</span><span class="p">(</span><span class="n">PhysAddr</span><span class="p">);</span>
+<span class="w">    </span><span class="p">}</span><span class="w"> </span><span class="k">else</span><span class="w"> </span><span class="p">{</span>
+<span class="w">        </span><span class="n">RaiseException</span><span class="p">(</span><span class="n">PROTECTION_FAULT</span><span class="p">);</span>
+<span class="w">    </span><span class="p">}</span>
+<span class="p">}</span><span class="w"> </span><span class="k">else</span><span class="w"> </span><span class="p">{</span>
+<span class="w">    </span><span class="c1">// TLB miss</span>
+<span class="w">    </span><span class="n">PTEAddr</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">PTBR</span><span class="w"> </span><span class="o">+</span><span class="w"> </span><span class="p">(</span><span class="n">VPN</span><span class="w"> </span><span class="o">*</span><span class="w"> </span><span class="k">sizeof</span><span class="p">(</span><span class="n">PTE</span><span class="p">));</span>
+<span class="w">    </span><span class="n">PTE</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">AccessMemory</span><span class="p">(</span><span class="n">PTEAddr</span><span class="p">);</span>
+<span class="w">    </span><span class="k">if</span><span class="w"> </span><span class="p">(</span><span class="n">PTE</span><span class="p">.</span><span class="n">Valid</span><span class="w"> </span><span class="o">==</span><span class="w"> </span><span class="n">False</span><span class="p">)</span><span class="w"> </span><span class="p">{</span>
+<span class="w">        </span><span class="n">RaiseException</span><span class="p">(</span><span class="n">SEGMENTATION_FAULT</span><span class="p">);</span>
+<span class="w">    </span><span class="p">}</span><span class="w"> </span><span class="k">else</span><span class="w"> </span><span class="k">if</span><span class="w"> </span><span class="p">(</span><span class="n">CanAccess</span><span class="p">(</span><span class="n">PTE</span><span class="p">.</span><span class="n">ProtectBits</span><span class="p">)</span><span class="w"> </span><span class="o">==</span><span class="w"> </span><span class="n">False</span><span class="p">)</span><span class="w"> </span><span class="p">{</span>
+<span class="w">        </span><span class="n">RaiseException</span><span class="p">(</span><span class="n">PROTECTION_FAULT</span><span class="p">);</span>
+<span class="w">    </span><span class="p">}</span><span class="w"> </span><span class="k">else</span><span class="w"> </span><span class="p">{</span>
+<span class="w">        </span><span class="n">TLB_Insert</span><span class="p">(</span><span class="n">VPN</span><span class="p">,</span><span class="w"> </span><span class="n">PTE</span><span class="p">.</span><span class="n">PFN</span><span class="p">,</span><span class="w"> </span><span class="n">PTE</span><span class="p">.</span><span class="n">ProtectBits</span><span class="p">);</span>
+<span class="w">        </span><span class="n">RetryInstruction</span><span class="p">();</span>
+<span class="w">    </span><span class="p">}</span>
+<span class="p">}</span>
+</code></pre>
+<ul>
+<li>A hit forms the physical address straight from the TLB, after the protection check.</li>
+<li>A miss reads the page table (the costly extra reference), inserts the translation and <strong>retries</strong> the instruction, which now hits.</li>
+<li>The TLB sits near the core and is fast. Frequent misses make a program noticeably slower, because memory accesses cost far more than most instructions.</li>
+<li>(The book writes the algorithm as pseudocode without braces; <code>(Success, TlbEntry)</code> is a two-value return.)</li>
+</ul>
+<h2 id="19-2-example-accessing-an-array">19.2 Example: accessing an array</h2>
+<ul>
+<li>The setup: an 8-bit virtual space with 16-byte pages (4-bit VPN, 4-bit offset), and ten 4-byte integers starting at virtual address 100 (VPN 6, offset 4).</li>
+<li><code>a[0]</code> to <code>a[2]</code> sit on VPN 6, <code>a[3]</code> to <code>a[6]</code> on VPN 7, and <code>a[7]</code> to <code>a[9]</code> on VPN 8.</li>
+</ul>
+<pre class="hl"><code><span class="kt">int</span><span class="w"> </span><span class="n">i</span><span class="p">,</span><span class="w"> </span><span class="n">sum</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="mi">0</span><span class="p">;</span>
+<span class="k">for</span><span class="w"> </span><span class="p">(</span><span class="n">i</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="mi">0</span><span class="p">;</span><span class="w"> </span><span class="n">i</span><span class="w"> </span><span class="o">&lt;</span><span class="w"> </span><span class="mi">10</span><span class="p">;</span><span class="w"> </span><span class="n">i</span><span class="o">++</span><span class="p">)</span><span class="w"> </span><span class="p">{</span>
+<span class="w">    </span><span class="n">sum</span><span class="w"> </span><span class="o">+=</span><span class="w"> </span><span class="n">a</span><span class="p">[</span><span class="n">i</span><span class="p">];</span>
+<span class="p">}</span>
+</code></pre>
+<p><img src="/book-digest/ostep/img/ostep-19-array.svg" alt="Hits and misses across three pages" loading="lazy" /></p>
+<ul>
+<li>Counting only the array accesses gives: miss, hit, hit, miss, hit, hit, hit, miss, hit, hit, a <strong>70%</strong> hit rate on a first pass thanks to <strong>spatial locality</strong>.</li>
+<li>With 32-byte pages there would be fewer misses. With typical 4KB pages, dense array access misses once per page.</li>
+<li>Running the loop again soon after gives all hits (if the TLB holds the entries), thanks to <strong>temporal locality</strong>.</li>
+</ul>
+<div class="callout c-tip"><div class="callout-title">Use caching when possible</div><div class="callout-body">
+<p>Caching makes the common case fast by exploiting locality:</p>
+<ul>
+<li><strong>temporal</strong>: recently used items come back soon, as with loop variables;</li>
+<li><strong>spatial</strong>: nearby addresses come next, as when streaming through an array.</li>
+</ul>
+<p>These are rules of thumb, not laws. Caches must be small to be fast, because of physical limits such as the speed of light; a large cache is by definition slow.</p>
+</div></div>
+<h2 id="19-3-who-handles-the-tlb-miss">19.3 Who handles the TLB miss?</h2>
+<table>
+<thead>
+<tr>
+<th></th>
+<th>Hardware-managed</th>
+<th>Software-managed</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Examples</td>
+<td>Intel x86 (CISC): fixed multi-level page table, current table in <strong>CR3</strong></td>
+<td>MIPS R10k, SPARC v9 (RISC)</td>
+</tr>
+<tr>
+<td>On a miss</td>
+<td>hardware walks the page table, updates the TLB, retries</td>
+<td>hardware raises an exception; a kernel trap handler looks up the page table, updates the TLB with <strong>privileged</strong> instructions, returns</td>
+</tr>
+<tr>
+<td>Advantage</td>
+<td>no OS involvement</td>
+<td><strong>flexibility</strong> (any page-table structure) and <strong>simplicity</strong> (Figure 19.3 just raises <code>TLB_MISS</code>)</td>
+</tr>
+</tbody>
+</table>
+<ul>
+<li>After a TLB-miss trap, return-from-trap must resume <strong>at the faulting instruction</strong> (to retry it), unlike a system call, which resumes after the trap
+<ul>
+<li>The hardware saves a different PC depending on the cause.</li>
+</ul>
+</li>
+<li>The miss handler must not cause an <strong>infinite chain of TLB misses</strong>. Two remedies:
+<ul>
+<li>keep the handler in unmapped physical memory;</li>
+<li>reserve <strong>wired</strong> TLB entries that always hit.</li>
+</ul>
+</li>
+</ul>
+<div class="callout c-info"><div class="callout-title">RISC vs CISC</div><div class="callout-body">
+<p>In the 1980s, CISC offered many powerful instructions (a string copy, say) for easy, compact assembly. RISC argued that instruction sets are compiler targets and should be few, simple and fast. Patterson (Berkeley) and Hennessy (Stanford) led RISC; John Cocke later won a Turing award for the earliest RISC work. RISC chips were noticeably faster at first. Intel then adopted RISC techniques, translating complex instructions into micro-instructions, and today both kinds can be fast.</p>
+</div></div>
+<div class="callout c-warning"><div class="callout-title">TLB valid bit is not the page-table valid bit</div><div class="callout-body">
+<ul>
+<li>A page-table <strong>invalid</strong> entry means the page was never allocated; accessing it traps and the process is usually killed.</li>
+<li>A TLB <strong>valid</strong> bit only says whether that TLB slot holds a translation. All entries start invalid at boot, and setting them all invalid on a context switch stops the next process using stale translations.</li>
+</ul>
+</div></div>
+<h2 id="19-4-tlb-contents">19.4 TLB contents</h2>
+<ul>
+<li>A typical TLB has 32, 64 or 128 entries and is <strong>fully associative</strong>: a translation can sit anywhere, and hardware searches all entries in parallel.</li>
+<li>Each entry holds the <strong>VPN and PFN</strong> plus <strong>other bits</strong>: valid, protection (code read-execute, heap read-write), and possibly an address-space identifier and a dirty bit.</li>
+</ul>
+<h2 id="19-5-tlb-issue-context-switches">19.5 TLB issue: context switches</h2>
+<p><img src="/book-digest/ostep/img/ostep-19-asid.svg" alt="Whose VPN 10 is this?" loading="lazy" /></p>
+<ul>
+<li>If P1's VPN 10 maps to PFN 100 and P2's VPN 10 to PFN 170, a TLB holding both cannot tell which is meant.</li>
+<li><strong>Flush</strong> on every switch, with a privileged instruction (software-managed TLB) or automatically when the PTBR changes (hardware-managed).
+<ul>
+<li>It sets every valid bit to 0.</li>
+<li>It is correct, but each process then misses as it touches its pages, which is costly if switches are frequent.</li>
+</ul>
+</li>
+<li>An <strong>address-space identifier (ASID)</strong> in each entry is like a PID with fewer bits (8 versus 32).
+<ul>
+<li>Translations from several processes then coexist; the OS sets the current ASID in a privileged register on each switch.</li>
+</ul>
+</li>
+<li>Two entries with different VPNs and ASIDs can map the <strong>same PFN</strong>: P1 maps physical page 101 at VPN 10 and P2 at VPN 50, both read-execute
+<ul>
+<li>Sharing code pages of binaries and shared libraries saves memory.</li>
+</ul>
+</li>
+</ul>
+<h2 id="19-6-replacement-policy">19.6 Replacement policy</h2>
+<p>Inserting a new entry evicts an old one; the goal is to minimise the miss rate.</p>
+<ul>
+<li><strong>LRU</strong> (least recently used) exploits locality.</li>
+<li><strong>Random</strong> is simple and avoids corner cases. A program looping over n + 1 pages with an n-entry TLB makes LRU miss on every access, while random does much better.</li>
+</ul>
+<h2 id="19-7-a-real-tlb-entry-mips-r4000">19.7 A real TLB entry: MIPS R4000</h2>
+<table>
+<thead>
+<tr>
+<th>Field</th>
+<th>Detail</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>VPN</td>
+<td>19 bits: a 32-bit space with 4KB pages would need 20, but user addresses use only half the space (the rest is the kernel's)</td>
+</tr>
+<tr>
+<td>PFN</td>
+<td>up to 24 bits, so up to 64GB of physical memory (2^24 pages of 4KB)</td>
+</tr>
+<tr>
+<td>G (global)</td>
+<td>page shared by all processes; ASID ignored</td>
+</tr>
+<tr>
+<td>ASID</td>
+<td>8 bits (the book asks what the OS does with more than 256 processes)</td>
+</tr>
+<tr>
+<td>C</td>
+<td>3 coherence bits for hardware caching</td>
+</tr>
+<tr>
+<td>D, V</td>
+<td>dirty, valid</td>
+</tr>
+<tr>
+<td>page mask</td>
+<td>supports several page sizes (not shown in the book's figure)</td>
+</tr>
+</tbody>
+</table>
+<ul>
+<li>
+<p>MIPS TLBs usually have 32 or 64 entries</p>
+<ul>
+<li>A <strong>wired register</strong> tells the hardware how many slots to reserve for the OS, for code and data that must not miss at critical times such as in the miss handler.</li>
+</ul>
+</li>
+<li>
+<p>The instructions that update the TLB are all <strong>privileged</strong>:</p>
+<ul>
+<li><strong>TLBP</strong> probes for a translation;</li>
+<li><strong>TLBR</strong> reads an entry;</li>
+<li><strong>TLBWI</strong> replaces a specific entry;</li>
+<li><strong>TLBWR</strong> replaces a random entry.</li>
+</ul>
+<p>A user process that could edit the TLB could take over the machine.</p>
+</li>
+</ul>
+<div class="callout c-tip"><div class="callout-title">RAM isn&#x27;t always RAM (Culler&#x27;s Law)</div><div class="callout-body">
+<p>Random access across more pages than the TLB covers can bring severe performance penalties. The authors name the law after their adviser David Culler, who often blamed the TLB for performance problems.</p>
+</div></div>
+<h2 id="19-8-summary">19.8 Summary</h2>
+<ul>
+<li>With a small on-chip TLB, most references avoid the page table, and programs run almost as if memory were not virtualised.</li>
+<li>Programs that touch more pages than the TLB holds <strong>exceed TLB coverage</strong> and miss heavily. <strong>Larger pages</strong> extend coverage; a DBMS with large, randomly accessed structures uses them.</li>
+<li>In a <strong>physically-indexed cache</strong>, translation must happen before the cache lookup, so the TLB can become a pipeline bottleneck
+<ul>
+<li><strong>Virtually-indexed caches</strong> avoid that but bring new hardware-design issues (the book cites Wiggins, 2003).</li>
+</ul>
+</li>
+</ul>
+<h3 id="measuring-a-tlb-homework">Measuring a TLB (homework)</h3>
+<p>Touch one integer per page over <code>NUMPAGES</code> pages, repeatedly, and time each access:</p>
+<pre class="hl"><code><span class="kt">int</span><span class="w"> </span><span class="n">jump</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">PAGESIZE</span><span class="w"> </span><span class="o">/</span><span class="w"> </span><span class="k">sizeof</span><span class="p">(</span><span class="kt">int</span><span class="p">);</span>
+<span class="k">for</span><span class="w"> </span><span class="p">(</span><span class="n">i</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="mi">0</span><span class="p">;</span><span class="w"> </span><span class="n">i</span><span class="w"> </span><span class="o">&lt;</span><span class="w"> </span><span class="n">NUMPAGES</span><span class="w"> </span><span class="o">*</span><span class="w"> </span><span class="n">jump</span><span class="p">;</span><span class="w"> </span><span class="n">i</span><span class="w"> </span><span class="o">+=</span><span class="w"> </span><span class="n">jump</span><span class="p">)</span><span class="w"> </span><span class="p">{</span>
+<span class="w">    </span><span class="n">a</span><span class="p">[</span><span class="n">i</span><span class="p">]</span><span class="w"> </span><span class="o">+=</span><span class="w"> </span><span class="mi">1</span><span class="p">;</span>
+<span class="p">}</span>
+</code></pre>
+<p>In the book's sample graph, accesses cost about 5 ns up to 8 pages, about 20 ns from 16 pages, and about 70 ns around 1024 pages. That points to a two-level TLB (a first level of 8 to 16 entries and a second of roughly 512), and a factor of about fourteen between first-level hits and misses. The homework warns about:</p>
+<ul>
+<li>compiler optimisation removing the loop;</li>
+<li>the scheduler moving the thread between CPUs (pin it to one);</li>
+<li>first-touch costs such as demand zeroing.</li>
+</ul>
+<h2 id="summary-points">Summary points</h2>
+<ul>
+<li>TLB = cache of VPN to PFN (plus protection, valid, ASID); a hit avoids the page-table read.</li>
+<li>Locality drives the hit rate; page size and TLB size set the coverage.</li>
+<li>Hardware walks the table on x86; software handlers fill the TLB on MIPS and SPARC.</li>
+<li>Context switches need a flush or ASIDs; the TLB-editing instructions must be privileged.</li>
+</ul>
+<details class="callout c-note"><summary>Terms to carry forward</summary><div class="callout-body">
+<ul>
+<li><strong>TLB (translation-lookaside buffer)</strong>, <strong>TLB hit / miss</strong>, <strong>hit rate</strong>.</li>
+<li><strong>Spatial vs temporal locality</strong>.</li>
+<li><strong>Hardware-managed vs software-managed TLB</strong>, <strong>CR3</strong>, <strong>wired entries</strong>.</li>
+<li><strong>Fully associative</strong>.</li>
+<li><strong>Flush</strong>, <strong>address-space identifier (ASID)</strong>, <strong>global bit</strong>.</li>
+<li><strong>LRU vs random replacement</strong>, <strong>TLB coverage</strong>, <strong>Culler's Law</strong>.</li>
+<li><strong>CISC vs RISC</strong>, <strong>physically vs virtually indexed cache</strong>.</li>
+</ul>
+</div></details>
+<h2 id="q-a">Q&amp;A</h2>
+<h2 id="source">Source</h2>
+<ul>
+<li>Remzi H. and Andrea C. Arpaci-Dusseau, <em>Operating Systems: Three Easy Pieces</em>, v1.10, chapter 19 &quot;Paging: Faster Translations (TLBs)&quot;: <a href="https://pages.cs.wisc.edu/~remzi/OSTEP/vm-tlbs.pdf" target="_blank" rel="noopener noreferrer">https://pages.cs.wisc.edu/~remzi/OSTEP/vm-tlbs.pdf</a>
+<ul>
+<li>Free online; © 2008 to 2023 the authors.</li>
+</ul>
+</li>
+<li>Couleur and Glaser, &quot;Shared-access Data Processing System&quot;, US patent 3,412,382 (1968; the associative translation memory, cited by the chapter): <a href="https://patents.google.com/patent/US3412382A/en" target="_blank" rel="noopener noreferrer">https://patents.google.com/patent/US3412382A/en</a></li>
+<li>Translation lookaside buffer (background): <a href="https://en.wikipedia.org/wiki/Translation_lookaside_buffer" target="_blank" rel="noopener noreferrer">https://en.wikipedia.org/wiki/Translation_lookaside_buffer</a></li>
+</ul>
+<h2 id="related">Related</h2>
+<ul>
+<li><a href="/book-digest/ostep/ostep-18-paging-introduction/">OSTEP 18: Paging: Introduction</a></li>
+<li><a href="/book-digest/ostep/ostep-20-smaller-tables/">OSTEP 20: Paging: Smaller Tables</a></li>
+<li><a href="/book-digest/ostep/ostep-06-limited-direct-execution/">OSTEP 6: Mechanism: Limited Direct Execution</a></li>
+</ul>
+<nav class="pager"><a href="/book-digest/ostep/ostep-18-paging-introduction/">&larr; OSTEP 18: Paging: Introduction</a><a href="/book-digest/ostep/">Contents</a><a href="/book-digest/ostep/ostep-20-smaller-tables/">OSTEP 20: Paging: Smaller Tables &rarr;</a></nav></main>
+<style>
+main img{cursor:zoom-in}
+#zb{position:fixed;inset:0;background:rgba(0,0,0,.92);z-index:9999;display:none;touch-action:none;overflow:hidden}
+#zb img{position:absolute;left:0;top:0;transform-origin:0 0;max-width:none;background:#fff;border-radius:6px;user-select:none;-webkit-user-drag:none;cursor:grab}
+#zx{position:fixed;top:10px;right:12px;z-index:10000;display:none;font:600 15px system-ui;color:#fff;background:rgba(255,255,255,.18);border:0;border-radius:20px;padding:8px 14px}
+</style>
+<div id="zb"></div><button id="zx" aria-label="Close">Close</button>
+<script>
+(function(){
+var zb=document.getElementById('zb'),zx=document.getElementById('zx'),im=null,s=1,x=0,y=0,mn=1,P={},d0=0,s0=1,last=0,moved=false;
+function ap(){im.style.transform='translate('+x+'px,'+y+'px) scale('+s+')';}
+function fit(){var W=zb.clientWidth,H=zb.clientHeight,w=im.naturalWidth||W,h=im.naturalHeight||H;mn=Math.min(W/w,H/h,1);im.style.width=w+'px';im.style.height=h+'px';s=mn;x=(W-w*s)/2;y=(H-h*s)/2;ap();}
+function clamp(){var W=zb.clientWidth,H=zb.clientHeight,w=im.naturalWidth*s,h=im.naturalHeight*s;x=w<=W?(W-w)/2:Math.min(0,Math.max(W-w,x));y=h<=H?(H-h)/2:Math.min(0,Math.max(H-h,y));}
+function zoomAt(cx,cy,ns){ns=Math.max(mn,Math.min(ns,mn*8));x=cx-(cx-x)*ns/s;y=cy-(cy-y)*ns/s;s=ns;clamp();ap();}
+function open(src,alt){im=new Image();im.alt=alt||'';im.draggable=false;zb.innerHTML='';zb.appendChild(im);zb.style.display='block';zx.style.display='block';document.body.style.overflow='hidden';im.onload=fit;im.src=src;if(im.complete&&im.naturalWidth)fit();}
+function close(){zb.style.display='none';zx.style.display='none';zb.innerHTML='';document.body.style.overflow='';P={};}
+document.addEventListener('click',function(e){var t=e.target;if(t.tagName==='IMG'&&t.closest('main')&&zb.style.display!=='block'){e.preventDefault();open(t.currentSrc||t.src,t.alt);}});
+zx.addEventListener('click',close);
+document.addEventListener('keydown',function(e){if(e.key==='Escape')close();});
+zb.addEventListener('wheel',function(e){e.preventDefault();zoomAt(e.clientX,e.clientY,s*(e.deltaY<0?1.15:1/1.15));},{passive:false});
+zb.addEventListener('pointerdown',function(e){zb.setPointerCapture(e.pointerId);P[e.pointerId]={x:e.clientX,y:e.clientY};moved=false;var k=Object.keys(P);if(k.length===2){var a=P[k[0]],b=P[k[1]];d0=Math.hypot(a.x-b.x,a.y-b.y);s0=s;}});
+zb.addEventListener('pointermove',function(e){if(!P[e.pointerId])return;var k=Object.keys(P),o=P[e.pointerId];if(k.length===1){x+=e.clientX-o.x;y+=e.clientY-o.y;if(Math.abs(e.clientX-o.x)+Math.abs(e.clientY-o.y)>2)moved=true;P[e.pointerId]={x:e.clientX,y:e.clientY};clamp();ap();}else if(k.length===2){P[e.pointerId]={x:e.clientX,y:e.clientY};var a=P[k[0]],b=P[k[1]];moved=true;zoomAt((a.x+b.x)/2,(a.y+b.y)/2,s0*Math.hypot(a.x-b.x,a.y-b.y)/d0);}});
+function up(e){if(!P[e.pointerId])return;var wasOne=Object.keys(P).length===1;delete P[e.pointerId];if(wasOne&&!moved){var n=Date.now();if(n-last<300){zoomAt(e.clientX,e.clientY,s>mn*1.5?mn:mn*3);last=0;}else last=n;}}
+zb.addEventListener('pointerup',up);zb.addEventListener('pointercancel',function(e){delete P[e.pointerId];});
+})();
+</script>
+<script>
+(function(){var d=document.documentElement,b=document.getElementById('th');if(!b)return;
+var mq=window.matchMedia?matchMedia('(prefers-color-scheme: dark)'):null;
+function cur(){return d.getAttribute('data-theme')||(mq&&mq.matches?'dark':'light');}
+function lab(){b.textContent=cur()==='dark'?'Light':'Dark';}
+b.addEventListener('click',function(){var n=cur()==='dark'?'light':'dark';d.setAttribute('data-theme',n);try{localStorage.setItem('theme',n);}catch(e){}lab();});
+if(mq&&mq.addEventListener)mq.addEventListener('change',lab);lab();})();
+</script>
+<script>
+(function(){
+var h=document.documentElement;
+if(!/(^|\s)k(\s|$)/.test(h.className))return;
+try{
+var main=document.querySelector('main');if(!main)return;
+var G=32,W=0,PH=0,pg=0,np=1,fs=1.25,KEY='kpg:'+location.pathname,tm=null;
+function ls(k,v){try{if(v===undefined)return localStorage.getItem(k);localStorage.setItem(k,v);}catch(e){}return null;}
+var s0=parseFloat(ls('kfs'));if(s0>0.8&&s0<2.6)fs=s0;
+var kpn=main.querySelector('#kpn'),dP=kpn?kpn.getAttribute('data-prev'):'',dN=kpn?kpn.getAttribute('data-next'):'',lP=kpn?kpn.getAttribute('data-pl'):'',lN=kpn?kpn.getAttribute('data-nl'):'';
+var kp=document.createElement('div');kp.id='kp';
+while(main.firstChild)kp.appendChild(main.firstChild);
+main.appendChild(kp);
+var f=document.createElement('div');f.id='kf';
+// One bar at the top, so the whole screen below it is for reading: the site's own links (Index, Contents) first, then the page controls
+var nav='',tl=document.querySelectorAll('.top a.btn');
+for(var t=0;t<tl.length;t++){if(tl[t].id==='kt'||tl[t].getAttribute('aria-label'))continue;nav+='<a href="'+tl[t].getAttribute('href')+'">'+(tl[t].textContent||'').replace(/^\s*\u2630\s*/,'')+'</a>';}
+f.innerHTML=nav+'<button id="kfm" type="button">A&minus;</button><button id="kfp" type="button">A+</button><button id="kpv" type="button">&lsaquo; Back</button><span id="kn">1 / 1</span><button id="knx" type="button">Next &rsaquo;</button><a href="?kindle=0">Exit</a>';
+main.parentNode.insertBefore(f,main);
+h.className+=' kp';
+var kn=document.getElementById('kn'),bp=document.getElementById('kpv'),bn=document.getElementById('knx');
+function lay(keep){
+  var fr=np>1?pg/(np-1):0;
+  document.body.style.height=window.innerHeight+'px';
+  document.body.style.fontSize=fs+'em';
+  var cs=getComputedStyle(main);
+  W=Math.floor(main.clientWidth-parseFloat(cs.paddingLeft)-parseFloat(cs.paddingRight));
+  PH=Math.floor(main.clientHeight-parseFloat(cs.paddingTop)-parseFloat(cs.paddingBottom));
+  if(W<100||PH<100)return;
+  kp.style.width=W+'px';kp.style.height=PH+'px';
+  kp.style.webkitColumnWidth=W+'px';kp.style.columnWidth=W+'px';
+  kp.style.webkitColumnGap=G+'px';kp.style.columnGap=G+'px';
+  var im=kp.getElementsByTagName('img');
+  for(var i=0;i<im.length;i++)im[i].style.maxHeight=(PH-12)+'px';
+  var r0=kp.getBoundingClientRect().left,le=kp.lastElementChild,rt=le?le.getBoundingClientRect().right-r0:0;
+  var w=Math.max(kp.scrollWidth,rt);
+  np=Math.max(1,Math.ceil((w+G-4)/(W+G)));
+  pg=keep===false?pg:Math.round(fr*(np-1));
+  pg=Math.max(0,Math.min(np-1,pg));
+}
+function show(){
+  var tx='translateX('+(-pg*(W+G))+'px)';
+  kp.style.webkitTransform=tx;kp.style.transform=tx;
+  kn.textContent=(pg+1)+' / '+np;
+  bp.disabled=pg<=0&&!dP;bn.disabled=pg>=np-1&&!dN;
+  bp.innerHTML=(pg<=0&&dP)?'&lsaquo; Previous '+lP:'&lsaquo; Back';
+  bn.innerHTML=(pg>=np-1&&dN)?'Next '+lN+' &rsaquo;':'Next &rsaquo;';
+  main.scrollLeft=0;main.scrollTop=0;window.scrollTo(0,0);
+  ls(KEY,np>1?String(pg/(np-1)):'0');
+}
+function go(n){pg=Math.max(0,Math.min(np-1,n));show();}
+// At the last page Next goes on to the next chapter (or the next book); at the first page Back goes to the end of the previous one
+function leave(href,toEnd){try{var u=document.createElement('a');u.href=href;ls('kpg:'+u.pathname,toEnd?'1':'0');}catch(e){}location.href=href;}
+function nextP(){if(pg<np-1)go(pg+1);else if(dN)leave(dN,false);}
+function prevP(){if(pg>0)go(pg-1);else if(dP)leave(dP,true);}
+function sched(){clearTimeout(tm);tm=setTimeout(function(){lay(true);show();},60);}
+function toId(id){
+  var el=id&&document.getElementById(id);if(!el)return false;
+  var d=el.getBoundingClientRect().left-kp.getBoundingClientRect().left;
+  go(Math.floor((d+2)/(W+G)));return true;
+}
+function closest(n,sel){
+  var m=Element.prototype.matches||Element.prototype.webkitMatchesSelector||Element.prototype.msMatchesSelector;
+  while(n&&n.nodeType===1){if(m.call(n,sel))return n;n=n.parentNode;}
+  return null;
+}
+lay(false);
+var hid=location.hash?decodeURIComponent(location.hash.slice(1)):'';
+if(!(hid&&toId(hid))){
+  var sv=parseFloat(ls(KEY));
+  if(sv>=0&&sv<=1)pg=Math.round(sv*(np-1));
+  show();
+}
+document.addEventListener('click',function(e){
+  var n=e.target,a=closest(n,'a[href^="#"]');
+  if(a&&closest(a,'#kp')){e.preventDefault();toId(decodeURIComponent(a.getAttribute('href').slice(1)));return;}
+  if(closest(n,'a,button,summary,input,#kf,#zb,#zx,.top')||n.tagName==='IMG')return;
+  if(e.clientX/window.innerWidth<0.3)prevP();else nextP();
+});
+bp.addEventListener('click',prevP);
+bn.addEventListener('click',nextP);
+document.getElementById('kfm').addEventListener('click',function(){fs=Math.max(0.9,Math.round((fs-0.1)*10)/10);ls('kfs',String(fs));lay(true);show();});
+document.getElementById('kfp').addEventListener('click',function(){fs=Math.min(2.4,Math.round((fs+0.1)*10)/10);ls('kfs',String(fs));lay(true);show();});
+document.addEventListener('keydown',function(e){
+  var k=e.key;
+  if(k==='ArrowRight'||k==='PageDown'||k===' ')nextP();
+  else if(k==='ArrowLeft'||k==='PageUp')prevP();
+});
+main.addEventListener('scroll',function(){main.scrollLeft=0;main.scrollTop=0;});
+window.addEventListener('resize',sched);window.addEventListener('orientationchange',sched);window.addEventListener('load',sched);
+document.addEventListener('toggle',sched,true);
+kp.addEventListener('load',function(e){if(e.target&&e.target.tagName==='IMG')sched();},true);
+}catch(err){h.className=h.className.replace(/(^|\s)kp(\s|$)/,' ');}
+})();
+</script></body></html>

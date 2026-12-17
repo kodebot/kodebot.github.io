@@ -1,0 +1,312 @@
+<!doctype html>
+<html lang="en-GB"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex,nofollow,noarchive,nosnippet">
+<meta name="referrer" content="no-referrer">
+<title>Spring Security in Action 12: Implementing filtering at the method level</title>
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/book-digest/style.css">
+<script>
+(function(){var d=document.documentElement,q=location.search,m=null;
+try{var th=localStorage.getItem('theme');if(th=='dark'||th=='light')d.setAttribute('data-theme',th);}catch(e){}
+try{if(/[?&]kindle=1/.test(q)){localStorage.setItem('kmode','1');document.cookie='kmode=1;path=/book-digest;max-age=31536000';}
+else if(/[?&]kindle=0/.test(q)){localStorage.setItem('kmode','0');document.cookie='kmode=0;path=/book-digest;max-age=31536000';}}catch(e){}
+try{m=localStorage.getItem('kmode');}catch(e){}
+if(m===null){var c=document.cookie.match(/(?:^|; )kmode=(\d)/);if(c)m=c[1];}
+if(/[?&]kindle=1/.test(q))m='1';else if(/[?&]kindle=0/.test(q))m='0';
+if(m==='1'||(m!=='0'&&/Kindle|Silk|KF[A-Z]{2,}|Kobo/i.test(navigator.userAgent))){d.className+=' k';d.setAttribute('data-theme','light');}})();
+</script></head><body>
+<div class="top"><a class="btn" href="/book-digest/">&#9776; Index</a><a class="btn" href="/book-digest/spring-security-in-action/">Contents</a><span class="ttl">Spring Security In Action</span><span class="sp"></span><a class="btn" href="/book-digest/spring-security-in-action/ssia-11-implementing-authorization-at-the-method-level/" aria-label="Previous">&lsaquo; Prev</a><a class="btn" href="/book-digest/spring-security-in-action/ssia-13-what-are-oauth-2-and-openid-connect/" aria-label="Next">Next &rsaquo;</a><button class="btn" id="th" type="button" title="Switch between light and dark theme">Dark</button><a class="btn" id="kt" href="?kindle=1" title="Page-turning view for e-readers">Kindle</a></div>
+<main>
+<div id="kpn" hidden data-prev="/book-digest/spring-security-in-action/ssia-11-implementing-authorization-at-the-method-level/" data-pl="chapter" data-next="/book-digest/spring-security-in-action/ssia-13-what-are-oauth-2-and-openid-connect/" data-nl="chapter"></div><h1 id="spring-security-in-action-12-implementing-filtering-at-the-method-level">Spring Security in Action 12: Implementing filtering at the method level</h1>
+<p>Source: Laurențiu Spilcă, <em>Spring Security in Action</em>, 2nd ed. (Manning, 2024), chapter 12. Previous: <a href="/book-digest/spring-security-in-action/ssia-11-implementing-authorization-at-the-method-level/">Spring Security in Action 11: Implementing authorization at the method level</a>. Next: <a href="/book-digest/spring-security-in-action/ssia-13-what-are-oauth-2-and-openid-connect/">Spring Security in Action 13: What are OAuth 2 and OpenID Connect?</a>.</p>
+<div class="callout c-abstract"><div class="callout-title">Takeaways</div><div class="callout-body">
+<ul>
+<li><strong>Filtering</strong> lets the call happen but trims the data instead of rejecting it:
+<ul>
+<li><strong><code>@PreFilter</code></strong> trims the collection a method receives;</li>
+<li><strong><code>@PostFilter</code></strong> trims the collection it returns.</li>
+</ul>
+</li>
+<li>Filtering works <strong>only on collections and arrays</strong>. In the SpEL rule, <code>filterObject</code> is each element and <code>authentication</code> is the current user.</li>
+<li>The aspect <strong>mutates the collection in place</strong>, so pass a mutable one. <code>List.of(...)</code> fails with <code>UnsupportedOperationException</code> (HTTP 500).</li>
+<li>Filtering keeps authorization <strong>out of the business logic</strong>: the method enforces its own rule whoever calls it.</li>
+<li>In Spring Data repositories, prefer a <strong>query that selects only the caller's rows</strong>: register <code>SecurityEvaluationContextExtension</code>, then use SpEL in <code>@Query</code>. A <code>@PostFilter</code> there loads everything and discards most of it.</li>
+</ul>
+</div></div>
+<h2 id="introduction">Introduction</h2>
+<ul>
+<li>Chapter 11's annotations either allow a call or reject it outright
+<ul>
+<li>Filtering is the alternative for when the call should go ahead but only with, or returning, authorised elements (fig 12.1):</li>
+<li><strong>prefiltering</strong> filters the arguments before the call;</li>
+<li><strong>postfiltering</strong> filters the result after it.</li>
+</ul>
+</li>
+<li>Neither throws an exception: elements that fail the rule are simply removed.</li>
+</ul>
+<p><img src="/book-digest/spring-security-in-action/img/ssia-12-prefilter.svg" alt="Prefilter vs preauthorize" loading="lazy" /></p>
+<h2 id="12-1-applying-prefiltering-for-method-authorization">12.1 Applying prefiltering for method authorization</h2>
+<ul>
+<li>An aspect intercepts methods annotated <strong><code>@PreFilter</code></strong> and removes the argument elements that fail the rule (figs 12.2, 12.3).</li>
+<li>Spilcă's reason to use it:
+<ul>
+<li>a use case such as &quot;process only the current user's items&quot; may be called from many places</li>
+<li>Putting the rule on the method means every caller gets it, and the business code stays free of authorization logic.</li>
+</ul>
+</li>
+<li><code>@PreFilter</code> still needs <strong><code>@EnableMethodSecurity</code></strong>.</li>
+<li><strong>Example <code>ssia-ch12-ex1</code></strong>, a marketplace <code>/sell</code> operation:
+<ul>
+<li>users <code>nikolai</code> (<code>read</code>) and <code>julien</code> (<code>write</code>);</li>
+<li>products have a <code>name</code> and an <code>owner</code>;</li>
+<li>the sell method keeps only the caller's products (fig 12.4).</li>
+</ul>
+</li>
+</ul>
+<pre class="hl"><code><span class="c1">// a service method that only ever sees the caller's items (illustrative)</span>
+<span class="nd">@PreFilter</span><span class="p">(</span><span class="s">"filterObject.owner == authentication.name"</span><span class="p">)</span>
+<span class="kd">public</span><span class="w"> </span><span class="n">List</span><span class="o">&lt;</span><span class="n">Product</span><span class="o">&gt;</span><span class="w"> </span><span class="nf">sell</span><span class="p">(</span><span class="n">List</span><span class="o">&lt;</span><span class="n">Product</span><span class="o">&gt;</span><span class="w"> </span><span class="n">items</span><span class="p">)</span><span class="w"> </span><span class="p">{</span>
+<span class="w">    </span><span class="k">return</span><span class="w"> </span><span class="n">items</span><span class="p">;</span>
+<span class="p">}</span>
+</code></pre>
+<ul>
+<li>Results:
+<ul>
+<li>the controller passes three products: two owned by nikolai, one by julien;</li>
+<li>nikolai gets back <code>beer</code> and <code>candy</code>;</li>
+<li>julien gets back <code>chocolate</code>.</li>
+</ul>
+</li>
+<li>The demo uses <code>@GetMapping</code> for a mutating operation only to avoid CSRF handling; Spilcă flags this as nonstandard (chapter 9).</li>
+<li><strong>The same list instance</strong> comes back with elements removed, not a new list (fig 12.5).</li>
+<li><strong>Example <code>ssia-ch12-ex2</code></strong>
+<ul>
+<li>passes an immutable <code>List.of(...)</code></li>
+<li>The call fails with <strong>500 Internal Server Error</strong>, and the log shows <code>UnsupportedOperationException</code> from <code>ImmutableCollections</code>.</li>
+</ul>
+</li>
+</ul>
+<h2 id="12-2-applying-postfiltering-for-method-authorization">12.2 Applying postfiltering for method authorization</h2>
+<ul>
+<li>The scenario:
+<ul>
+<li>an Angular frontend lists products, and each user may see only their own (fig 12.6)</li>
+<li><strong><code>@PostFilter</code></strong> lets the method run, then removes the returned elements that fail the rule (fig 12.7).</li>
+</ul>
+</li>
+<li>Unlike <code>@PostAuthorize</code>, it never throws; it only trims. It applies only to methods returning a collection or array.</li>
+<li><strong>Example <code>ssia-ch12-ex3</code></strong> (same users) builds a three-product list and annotates the finder with <code>@PostFilter(&quot;filterObject.owner == authentication.name&quot;)</code> (fig 12.8).</li>
+<li><code>GET /find</code> returns <code>chocolate</code> for julien and <code>beer</code> and <code>candy</code> for nikolai.</li>
+</ul>
+<p><img src="/book-digest/spring-security-in-action/img/ssia-12-postfilter.svg" alt="Postfilter flow" loading="lazy" /></p>
+<h2 id="12-3-using-filtering-in-spring-data-repositories">12.3 Using filtering in Spring Data repositories</h2>
+<ul>
+<li>There are two options:
+<ul>
+<li><strong><code>@PreFilter</code> / <code>@PostFilter</code> on repository methods</strong>: <code>@PreFilter</code> behaves as at any other layer;</li>
+<li><strong>the rule inside the query itself</strong>.</li>
+</ul>
+</li>
+<li><code>@PostFilter</code> on a repository <strong>technically works</strong>, but Spilcă calls it rarely a good choice for performance (fig 12.9):
+<ul>
+<li>his example is <code>findAll()</code> plus <code>@PostFilter</code> to show each user their documents;</li>
+<li>it loads every row and filters in memory;</li>
+<li>with many rows and no paging it could cause an <code>OutOfMemoryError</code>, and even below that it is slower than selecting only what is needed.</li>
+</ul>
+</li>
+<li>His general rule:
+<ul>
+<li>from any source (database, web service, input stream), <strong>retrieve only the data you need</strong>. At the service layer filtering in the app may be unavoidable</li>
+<li>at the repository, write the query.</li>
+</ul>
+</li>
+<li><strong>Example <code>ssia-ch12-ex4</code></strong> is a product name search over a MySQL <code>product</code> table (<code>id</code>, <code>name</code>, <code>owner</code>) loaded from <code>schema.sql</code> and <code>data.sql</code> (fig 12.10).</li>
+<li>The repository method <code>findProductByNameContains(text)</code> carries <code>@PostFilter(&quot;filterObject.owner == authentication.name&quot;)</code>. Searching <code>c</code>:
+<ul>
+<li>nikolai gets only <code>candy</code>;</li>
+<li>julien gets only <code>chocolate</code>, although <code>chocolate</code> also contains a <code>c</code>.</li>
+</ul>
+</li>
+<li>The setup lines use older names than chapter 9: <code>spring.datasource.initialization-mode</code> (replaced by <code>spring.sql.init.mode</code> in Spring Boot 2.5) and the <code>mysql:mysql-connector-java</code> coordinates (<a href="https://github.com/spring-projects/spring-boot/wiki/Spring-Boot-2.5-Release-Notes" target="_blank" rel="noopener noreferrer">Spring Boot 2.5 release notes</a>).</li>
+<li><strong>Example <code>ssia-ch12-ex5</code></strong> moves the rule into the query, in two steps:
+<ol>
+<li>expose a <strong><code>SecurityEvaluationContextExtension</code></strong> bean;</li>
+<li>reference the user in the query's <code>WHERE</code> clause with SpEL.</li>
+</ol>
+</li>
+</ul>
+<pre class="hl"><code><span class="c1">// a repository whose query only selects the caller's rows (illustrative)</span>
+<span class="kd">public</span><span class="w"> </span><span class="kd">interface</span> <span class="nc">ProductRepository</span>
+<span class="w">        </span><span class="kd">extends</span><span class="w"> </span><span class="n">JpaRepository</span><span class="o">&lt;</span><span class="n">Product</span><span class="p">,</span><span class="w"> </span><span class="n">Integer</span><span class="o">&gt;</span><span class="w"> </span><span class="p">{</span>
+
+<span class="w">    </span><span class="nd">@Query</span><span class="p">(</span><span class="s">"""</span>
+<span class="s">        SELECT p FROM Product p</span>
+<span class="s">        WHERE p.name LIKE %:text%</span>
+<span class="s">          AND p.owner = ?#{authentication.name}</span>
+<span class="s">        """</span><span class="p">)</span>
+<span class="w">    </span><span class="n">List</span><span class="o">&lt;</span><span class="n">Product</span><span class="o">&gt;</span><span class="w"> </span><span class="nf">findProductByNameContains</span><span class="p">(</span><span class="n">String</span><span class="w"> </span><span class="n">text</span><span class="p">);</span>
+<span class="p">}</span>
+</code></pre>
+<ul>
+<li>The book's listing 12.13 drops the <code>@</code> before <code>Query</code> and the closing parenthesis; the form above compiles in principle (unverified, not run).</li>
+<li>The responses are the same as before, but now <strong>only the right owner's rows leave the database</strong>.</li>
+</ul>
+<p><img src="/book-digest/spring-security-in-action/img/ssia-12-repository.svg" alt="Repository filtering" loading="lazy" /></p>
+<h2 id="summary-points">Summary points</h2>
+<ul>
+<li>Filtering checks a method's inputs and outputs, not whether the method may run.</li>
+<li><code>@PreFilter</code> limits what a method receives, and <code>@PostFilter</code> limits what it returns. Both need a collection or array, and both use <code>filterObject</code>.</li>
+<li>Both work on Spring Data repositories, but <code>@PostFilter</code> there is rarely wise. Filter in the query, using Spring Security's Spring Data integration.</li>
+</ul>
+<details class="callout c-note"><summary>Terms to carry forward</summary><div class="callout-body">
+<ul>
+<li><strong>Filtering vs call authorization</strong>: trims elements instead of throwing.</li>
+<li><strong>@PreFilter / @PostFilter / filterObject / authentication</strong>: the annotations and their SpEL names.</li>
+<li><strong>Mutable collection requirement / UnsupportedOperationException</strong>: the aspect edits the list in place.</li>
+<li><strong>SecurityEvaluationContextExtension / ?#{<a href="http://authentication.name" target="_blank" rel="noopener noreferrer">authentication.name</a>} in @Query</strong>: the rule inside the query.</li>
+<li><strong>Fetch only what you need</strong>: why <code>@PostFilter</code> on a repository is a poor choice.</li>
+</ul>
+</div></details>
+<h2 id="q-a">Q&amp;A</h2>
+<h2 id="source">Source</h2>
+<ul>
+<li>Laurențiu Spilcă, <em>Spring Security in Action</em>, 2nd ed. (Manning, 2024), chapter 12. O'Reilly: <a href="https://learning.oreilly.com/library/view/spring-security-in/9781633437975/" target="_blank" rel="noopener noreferrer">https://learning.oreilly.com/library/view/spring-security-in/9781633437975/</a></li>
+<li>Spring Boot 2.5 release notes (SQL initialisation properties): <a href="https://github.com/spring-projects/spring-boot/wiki/Spring-Boot-2.5-Release-Notes" target="_blank" rel="noopener noreferrer">https://github.com/spring-projects/spring-boot/wiki/Spring-Boot-2.5-Release-Notes</a></li>
+<li>Diagrams redrawn from figures 12.1, 12.7, 12.9 and 12.10.</li>
+</ul>
+<h2 id="related">Related</h2>
+<ul>
+<li><a href="/book-digest/spring-security-in-action/ssia-11-implementing-authorization-at-the-method-level/">Spring Security in Action 11: Implementing authorization at the method level</a></li>
+<li><a href="/book-digest/spring-security-in-action/ssia-13-what-are-oauth-2-and-openid-connect/">Spring Security in Action 13: What are OAuth 2 and OpenID Connect?</a></li>
+</ul>
+<nav class="pager"><a href="/book-digest/spring-security-in-action/ssia-11-implementing-authorization-at-the-method-level/">&larr; Spring Security in Action 11: Implementing authorization at the method level</a><a href="/book-digest/spring-security-in-action/">Contents</a><a href="/book-digest/spring-security-in-action/ssia-13-what-are-oauth-2-and-openid-connect/">Spring Security in Action 13: What are OAuth 2 and OpenID Connect? &rarr;</a></nav></main>
+<style>
+main img{cursor:zoom-in}
+#zb{position:fixed;inset:0;background:rgba(0,0,0,.92);z-index:9999;display:none;touch-action:none;overflow:hidden}
+#zb img{position:absolute;left:0;top:0;transform-origin:0 0;max-width:none;background:#fff;border-radius:6px;user-select:none;-webkit-user-drag:none;cursor:grab}
+#zx{position:fixed;top:10px;right:12px;z-index:10000;display:none;font:600 15px system-ui;color:#fff;background:rgba(255,255,255,.18);border:0;border-radius:20px;padding:8px 14px}
+</style>
+<div id="zb"></div><button id="zx" aria-label="Close">Close</button>
+<script>
+(function(){
+var zb=document.getElementById('zb'),zx=document.getElementById('zx'),im=null,s=1,x=0,y=0,mn=1,P={},d0=0,s0=1,last=0,moved=false;
+function ap(){im.style.transform='translate('+x+'px,'+y+'px) scale('+s+')';}
+function fit(){var W=zb.clientWidth,H=zb.clientHeight,w=im.naturalWidth||W,h=im.naturalHeight||H;mn=Math.min(W/w,H/h,1);im.style.width=w+'px';im.style.height=h+'px';s=mn;x=(W-w*s)/2;y=(H-h*s)/2;ap();}
+function clamp(){var W=zb.clientWidth,H=zb.clientHeight,w=im.naturalWidth*s,h=im.naturalHeight*s;x=w<=W?(W-w)/2:Math.min(0,Math.max(W-w,x));y=h<=H?(H-h)/2:Math.min(0,Math.max(H-h,y));}
+function zoomAt(cx,cy,ns){ns=Math.max(mn,Math.min(ns,mn*8));x=cx-(cx-x)*ns/s;y=cy-(cy-y)*ns/s;s=ns;clamp();ap();}
+function open(src,alt){im=new Image();im.alt=alt||'';im.draggable=false;zb.innerHTML='';zb.appendChild(im);zb.style.display='block';zx.style.display='block';document.body.style.overflow='hidden';im.onload=fit;im.src=src;if(im.complete&&im.naturalWidth)fit();}
+function close(){zb.style.display='none';zx.style.display='none';zb.innerHTML='';document.body.style.overflow='';P={};}
+document.addEventListener('click',function(e){var t=e.target;if(t.tagName==='IMG'&&t.closest('main')&&zb.style.display!=='block'){e.preventDefault();open(t.currentSrc||t.src,t.alt);}});
+zx.addEventListener('click',close);
+document.addEventListener('keydown',function(e){if(e.key==='Escape')close();});
+zb.addEventListener('wheel',function(e){e.preventDefault();zoomAt(e.clientX,e.clientY,s*(e.deltaY<0?1.15:1/1.15));},{passive:false});
+zb.addEventListener('pointerdown',function(e){zb.setPointerCapture(e.pointerId);P[e.pointerId]={x:e.clientX,y:e.clientY};moved=false;var k=Object.keys(P);if(k.length===2){var a=P[k[0]],b=P[k[1]];d0=Math.hypot(a.x-b.x,a.y-b.y);s0=s;}});
+zb.addEventListener('pointermove',function(e){if(!P[e.pointerId])return;var k=Object.keys(P),o=P[e.pointerId];if(k.length===1){x+=e.clientX-o.x;y+=e.clientY-o.y;if(Math.abs(e.clientX-o.x)+Math.abs(e.clientY-o.y)>2)moved=true;P[e.pointerId]={x:e.clientX,y:e.clientY};clamp();ap();}else if(k.length===2){P[e.pointerId]={x:e.clientX,y:e.clientY};var a=P[k[0]],b=P[k[1]];moved=true;zoomAt((a.x+b.x)/2,(a.y+b.y)/2,s0*Math.hypot(a.x-b.x,a.y-b.y)/d0);}});
+function up(e){if(!P[e.pointerId])return;var wasOne=Object.keys(P).length===1;delete P[e.pointerId];if(wasOne&&!moved){var n=Date.now();if(n-last<300){zoomAt(e.clientX,e.clientY,s>mn*1.5?mn:mn*3);last=0;}else last=n;}}
+zb.addEventListener('pointerup',up);zb.addEventListener('pointercancel',function(e){delete P[e.pointerId];});
+})();
+</script>
+<script>
+(function(){var d=document.documentElement,b=document.getElementById('th');if(!b)return;
+var mq=window.matchMedia?matchMedia('(prefers-color-scheme: dark)'):null;
+function cur(){return d.getAttribute('data-theme')||(mq&&mq.matches?'dark':'light');}
+function lab(){b.textContent=cur()==='dark'?'Light':'Dark';}
+b.addEventListener('click',function(){var n=cur()==='dark'?'light':'dark';d.setAttribute('data-theme',n);try{localStorage.setItem('theme',n);}catch(e){}lab();});
+if(mq&&mq.addEventListener)mq.addEventListener('change',lab);lab();})();
+</script>
+<script>
+(function(){
+var h=document.documentElement;
+if(!/(^|\s)k(\s|$)/.test(h.className))return;
+try{
+var main=document.querySelector('main');if(!main)return;
+var G=32,W=0,PH=0,pg=0,np=1,fs=1.25,KEY='kpg:'+location.pathname,tm=null;
+function ls(k,v){try{if(v===undefined)return localStorage.getItem(k);localStorage.setItem(k,v);}catch(e){}return null;}
+var s0=parseFloat(ls('kfs'));if(s0>0.8&&s0<2.6)fs=s0;
+var kpn=main.querySelector('#kpn'),dP=kpn?kpn.getAttribute('data-prev'):'',dN=kpn?kpn.getAttribute('data-next'):'',lP=kpn?kpn.getAttribute('data-pl'):'',lN=kpn?kpn.getAttribute('data-nl'):'';
+var kp=document.createElement('div');kp.id='kp';
+while(main.firstChild)kp.appendChild(main.firstChild);
+main.appendChild(kp);
+var f=document.createElement('div');f.id='kf';
+// One bar at the top, so the whole screen below it is for reading: the site's own links (Index, Contents) first, then the page controls
+var nav='',tl=document.querySelectorAll('.top a.btn');
+for(var t=0;t<tl.length;t++){if(tl[t].id==='kt'||tl[t].getAttribute('aria-label'))continue;nav+='<a href="'+tl[t].getAttribute('href')+'">'+(tl[t].textContent||'').replace(/^\s*\u2630\s*/,'')+'</a>';}
+f.innerHTML=nav+'<button id="kfm" type="button">A&minus;</button><button id="kfp" type="button">A+</button><button id="kpv" type="button">&lsaquo; Back</button><span id="kn">1 / 1</span><button id="knx" type="button">Next &rsaquo;</button><a href="?kindle=0">Exit</a>';
+main.parentNode.insertBefore(f,main);
+h.className+=' kp';
+var kn=document.getElementById('kn'),bp=document.getElementById('kpv'),bn=document.getElementById('knx');
+function lay(keep){
+  var fr=np>1?pg/(np-1):0;
+  document.body.style.height=window.innerHeight+'px';
+  document.body.style.fontSize=fs+'em';
+  var cs=getComputedStyle(main);
+  W=Math.floor(main.clientWidth-parseFloat(cs.paddingLeft)-parseFloat(cs.paddingRight));
+  PH=Math.floor(main.clientHeight-parseFloat(cs.paddingTop)-parseFloat(cs.paddingBottom));
+  if(W<100||PH<100)return;
+  kp.style.width=W+'px';kp.style.height=PH+'px';
+  kp.style.webkitColumnWidth=W+'px';kp.style.columnWidth=W+'px';
+  kp.style.webkitColumnGap=G+'px';kp.style.columnGap=G+'px';
+  var im=kp.getElementsByTagName('img');
+  for(var i=0;i<im.length;i++)im[i].style.maxHeight=(PH-12)+'px';
+  var r0=kp.getBoundingClientRect().left,le=kp.lastElementChild,rt=le?le.getBoundingClientRect().right-r0:0;
+  var w=Math.max(kp.scrollWidth,rt);
+  np=Math.max(1,Math.ceil((w+G-4)/(W+G)));
+  pg=keep===false?pg:Math.round(fr*(np-1));
+  pg=Math.max(0,Math.min(np-1,pg));
+}
+function show(){
+  var tx='translateX('+(-pg*(W+G))+'px)';
+  kp.style.webkitTransform=tx;kp.style.transform=tx;
+  kn.textContent=(pg+1)+' / '+np;
+  bp.disabled=pg<=0&&!dP;bn.disabled=pg>=np-1&&!dN;
+  bp.innerHTML=(pg<=0&&dP)?'&lsaquo; Previous '+lP:'&lsaquo; Back';
+  bn.innerHTML=(pg>=np-1&&dN)?'Next '+lN+' &rsaquo;':'Next &rsaquo;';
+  main.scrollLeft=0;main.scrollTop=0;window.scrollTo(0,0);
+  ls(KEY,np>1?String(pg/(np-1)):'0');
+}
+function go(n){pg=Math.max(0,Math.min(np-1,n));show();}
+// At the last page Next goes on to the next chapter (or the next book); at the first page Back goes to the end of the previous one
+function leave(href,toEnd){try{var u=document.createElement('a');u.href=href;ls('kpg:'+u.pathname,toEnd?'1':'0');}catch(e){}location.href=href;}
+function nextP(){if(pg<np-1)go(pg+1);else if(dN)leave(dN,false);}
+function prevP(){if(pg>0)go(pg-1);else if(dP)leave(dP,true);}
+function sched(){clearTimeout(tm);tm=setTimeout(function(){lay(true);show();},60);}
+function toId(id){
+  var el=id&&document.getElementById(id);if(!el)return false;
+  var d=el.getBoundingClientRect().left-kp.getBoundingClientRect().left;
+  go(Math.floor((d+2)/(W+G)));return true;
+}
+function closest(n,sel){
+  var m=Element.prototype.matches||Element.prototype.webkitMatchesSelector||Element.prototype.msMatchesSelector;
+  while(n&&n.nodeType===1){if(m.call(n,sel))return n;n=n.parentNode;}
+  return null;
+}
+lay(false);
+var hid=location.hash?decodeURIComponent(location.hash.slice(1)):'';
+if(!(hid&&toId(hid))){
+  var sv=parseFloat(ls(KEY));
+  if(sv>=0&&sv<=1)pg=Math.round(sv*(np-1));
+  show();
+}
+document.addEventListener('click',function(e){
+  var n=e.target,a=closest(n,'a[href^="#"]');
+  if(a&&closest(a,'#kp')){e.preventDefault();toId(decodeURIComponent(a.getAttribute('href').slice(1)));return;}
+  if(closest(n,'a,button,summary,input,#kf,#zb,#zx,.top')||n.tagName==='IMG')return;
+  if(e.clientX/window.innerWidth<0.3)prevP();else nextP();
+});
+bp.addEventListener('click',prevP);
+bn.addEventListener('click',nextP);
+document.getElementById('kfm').addEventListener('click',function(){fs=Math.max(0.9,Math.round((fs-0.1)*10)/10);ls('kfs',String(fs));lay(true);show();});
+document.getElementById('kfp').addEventListener('click',function(){fs=Math.min(2.4,Math.round((fs+0.1)*10)/10);ls('kfs',String(fs));lay(true);show();});
+document.addEventListener('keydown',function(e){
+  var k=e.key;
+  if(k==='ArrowRight'||k==='PageDown'||k===' ')nextP();
+  else if(k==='ArrowLeft'||k==='PageUp')prevP();
+});
+main.addEventListener('scroll',function(){main.scrollLeft=0;main.scrollTop=0;});
+window.addEventListener('resize',sched);window.addEventListener('orientationchange',sched);window.addEventListener('load',sched);
+document.addEventListener('toggle',sched,true);
+kp.addEventListener('load',function(e){if(e.target&&e.target.tagName==='IMG')sched();},true);
+}catch(err){h.className=h.className.replace(/(^|\s)kp(\s|$)/,' ');}
+})();
+</script></body></html>

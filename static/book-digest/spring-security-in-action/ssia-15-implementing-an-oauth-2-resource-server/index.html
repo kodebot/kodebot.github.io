@@ -1,0 +1,342 @@
+<!doctype html>
+<html lang="en-GB"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex,nofollow,noarchive,nosnippet">
+<meta name="referrer" content="no-referrer">
+<title>Spring Security in Action 15: Implementing an OAuth 2 resource server</title>
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/book-digest/style.css">
+<script>
+(function(){var d=document.documentElement,q=location.search,m=null;
+try{var th=localStorage.getItem('theme');if(th=='dark'||th=='light')d.setAttribute('data-theme',th);}catch(e){}
+try{if(/[?&]kindle=1/.test(q)){localStorage.setItem('kmode','1');document.cookie='kmode=1;path=/book-digest;max-age=31536000';}
+else if(/[?&]kindle=0/.test(q)){localStorage.setItem('kmode','0');document.cookie='kmode=0;path=/book-digest;max-age=31536000';}}catch(e){}
+try{m=localStorage.getItem('kmode');}catch(e){}
+if(m===null){var c=document.cookie.match(/(?:^|; )kmode=(\d)/);if(c)m=c[1];}
+if(/[?&]kindle=1/.test(q))m='1';else if(/[?&]kindle=0/.test(q))m='0';
+if(m==='1'||(m!=='0'&&/Kindle|Silk|KF[A-Z]{2,}|Kobo/i.test(navigator.userAgent))){d.className+=' k';d.setAttribute('data-theme','light');}})();
+</script></head><body>
+<div class="top"><a class="btn" href="/book-digest/">&#9776; Index</a><a class="btn" href="/book-digest/spring-security-in-action/">Contents</a><span class="ttl">Spring Security In Action</span><span class="sp"></span><a class="btn" href="/book-digest/spring-security-in-action/ssia-14-implementing-an-oauth-2-authorization-server/" aria-label="Previous">&lsaquo; Prev</a><a class="btn" href="/book-digest/spring-security-in-action/ssia-16-implementing-an-oauth-2-client/" aria-label="Next">Next &rsaquo;</a><button class="btn" id="th" type="button" title="Switch between light and dark theme">Dark</button><a class="btn" id="kt" href="?kindle=1" title="Page-turning view for e-readers">Kindle</a></div>
+<main>
+<div id="kpn" hidden data-prev="/book-digest/spring-security-in-action/ssia-14-implementing-an-oauth-2-authorization-server/" data-pl="chapter" data-next="/book-digest/spring-security-in-action/ssia-16-implementing-an-oauth-2-client/" data-nl="chapter"></div><h1 id="spring-security-in-action-15-implementing-an-oauth-2-resource-server">Spring Security in Action 15: Implementing an OAuth 2 resource server</h1>
+<p>Source: Laurențiu Spilcă, <em>Spring Security in Action</em>, 2nd ed. (Manning, 2024), chapter 15. Previous: <a href="/book-digest/spring-security-in-action/ssia-14-implementing-an-oauth-2-authorization-server/">Spring Security in Action 14: Implementing an OAuth 2 authorization server</a>. Next: <a href="/book-digest/spring-security-in-action/ssia-16-implementing-an-oauth-2-client/">Spring Security in Action 16: Implementing an OAuth 2 client</a>.</p>
+<div class="callout c-abstract"><div class="callout-title">Takeaways</div><div class="callout-body">
+<ul>
+<li>A <strong>resource server</strong> is the backend that protects data and actions. Teams often buy the authorization server (Keycloak, Okta, Cognito, Azure AD) but must still configure the backend themselves, so Spilcă considers this chapter especially practical.</li>
+<li><strong><code>http.oauth2ResourceServer(...)</code></strong> switches authentication to bearer tokens, in the same place where <code>httpBasic()</code> and <code>formLogin()</code> were configured.</li>
+<li>There are two ways to validate a token:
+<ul>
+<li><strong><code>.jwt(j -&gt; j.jwkSetUri(...))</code></strong> verifies JWT signatures with the authorization server's public keys;</li>
+<li><strong><code>.opaqueToken(o -&gt; o.introspectionUri(...).introspectionClientCredentials(...))</code></strong> asks the server, with the resource server acting as a client.</li>
+</ul>
+</li>
+<li><strong>Custom claims</strong> travel from an <code>OAuth2TokenCustomizer</code> on the authorization server, through a <strong><code>Converter&lt;Jwt, ...&gt;</code></strong> on the resource server, into a custom authentication object that authorization rules can read.</li>
+<li><strong>Multitenancy</strong> and non-standard setups go through an <strong><code>AuthenticationManagerResolver</code></strong>, which picks the authentication manager per request. <code>JwtIssuerAuthenticationManagerResolver</code> covers several JWT issuers out of the box.</li>
+</ul>
+</div></div>
+<h2 id="introduction">Introduction</h2>
+<ul>
+<li>For a hosted Keycloak example Spilcă points to chapter 18 of the first edition. The plan (fig 15.1):
+<ul>
+<li>JWT validation (15.1);</li>
+<li>custom claims (15.2);</li>
+<li>introspection, for opaque tokens or revocation (15.3);</li>
+<li>multitenancy (15.4).</li>
+</ul>
+</li>
+</ul>
+<h2 id="15-1-configuring-jwt-validation">15.1 Configuring JWT validation</h2>
+<ul>
+<li>A resource server must do two things with a JWT:
+<ul>
+<li><strong>prove it is authentic</strong>, issued by the expected authorization server;</li>
+<li><strong>read its data</strong> for authorization rules.</li>
+</ul>
+</li>
+<li><strong>Project <code>ssia-ch15-ex1</code></strong>:
+<ul>
+<li>adds the <code>oauth2-resource-server</code>, <code>security</code> and <code>web</code> starters;</li>
+<li>exposes a <code>/demo</code> endpoint;</li>
+<li>runs on port <strong>9090</strong>, next to chapter 14's authorization server on 8080.</li>
+</ul>
+</li>
+<li>The resource server fetches the key set from the <strong><code>jwks_uri</code></strong> listed in the authorization server's <code>/.well-known/openid-configuration</code>, then verifies each token's signature with those public keys (fig 15.2).</li>
+<li>The book's annotation calls them &quot;asynchronous&quot; key pairs; it means <strong>asymmetric</strong>.</li>
+<li>The configuration in short (the URI comes from a property in the book; illustrative here):</li>
+</ul>
+<pre class="hl"><code><span class="c1">// resource server validating JWTs against the issuer's key set (illustrative)</span>
+<span class="n">http</span><span class="p">.</span><span class="na">oauth2ResourceServer</span><span class="p">(</span>
+<span class="w">    </span><span class="n">rs</span><span class="w"> </span><span class="o">-&gt;</span><span class="w"> </span><span class="n">rs</span><span class="p">.</span><span class="na">jwt</span><span class="p">(</span><span class="n">j</span><span class="w"> </span><span class="o">-&gt;</span><span class="w"> </span><span class="n">j</span><span class="p">.</span><span class="na">jwkSetUri</span><span class="p">(</span><span class="s">"http://localhost:8080/oauth2/jwks"</span><span class="p">))</span>
+<span class="p">);</span>
+<span class="n">http</span><span class="p">.</span><span class="na">authorizeHttpRequests</span><span class="p">(</span><span class="n">c</span><span class="w"> </span><span class="o">-&gt;</span><span class="w"> </span><span class="n">c</span><span class="p">.</span><span class="na">anyRequest</span><span class="p">().</span><span class="na">authenticated</span><span class="p">());</span>
+</code></pre>
+<ul>
+<li>Endpoints are <strong>not protected by default</strong>, so the authorization rule must be added too.</li>
+<li>Spring Security's reference explains that configuring only a <strong>JWK set URI</strong> checks the signature and timestamps
+<ul>
+<li>Configuring the <strong>issuer URI</strong> also validates the <code>iss</code> claim, which pins tokens to one issuer (<a href="https://docs.spring.io/spring-security/reference/servlet/oauth2/resource-server/jwt.html" target="_blank" rel="noopener noreferrer">Spring Security, OAuth 2.0 Resource Server JWT</a>).</li>
+</ul>
+</li>
+<li><strong>Test</strong>
+<ul>
+<li>by getting a token with any grant</li>
+<li>the resource server does not care how the token was obtained. The chapter repeats the authorization code steps from chapter 14 (fig 15.3), then calls <code>/demo</code> with <strong><code>Authorization: Bearer &lt;token&gt;</code></strong>.</li>
+</ul>
+</li>
+<li><strong>Bearer</strong>
+<ul>
+<li>means whoever holds the token can use it</li>
+<li>Spilcă illustrates this with <em>The Lord of the Rings</em>: the access token is a precious thing that serves whoever possesses it (fig 15.4).</li>
+</ul>
+</li>
+<li>The text again says the PKCE hash &quot;encrypts&quot; the verifier. Hashing is one-way and is not encryption (see <a href="/book-digest/spring-security-in-action/ssia-13-what-are-oauth-2-and-openid-connect/">Spring Security in Action 13: What are OAuth 2 and OpenID Connect?</a>).</li>
+</ul>
+<p><img src="/book-digest/spring-security-in-action/img/ssia-15-jwt.svg" alt="JWT validation" loading="lazy" /></p>
+<h2 id="15-2-using-customized-jwts">15.2 Using customized JWTs</h2>
+<ul>
+<li>Goal: pass a custom value, a <code>priority</code> claim, from the authorization server to the resource server and use it in authorization rules.</li>
+<li><strong>On the authorization server</strong>, an <code>OAuth2TokenCustomizer&lt;JwtEncodingContext&gt;</code> bean adds the claim. The demo hard-codes <code>&quot;HIGH&quot;</code>, where a real system would compute it.</li>
+<li>Decoding the token body, with <a href="http://jwt.io" target="_blank" rel="noopener noreferrer">jwt.io</a> or any Base64 decoder, shows <code>priority</code> alongside <code>sub</code>, <code>aud</code>, <code>scope</code>, <code>iss</code>, <code>iat</code>, <code>nbf</code> and <code>exp</code>.</li>
+<li><strong>On the resource server</strong> (project <code>ssia-ch15-ex2</code>):
+<ol>
+<li>Define an authentication class extending <strong><code>JwtAuthenticationToken</code></strong> with an extra <code>priority</code> field.</li>
+<li>Write a <strong><code>Converter&lt;Jwt, CustomAuthentication&gt;</code></strong> that reads the claim and builds that object (fig 15.5).</li>
+<li>Register it with <strong><code>.jwtAuthenticationConverter(converter)</code></strong>.</li>
+<li>Have <code>/demo</code> return the injected <code>Authentication</code>, so the response shows <code>priority: HIGH</code>.</li>
+</ol>
+</li>
+</ul>
+<pre class="hl"><code><span class="c1">// the converter idea: claims in, enriched Authentication out (illustrative)</span>
+<span class="kd">public</span><span class="w"> </span><span class="n">CustomAuthentication</span><span class="w"> </span><span class="nf">convert</span><span class="p">(</span><span class="n">Jwt</span><span class="w"> </span><span class="n">jwt</span><span class="p">)</span><span class="w"> </span><span class="p">{</span>
+<span class="w">    </span><span class="n">String</span><span class="w"> </span><span class="n">priority</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">jwt</span><span class="p">.</span><span class="na">getClaimAsString</span><span class="p">(</span><span class="s">"priority"</span><span class="p">);</span>
+<span class="w">    </span><span class="n">List</span><span class="o">&lt;</span><span class="n">GrantedAuthority</span><span class="o">&gt;</span><span class="w"> </span><span class="n">authorities</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">authoritiesFor</span><span class="p">(</span><span class="n">jwt</span><span class="p">);</span>
+<span class="w">    </span><span class="k">return</span><span class="w"> </span><span class="k">new</span><span class="w"> </span><span class="n">CustomAuthentication</span><span class="p">(</span><span class="n">jwt</span><span class="p">,</span><span class="w"> </span><span class="n">authorities</span><span class="p">,</span><span class="w"> </span><span class="n">priority</span><span class="p">);</span>
+<span class="p">}</span>
+</code></pre>
+<ul>
+<li>The converter is also <strong>where authorities are decided</strong>: from token claims if the authorization server manages them, or from a database or other system if they are business data.</li>
+<li>The book's demo gives everyone a dummy <code>read</code> authority
+<ul>
+<li>Replacing the default converter this way also <strong>drops the <code>SCOPE_</code> authorities</strong> Spring Security derives from the token's scope claim by default, so scope-based rules stop working unless the converter adds them back (same Spring reference as above).</li>
+</ul>
+</li>
+<li>With extra details in the authentication object, rules at the endpoint level (chapters 7 and 8) or the method level (chapters 11 and 12) can use them directly.</li>
+</ul>
+<p><img src="/book-digest/spring-security-in-action/img/ssia-15-claims.svg" alt="Custom claims" loading="lazy" /></p>
+<h2 id="15-3-configuring-token-validation-through-introspection">15.3 Configuring token validation through introspection</h2>
+<ul>
+<li>Use introspection for <strong>opaque tokens</strong>, or to make <strong>revocation</strong> effective (fig 15.6; section 14.4).</li>
+<li><strong>Steps</strong>:
+<ol>
+<li>Register the resource server as a <strong>client</strong> of the authorization server; it needs credentials and the client credentials grant to call <code>/oauth2/introspect</code>.</li>
+<li>Configure introspection on the resource server.</li>
+<li>Get a token.</li>
+<li>Call <code>/demo</code>.</li>
+</ol>
+</li>
+<li>The authorization server (chapter 14's opaque-token project) now holds two registrations:
+<ul>
+<li>the app client, with <code>REFERENCE</code> tokens lasting 12 hours and scope <code>CUSTOM</code>;</li>
+<li><code>resource_server</code>, for introspection.</li>
+</ul>
+</li>
+<li><strong>Project <code>ssia-ch15-ex3</code></strong>
+<ul>
+<li>keeps three values in properties: the introspection URI, the resource server's client ID and its secret</li>
+<li>They feed <code>.opaqueToken(o -&gt; o.introspectionUri(...).introspectionClientCredentials(id, secret))</code>.</li>
+</ul>
+</li>
+<li>Spilcă repeats that secrets and URLs must <strong>never be hard-coded</strong> in real apps; keep them in external configuration and protected storage.</li>
+<li>Testing: get a client credentials token, which is opaque with <code>expires_in</code> about 43199 s, then call <code>/demo</code> on 9090 with the bearer token. The response is <code>200 Demo</code>.</li>
+</ul>
+<p><img src="/book-digest/spring-security-in-action/img/ssia-15-introspect.svg" alt="Introspection" loading="lazy" /></p>
+<h2 id="15-4-implementing-multitenant-systems">15.4 Implementing multitenant systems</h2>
+<ul>
+<li>Sometimes a backend must trust <strong>several authorization servers</strong> (multitenancy) or adapt to a non-standard provider.</li>
+<li>Recall the design from chapters 5 and 6:
+<ul>
+<li>filter, then authentication manager, then authentication provider (fig 15.7)</li>
+<li>Customising resource-server authentication means <strong>choosing or replacing the manager and provider</strong>.</li>
+</ul>
+</li>
+<li>An <strong><code>AuthenticationManagerResolver&lt;HttpServletRequest&gt;</code></strong> decides, per request, which authentication manager to use (fig 15.8).</li>
+<li><strong>Several JWT issuers</strong> (project <code>ssia-ch15-ex4</code>, fig 15.9): pass <code>new JwtIssuerAuthenticationManagerResolver(&quot;http://localhost:7070&quot;, &quot;http://localhost:8080&quot;)</code> to <code>oauth2ResourceServer(j -&gt; j.authenticationManagerResolver(...))</code>.</li>
+<li>The text calls the class <code>JwtIssuerAuthenticationResolver</code> in one place; the listing has the correct <code>JwtIssuerAuthenticationManagerResolver</code>.</li>
+<li><strong>JWT and opaque together</strong> (fig 15.10), with the choice made by a request header named <code>type</code>:
+<ul>
+<li>one <code>ProviderManager(new JwtAuthenticationProvider(jwtDecoder))</code>, whose decoder is a <code>NimbusJwtDecoder</code> built from issuer A's jwks URI;</li>
+<li>one <code>ProviderManager(new OpaqueTokenAuthenticationProvider(introspector))</code>, whose introspector is a <code>SpringOpaqueTokenIntrospector</code> pointing at issuer B's introspection endpoint with client credentials;</li>
+<li>a lambda resolver returning the first manager when <code>type</code> is <code>jwt</code> and the second otherwise.</li>
+</ul>
+</li>
+<li>Listing 15.18 contains a typo in the decoder method name (<code>jwt'Decoder</code>).</li>
+<li>The header only routes the token to a validator. Each path still validates the token fully, so a client cannot skip validation by changing it.</li>
+<li>Spilcă again says URLs belong in configuration, not code. For a truly non-standard provider, write your <strong>own authentication provider</strong>.</li>
+</ul>
+<p><img src="/book-digest/spring-security-in-action/img/ssia-15-multitenant.svg" alt="Multitenancy resolver" loading="lazy" /></p>
+<h2 id="summary-points">Summary points</h2>
+<ul>
+<li><code>oauth2ResourceServer()</code> configures a resource server:
+<ul>
+<li><code>jwt()</code> with a JWK set URI for JWTs;</li>
+<li><code>opaqueToken()</code> with an introspection URI and client credentials for opaque tokens or revocation.</li>
+</ul>
+</li>
+<li>The authorization server signs with the private keys; the resource server verifies with the public keys from the key set URI.</li>
+<li>For introspection, the resource server is itself a client of the authorization server.</li>
+<li>An <code>AuthenticationManagerResolver</code> handles multitenancy and non-standard integrations.</li>
+</ul>
+<details class="callout c-note"><summary>Terms to carry forward</summary><div class="callout-body">
+<ul>
+<li><strong>Resource server / oauth2ResourceServer / Bearer token</strong>: the backend and how it accepts tokens.</li>
+<li><strong>jwt() / jwkSetUri / issuer validation</strong>: validating JWTs.</li>
+<li><strong>OAuth2TokenCustomizer / custom claim / Converter&lt;Jwt, ...&gt; / JwtAuthenticationToken</strong>: custom claims.</li>
+<li><strong>opaqueToken() / introspectionUri / introspection client credentials</strong>: validating opaque tokens.</li>
+<li><strong>AuthenticationManagerResolver / JwtIssuerAuthenticationManagerResolver</strong>: choosing a manager per request.</li>
+<li><strong>JwtAuthenticationProvider / OpaqueTokenAuthenticationProvider / NimbusJwtDecoder / SpringOpaqueTokenIntrospector</strong>: the building blocks.</li>
+</ul>
+</div></details>
+<h2 id="q-a">Q&amp;A</h2>
+<h2 id="source">Source</h2>
+<ul>
+<li>Laurențiu Spilcă, <em>Spring Security in Action</em>, 2nd ed. (Manning, 2024), chapter 15. O'Reilly: <a href="https://learning.oreilly.com/library/view/spring-security-in/9781633437975/" target="_blank" rel="noopener noreferrer">https://learning.oreilly.com/library/view/spring-security-in/9781633437975/</a></li>
+<li>Spring Security reference, OAuth 2.0 Resource Server JWT: <a href="https://docs.spring.io/spring-security/reference/servlet/oauth2/resource-server/jwt.html" target="_blank" rel="noopener noreferrer">https://docs.spring.io/spring-security/reference/servlet/oauth2/resource-server/jwt.html</a></li>
+<li>Diagrams redrawn from figures 15.2, 15.5, 15.6 and 15.8 to 15.10.</li>
+</ul>
+<h2 id="related">Related</h2>
+<ul>
+<li><a href="/book-digest/spring-security-in-action/ssia-14-implementing-an-oauth-2-authorization-server/">Spring Security in Action 14: Implementing an OAuth 2 authorization server</a></li>
+<li><a href="/book-digest/spring-security-in-action/ssia-16-implementing-an-oauth-2-client/">Spring Security in Action 16: Implementing an OAuth 2 client</a></li>
+<li><a href="/book-digest/spring-security-in-action/ssia-06-implementing-authentications/">Spring Security in Action 6: Implementing authentications</a></li>
+<li><a href="/book-digest/api-security-in-action/asia-06-self-contained-tokens-and-jwts/">API Security in Action 6: Self-contained tokens and JWTs</a></li>
+</ul>
+<nav class="pager"><a href="/book-digest/spring-security-in-action/ssia-14-implementing-an-oauth-2-authorization-server/">&larr; Spring Security in Action 14: Implementing an OAuth 2 authorization server</a><a href="/book-digest/spring-security-in-action/">Contents</a><a href="/book-digest/spring-security-in-action/ssia-16-implementing-an-oauth-2-client/">Spring Security in Action 16: Implementing an OAuth 2 client &rarr;</a></nav></main>
+<style>
+main img{cursor:zoom-in}
+#zb{position:fixed;inset:0;background:rgba(0,0,0,.92);z-index:9999;display:none;touch-action:none;overflow:hidden}
+#zb img{position:absolute;left:0;top:0;transform-origin:0 0;max-width:none;background:#fff;border-radius:6px;user-select:none;-webkit-user-drag:none;cursor:grab}
+#zx{position:fixed;top:10px;right:12px;z-index:10000;display:none;font:600 15px system-ui;color:#fff;background:rgba(255,255,255,.18);border:0;border-radius:20px;padding:8px 14px}
+</style>
+<div id="zb"></div><button id="zx" aria-label="Close">Close</button>
+<script>
+(function(){
+var zb=document.getElementById('zb'),zx=document.getElementById('zx'),im=null,s=1,x=0,y=0,mn=1,P={},d0=0,s0=1,last=0,moved=false;
+function ap(){im.style.transform='translate('+x+'px,'+y+'px) scale('+s+')';}
+function fit(){var W=zb.clientWidth,H=zb.clientHeight,w=im.naturalWidth||W,h=im.naturalHeight||H;mn=Math.min(W/w,H/h,1);im.style.width=w+'px';im.style.height=h+'px';s=mn;x=(W-w*s)/2;y=(H-h*s)/2;ap();}
+function clamp(){var W=zb.clientWidth,H=zb.clientHeight,w=im.naturalWidth*s,h=im.naturalHeight*s;x=w<=W?(W-w)/2:Math.min(0,Math.max(W-w,x));y=h<=H?(H-h)/2:Math.min(0,Math.max(H-h,y));}
+function zoomAt(cx,cy,ns){ns=Math.max(mn,Math.min(ns,mn*8));x=cx-(cx-x)*ns/s;y=cy-(cy-y)*ns/s;s=ns;clamp();ap();}
+function open(src,alt){im=new Image();im.alt=alt||'';im.draggable=false;zb.innerHTML='';zb.appendChild(im);zb.style.display='block';zx.style.display='block';document.body.style.overflow='hidden';im.onload=fit;im.src=src;if(im.complete&&im.naturalWidth)fit();}
+function close(){zb.style.display='none';zx.style.display='none';zb.innerHTML='';document.body.style.overflow='';P={};}
+document.addEventListener('click',function(e){var t=e.target;if(t.tagName==='IMG'&&t.closest('main')&&zb.style.display!=='block'){e.preventDefault();open(t.currentSrc||t.src,t.alt);}});
+zx.addEventListener('click',close);
+document.addEventListener('keydown',function(e){if(e.key==='Escape')close();});
+zb.addEventListener('wheel',function(e){e.preventDefault();zoomAt(e.clientX,e.clientY,s*(e.deltaY<0?1.15:1/1.15));},{passive:false});
+zb.addEventListener('pointerdown',function(e){zb.setPointerCapture(e.pointerId);P[e.pointerId]={x:e.clientX,y:e.clientY};moved=false;var k=Object.keys(P);if(k.length===2){var a=P[k[0]],b=P[k[1]];d0=Math.hypot(a.x-b.x,a.y-b.y);s0=s;}});
+zb.addEventListener('pointermove',function(e){if(!P[e.pointerId])return;var k=Object.keys(P),o=P[e.pointerId];if(k.length===1){x+=e.clientX-o.x;y+=e.clientY-o.y;if(Math.abs(e.clientX-o.x)+Math.abs(e.clientY-o.y)>2)moved=true;P[e.pointerId]={x:e.clientX,y:e.clientY};clamp();ap();}else if(k.length===2){P[e.pointerId]={x:e.clientX,y:e.clientY};var a=P[k[0]],b=P[k[1]];moved=true;zoomAt((a.x+b.x)/2,(a.y+b.y)/2,s0*Math.hypot(a.x-b.x,a.y-b.y)/d0);}});
+function up(e){if(!P[e.pointerId])return;var wasOne=Object.keys(P).length===1;delete P[e.pointerId];if(wasOne&&!moved){var n=Date.now();if(n-last<300){zoomAt(e.clientX,e.clientY,s>mn*1.5?mn:mn*3);last=0;}else last=n;}}
+zb.addEventListener('pointerup',up);zb.addEventListener('pointercancel',function(e){delete P[e.pointerId];});
+})();
+</script>
+<script>
+(function(){var d=document.documentElement,b=document.getElementById('th');if(!b)return;
+var mq=window.matchMedia?matchMedia('(prefers-color-scheme: dark)'):null;
+function cur(){return d.getAttribute('data-theme')||(mq&&mq.matches?'dark':'light');}
+function lab(){b.textContent=cur()==='dark'?'Light':'Dark';}
+b.addEventListener('click',function(){var n=cur()==='dark'?'light':'dark';d.setAttribute('data-theme',n);try{localStorage.setItem('theme',n);}catch(e){}lab();});
+if(mq&&mq.addEventListener)mq.addEventListener('change',lab);lab();})();
+</script>
+<script>
+(function(){
+var h=document.documentElement;
+if(!/(^|\s)k(\s|$)/.test(h.className))return;
+try{
+var main=document.querySelector('main');if(!main)return;
+var G=32,W=0,PH=0,pg=0,np=1,fs=1.25,KEY='kpg:'+location.pathname,tm=null;
+function ls(k,v){try{if(v===undefined)return localStorage.getItem(k);localStorage.setItem(k,v);}catch(e){}return null;}
+var s0=parseFloat(ls('kfs'));if(s0>0.8&&s0<2.6)fs=s0;
+var kpn=main.querySelector('#kpn'),dP=kpn?kpn.getAttribute('data-prev'):'',dN=kpn?kpn.getAttribute('data-next'):'',lP=kpn?kpn.getAttribute('data-pl'):'',lN=kpn?kpn.getAttribute('data-nl'):'';
+var kp=document.createElement('div');kp.id='kp';
+while(main.firstChild)kp.appendChild(main.firstChild);
+main.appendChild(kp);
+var f=document.createElement('div');f.id='kf';
+// One bar at the top, so the whole screen below it is for reading: the site's own links (Index, Contents) first, then the page controls
+var nav='',tl=document.querySelectorAll('.top a.btn');
+for(var t=0;t<tl.length;t++){if(tl[t].id==='kt'||tl[t].getAttribute('aria-label'))continue;nav+='<a href="'+tl[t].getAttribute('href')+'">'+(tl[t].textContent||'').replace(/^\s*\u2630\s*/,'')+'</a>';}
+f.innerHTML=nav+'<button id="kfm" type="button">A&minus;</button><button id="kfp" type="button">A+</button><button id="kpv" type="button">&lsaquo; Back</button><span id="kn">1 / 1</span><button id="knx" type="button">Next &rsaquo;</button><a href="?kindle=0">Exit</a>';
+main.parentNode.insertBefore(f,main);
+h.className+=' kp';
+var kn=document.getElementById('kn'),bp=document.getElementById('kpv'),bn=document.getElementById('knx');
+function lay(keep){
+  var fr=np>1?pg/(np-1):0;
+  document.body.style.height=window.innerHeight+'px';
+  document.body.style.fontSize=fs+'em';
+  var cs=getComputedStyle(main);
+  W=Math.floor(main.clientWidth-parseFloat(cs.paddingLeft)-parseFloat(cs.paddingRight));
+  PH=Math.floor(main.clientHeight-parseFloat(cs.paddingTop)-parseFloat(cs.paddingBottom));
+  if(W<100||PH<100)return;
+  kp.style.width=W+'px';kp.style.height=PH+'px';
+  kp.style.webkitColumnWidth=W+'px';kp.style.columnWidth=W+'px';
+  kp.style.webkitColumnGap=G+'px';kp.style.columnGap=G+'px';
+  var im=kp.getElementsByTagName('img');
+  for(var i=0;i<im.length;i++)im[i].style.maxHeight=(PH-12)+'px';
+  var r0=kp.getBoundingClientRect().left,le=kp.lastElementChild,rt=le?le.getBoundingClientRect().right-r0:0;
+  var w=Math.max(kp.scrollWidth,rt);
+  np=Math.max(1,Math.ceil((w+G-4)/(W+G)));
+  pg=keep===false?pg:Math.round(fr*(np-1));
+  pg=Math.max(0,Math.min(np-1,pg));
+}
+function show(){
+  var tx='translateX('+(-pg*(W+G))+'px)';
+  kp.style.webkitTransform=tx;kp.style.transform=tx;
+  kn.textContent=(pg+1)+' / '+np;
+  bp.disabled=pg<=0&&!dP;bn.disabled=pg>=np-1&&!dN;
+  bp.innerHTML=(pg<=0&&dP)?'&lsaquo; Previous '+lP:'&lsaquo; Back';
+  bn.innerHTML=(pg>=np-1&&dN)?'Next '+lN+' &rsaquo;':'Next &rsaquo;';
+  main.scrollLeft=0;main.scrollTop=0;window.scrollTo(0,0);
+  ls(KEY,np>1?String(pg/(np-1)):'0');
+}
+function go(n){pg=Math.max(0,Math.min(np-1,n));show();}
+// At the last page Next goes on to the next chapter (or the next book); at the first page Back goes to the end of the previous one
+function leave(href,toEnd){try{var u=document.createElement('a');u.href=href;ls('kpg:'+u.pathname,toEnd?'1':'0');}catch(e){}location.href=href;}
+function nextP(){if(pg<np-1)go(pg+1);else if(dN)leave(dN,false);}
+function prevP(){if(pg>0)go(pg-1);else if(dP)leave(dP,true);}
+function sched(){clearTimeout(tm);tm=setTimeout(function(){lay(true);show();},60);}
+function toId(id){
+  var el=id&&document.getElementById(id);if(!el)return false;
+  var d=el.getBoundingClientRect().left-kp.getBoundingClientRect().left;
+  go(Math.floor((d+2)/(W+G)));return true;
+}
+function closest(n,sel){
+  var m=Element.prototype.matches||Element.prototype.webkitMatchesSelector||Element.prototype.msMatchesSelector;
+  while(n&&n.nodeType===1){if(m.call(n,sel))return n;n=n.parentNode;}
+  return null;
+}
+lay(false);
+var hid=location.hash?decodeURIComponent(location.hash.slice(1)):'';
+if(!(hid&&toId(hid))){
+  var sv=parseFloat(ls(KEY));
+  if(sv>=0&&sv<=1)pg=Math.round(sv*(np-1));
+  show();
+}
+document.addEventListener('click',function(e){
+  var n=e.target,a=closest(n,'a[href^="#"]');
+  if(a&&closest(a,'#kp')){e.preventDefault();toId(decodeURIComponent(a.getAttribute('href').slice(1)));return;}
+  if(closest(n,'a,button,summary,input,#kf,#zb,#zx,.top')||n.tagName==='IMG')return;
+  if(e.clientX/window.innerWidth<0.3)prevP();else nextP();
+});
+bp.addEventListener('click',prevP);
+bn.addEventListener('click',nextP);
+document.getElementById('kfm').addEventListener('click',function(){fs=Math.max(0.9,Math.round((fs-0.1)*10)/10);ls('kfs',String(fs));lay(true);show();});
+document.getElementById('kfp').addEventListener('click',function(){fs=Math.min(2.4,Math.round((fs+0.1)*10)/10);ls('kfs',String(fs));lay(true);show();});
+document.addEventListener('keydown',function(e){
+  var k=e.key;
+  if(k==='ArrowRight'||k==='PageDown'||k===' ')nextP();
+  else if(k==='ArrowLeft'||k==='PageUp')prevP();
+});
+main.addEventListener('scroll',function(){main.scrollLeft=0;main.scrollTop=0;});
+window.addEventListener('resize',sched);window.addEventListener('orientationchange',sched);window.addEventListener('load',sched);
+document.addEventListener('toggle',sched,true);
+kp.addEventListener('load',function(e){if(e.target&&e.target.tagName==='IMG')sched();},true);
+}catch(err){h.className=h.className.replace(/(^|\s)kp(\s|$)/,' ');}
+})();
+</script></body></html>

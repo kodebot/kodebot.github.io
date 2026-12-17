@@ -1,0 +1,588 @@
+<!doctype html>
+<html lang="en-GB"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex,nofollow,noarchive,nosnippet">
+<meta name="referrer" content="no-referrer">
+<title>Spring Security in Action 6: Implementing authentications</title>
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/book-digest/style.css">
+<script>
+(function(){var d=document.documentElement,q=location.search,m=null;
+try{var th=localStorage.getItem('theme');if(th=='dark'||th=='light')d.setAttribute('data-theme',th);}catch(e){}
+try{if(/[?&]kindle=1/.test(q)){localStorage.setItem('kmode','1');document.cookie='kmode=1;path=/book-digest;max-age=31536000';}
+else if(/[?&]kindle=0/.test(q)){localStorage.setItem('kmode','0');document.cookie='kmode=0;path=/book-digest;max-age=31536000';}}catch(e){}
+try{m=localStorage.getItem('kmode');}catch(e){}
+if(m===null){var c=document.cookie.match(/(?:^|; )kmode=(\d)/);if(c)m=c[1];}
+if(/[?&]kindle=1/.test(q))m='1';else if(/[?&]kindle=0/.test(q))m='0';
+if(m==='1'||(m!=='0'&&/Kindle|Silk|KF[A-Z]{2,}|Kobo/i.test(navigator.userAgent))){d.className+=' k';d.setAttribute('data-theme','light');}})();
+</script></head><body>
+<div class="top"><a class="btn" href="/book-digest/">&#9776; Index</a><a class="btn" href="/book-digest/spring-security-in-action/">Contents</a><span class="ttl">Spring Security In Action</span><span class="sp"></span><a class="btn" href="/book-digest/spring-security-in-action/ssia-05-a-web-apps-security-begins-with-filters/" aria-label="Previous">&lsaquo; Prev</a><a class="btn" href="/book-digest/spring-security-in-action/ssia-07-configuring-endpoint-level-authorization-restricting-access/" aria-label="Next">Next &rsaquo;</a><button class="btn" id="th" type="button" title="Switch between light and dark theme">Dark</button><a class="btn" id="kt" href="?kindle=1" title="Page-turning view for e-readers">Kindle</a></div>
+<main>
+<div id="kpn" hidden data-prev="/book-digest/spring-security-in-action/ssia-05-a-web-apps-security-begins-with-filters/" data-pl="chapter" data-next="/book-digest/spring-security-in-action/ssia-07-configuring-endpoint-level-authorization-restricting-access/" data-nl="chapter"></div><h1 id="spring-security-in-action-6-implementing-authentications">Spring Security in Action 6: Implementing authentications</h1>
+<p>Source: Laurențiu Spilcă, <em>Spring Security in Action</em>, 2nd ed. (Manning, 2024), chapter 6. Previous: <a href="/book-digest/spring-security-in-action/ssia-05-a-web-apps-security-begins-with-filters/">Spring Security in Action 5: A web app's security begins with filters</a>. Next: <a href="/book-digest/spring-security-in-action/ssia-07-configuring-endpoint-level-authorization-restricting-access/">Spring Security in Action 7: Configuring endpoint-level authorization: Restricting access</a>.</p>
+<div class="callout c-abstract"><div class="callout-title">Takeaways</div><div class="callout-body">
+<ul>
+<li>The <strong>AuthenticationManager</strong> asks <strong>AuthenticationProviders</strong>, which handle <code>Authentication</code> objects (a Spring extension of Java's <code>Principal</code>). A provider can respond in three ways:
+<ul>
+<li>return a <strong>fully authenticated</strong> object;</li>
+<li><strong>throw</strong> an <code>AuthenticationException</code> (401);</li>
+<li>return <strong>null</strong> for a request it cannot judge.</li>
+</ul>
+</li>
+<li><code>supports()</code> filters by <strong>type</strong>; <code>authenticate()</code> can still decline by <strong>details</strong>. A custom provider should still delegate to <code>UserDetailsService</code> and <code>PasswordEncoder</code>.</li>
+<li>After success, the <strong>SecurityContext</strong> holds the <code>Authentication</code> for the rest of the request. <code>SecurityContextHolder</code> manages it as <strong>thread-local</strong> (default), <strong>inheritable thread-local</strong> (copied to <code>@Async</code> threads) or <strong>global</strong>.</li>
+<li>For threads you create yourself, <strong>decorate</strong> the task or the pool (<code>DelegatingSecurityContextCallable</code>, <code>...ExecutorService</code> and similar) to copy the context.</li>
+<li>HTTP Basic can be customised (realm name, <strong>AuthenticationEntryPoint</strong>). <strong><code>formLogin()</code></strong> gives a login form, a log-out page and success or failure handlers, backed by a server-side session that suits <strong>small</strong> apps.</li>
+</ul>
+</div></div>
+<h2 id="introduction">Introduction</h2>
+<ul>
+<li>The provider decides whether to authenticate a request, and the <strong>AuthenticationManager</strong>, which receives the request from the filter layer, delegates to it. There are two outcomes:
+<ul>
+<li><strong>Not authenticated</strong>: the app rejects the request without reaching authorization, usually with <strong>401 Unauthorized</strong>.</li>
+<li><strong>Authenticated</strong>: the requester's details are stored in the <strong>SecurityContext</strong> for authorization to use.</li>
+</ul>
+</li>
+</ul>
+<h2 id="6-1-understanding-the-authenticationprovider">6.1 Understanding the AuthenticationProvider</h2>
+<ul>
+<li>Real apps need more than username and password (fig 6.2): a code by <strong>SMS</strong> or an app, a <strong>key stored in a file</strong>, a <strong>fingerprint</strong>
+<ul>
+<li>A framework cannot ship them all, so <code>AuthenticationProvider</code> lets you write any of them.</li>
+</ul>
+</li>
+</ul>
+<h3 id="6-1-1-representing-the-request-during-authentication">6.1.1 Representing the request during authentication</h3>
+<ul>
+<li>
+<p><strong><code>Authentication</code></strong></p>
+<ul>
+<li>represents the authentication request and holds the details of the requester, the <strong>principal</strong></li>
+<li>It <strong>extends <code>java.security.Principal</code></strong>, which Spilcă calls a plus for compatibility and for migrating apps to Spring Security (fig 6.3).</li>
+</ul>
+</li>
+<li>
+<p>Besides <code>getName()</code> from <code>Principal</code>, the interface (listing 6.1) declares <code>getAuthorities()</code>, <code>getCredentials()</code>, <code>getDetails()</code>, <code>getPrincipal()</code>, <code>isAuthenticated()</code> and <code>setAuthenticated(boolean)</code>.</p>
+</li>
+<li>
+<p>For now the key methods are:</p>
+<ul>
+<li><code>isAuthenticated()</code>: <code>true</code> once authentication has finished, <code>false</code> while it is in progress;</li>
+<li><code>getCredentials()</code>: the password or other secret;</li>
+<li><code>getAuthorities()</code>: the granted authorities.</li>
+</ul>
+</li>
+</ul>
+<h3 id="6-1-2-implementing-custom-authentication-logic">6.1.2 Implementing custom authentication logic</h3>
+<ul>
+<li>
+<p><code>AuthenticationProvider</code> (listing 6.2) has two methods: <code>authenticate(Authentication)</code> and <code>supports(Class&lt;?&gt; authentication)</code>.</p>
+</li>
+<li>
+<p>The default provider finds users through a <code>UserDetailsService</code> and checks passwords with a <code>PasswordEncoder</code>. <code>authenticate()</code> must follow three rules:</p>
+<ul>
+<li><strong>throw <code>AuthenticationException</code></strong> when authentication fails;</li>
+<li><strong>return <code>null</code></strong> for an <code>Authentication</code> it does not support, so several types can coexist, separated at the filter level;</li>
+<li><strong>return a fully authenticated</strong>
+<ul>
+<li>object (<code>isAuthenticated()</code> true) with the entity's details</li>
+<li>Usually <strong>remove sensitive data</strong> such as the password, which is no longer needed and could leak.</li>
+</ul>
+</li>
+</ul>
+</li>
+<li>
+<p><code>supports()</code> returns <code>true</code> for the <code>Authentication</code> <strong>types</strong> a provider handles</p>
+<ul>
+<li><code>authenticate()</code> may still return <code>null</code>, so a provider can decline based on a request's <strong>details</strong>, not only its type.</li>
+</ul>
+</li>
+</ul>
+<p><img src="/book-digest/spring-security-in-action/img/ssia-06-providers.svg" alt="Manager and providers" loading="lazy" /></p>
+<ul>
+<li>Spilcă's analogy is a lock that opens with a <strong>card</strong> or a <strong>physical key</strong>:
+<ul>
+<li>The lock is the <strong>manager</strong>, and it asks two providers.</li>
+<li>Shown a card, the key provider says it does not know this kind of authentication (<code>supports()</code> is false), while the card provider checks the card.</li>
+<li>If the lock knows several card types, a provider might say &quot;I understand this as being a card
+<ul>
+<li>But it isn't the type of card I can validate!&quot; That is <code>supports()</code> true but <code>authenticate()</code> null.</li>
+</ul>
+</li>
+</ul>
+</li>
+<li>If no provider recognises the request, or one rejects it, the result is an <code>AuthenticationException</code>, which becomes a <strong>401</strong> in a web app (fig 6.5).</li>
+</ul>
+<h3 id="6-1-3-applying-custom-authentication-logic">6.1.3 Applying custom authentication logic</h3>
+<ul>
+<li>The steps for <code>ssia-ch6-ex1</code>:
+<ol>
+<li>Declare a class implementing <code>AuthenticationProvider</code>.</li>
+<li>Decide which <code>Authentication</code> types it supports.</li>
+<li>Implement <code>supports()</code>.</li>
+<li>Implement <code>authenticate()</code>.</li>
+<li>Register the provider with Spring Security.</li>
+</ol>
+</li>
+<li>Unless you customise the filters, the type arriving is <strong><code>UsernamePasswordAuthenticationToken</code></strong>, the standard username-and-password request.</li>
+</ul>
+<p><img src="/book-digest/spring-security-in-action/img/ssia-06-custom-provider.svg" alt="Custom provider logic" loading="lazy" /></p>
+<ul>
+<li>
+<p>The book's <code>CustomAuthenticationProvider</code> (listings 6.3 and 6.4) works in four steps:</p>
+<ol>
+<li>It loads the user with the injected <code>UserDetailsService</code>.</li>
+<li>It checks the password with <code>PasswordEncoder.matches()</code>.</li>
+<li>On success it returns a <code>UsernamePasswordAuthenticationToken</code> carrying the user's authorities.</li>
+<li>Its <code>supports()</code> accepts <code>UsernamePasswordAuthenticationToken</code>.</li>
+</ol>
+</li>
+<li>
+<p>An unknown user makes <code>loadUserByUsername()</code> throw, and a wrong password throws <strong><code>BadCredentialsException</code></strong> (a subclass of <code>AuthenticationException</code>); both end as <strong>401</strong>.</p>
+</li>
+<li>
+<p>The listing puts the raw <code>password</code> back into the returned token, although the rules for <code>authenticate()</code> say to remove sensitive data</p>
+<ul>
+<li>Passing <code>null</code> as the credentials would follow that rule.</li>
+</ul>
+</li>
+<li>
+<p>Registration (listing 6.5) uses <code>http.authenticationProvider(authenticationProvider)</code> with <code>httpBasic</code> and <code>anyRequest().authenticated()</code></p>
+<ul>
+<li>The field is typed as the <strong>interface</strong>, and Spring injects the only implementation in the context.</li>
+</ul>
+</li>
+<li>
+<p>From the sidebar &quot;How to fail in application design&quot; (Spilcă's consulting story):</p>
+<ul>
+<li>A company's early Spring component used <strong>only the filter chain</strong> and reimplemented Spring Security features as custom code
+<ul>
+<li>Customisation grew harder, and a lead developer blamed the framework.</li>
+</ul>
+</li>
+<li>Spilcă estimated they used about 10% of what Spring Security offers. After a two-day workshop, they rewrote much of the custom code to use the framework properly.</li>
+</ul>
+</li>
+<li>
+<p>His lessons from it:</p>
+<ul>
+<li>Analyse your own app before blaming a widely used framework.</li>
+<li>Learn at least the basics of a framework before using it.</li>
+<li>Be wary of web articles that show quick workarounds instead of sound design.</li>
+<li>Use several sources, and write a proof of concept when unsure.</li>
+<li>If you keep writing custom security code instead of using the framework, ask why.</li>
+<li>Framework features are tested and built on abstractions; your own code is more likely to contain vulnerabilities.</li>
+</ul>
+</li>
+</ul>
+<h2 id="6-2-using-the-securitycontext">6.2 Using the SecurityContext</h2>
+<ul>
+<li>
+<p>After successful authentication, the <code>Authentication</code> is kept for the rest of the request in the <strong>security context</strong>, where a controller can read it (fig 6.7).</p>
+</li>
+<li>
+<p><code>SecurityContext</code> (listing 6.6) has two methods: <code>getAuthentication()</code> and <code>setAuthentication(Authentication)</code>.</p>
+</li>
+<li>
+<p><strong><code>SecurityContextHolder</code></strong></p>
+<ul>
+<li>manages the context with one of three strategies, in the diagram below</li>
+<li>Threads Spring does not know about need <strong>explicit copying</strong>, covered in 6.2.4 and 6.2.5.</li>
+</ul>
+</li>
+</ul>
+<p><img src="/book-digest/spring-security-in-action/img/ssia-06-strategies.svg" alt="Holder strategies" loading="lazy" /></p>
+<h3 id="6-2-1-using-a-holding-strategy-for-the-security-context">6.2.1 Using a holding strategy for the security context</h3>
+<ul>
+<li>
+<p><strong><code>MODE_THREADLOCAL</code></strong></p>
+<ul>
+<li>is the <strong>default</strong>. It uses the JDK's <code>ThreadLocal</code>, so each thread sees only its own slot</li>
+<li>in a thread-per-request servlet app, each request sees only its own context (fig 6.8).</li>
+</ul>
+</li>
+<li>
+<p>A <strong>new thread</strong>, such as one running an async method, gets an <strong>empty</strong> context. This model applies to servlet apps, not reactive ones (chapter 17).</p>
+</li>
+<li>
+<p>A controller can read the user with <code>SecurityContextHolder.getContext().getAuthentication()</code> (listing 6.7) or declare an <code>Authentication</code> parameter (listing 6.8).</p>
+</li>
+<li>
+<p>Spring can <strong>inject <code>Authentication</code></strong> as a method parameter, which Spilcă considers better than calling the holder</p>
+<ul>
+<li>The book maps both examples to <code>/hello</code></li>
+<li><code>curl -u user:&lt;password&gt;</code> returns <code>Hello, user!</code>.</li>
+</ul>
+</li>
+</ul>
+<h3 id="6-2-2-using-a-holding-strategy-for-asynchronous-calls">6.2.2 Using a holding strategy for asynchronous calls</h3>
+<ul>
+<li>
+<p>An <strong><code>@Async</code></strong> endpoint (listing 6.9, <code>/bye</code>) runs on another thread, so <code>getAuthentication()</code> returns null and <code>.getName()</code> throws a <strong>NullPointerException</strong>. The book calls the null object the &quot;Authorization object&quot;</p>
+<ul>
+<li>it is the <code>Authentication</code>.</li>
+</ul>
+</li>
+<li>
+<p><code>@EnableAsync</code> goes on a <code>@Configuration</code> class. Spilcă never uses the main class as configuration in real apps, to keep responsibilities apart.</p>
+</li>
+<li>
+<p>The fix is <strong><code>MODE_INHERITABLETHREADLOCAL</code></strong>, which copies the context to the new thread (fig 6.9)</p>
+<ul>
+<li>Set it with <code>SecurityContextHolder.setStrategyName(...)</code> or the <code>spring.security.strategy</code> system property:</li>
+</ul>
+</li>
+<li>
+<p>Listing 6.10 sets the strategy in an <code>InitializingBean</code> bean that calls <code>SecurityContextHolder.setStrategyName(SecurityContextHolder.MODE_INHERITABLETHREADLOCAL)</code>.</p>
+</li>
+<li>
+<p>This works <strong>only for threads the framework creates</strong>, such as <code>@Async</code>. Threads your own code creates still get nothing.</p>
+</li>
+</ul>
+<h3 id="6-2-3-using-a-holding-strategy-for-standalone-applications">6.2.3 Using a holding strategy for standalone applications</h3>
+<ul>
+<li><strong><code>MODE_GLOBAL</code></strong> shares one context across all threads (fig 6.10). It suits a <strong>standalone</strong> app, not a web server, where requests should stay separate.</li>
+<li>The <code>SecurityContext</code> is <strong>not thread-safe</strong>, so with this mode you must handle concurrent access and race conditions yourself.</li>
+</ul>
+<h3 id="6-2-4-forwarding-the-security-context-with-delegatingsecuritycontextrunnable">6.2.4 Forwarding the security context with DelegatingSecurityContextRunnable</h3>
+<p><img src="/book-digest/spring-security-in-action/img/ssia-06-decorators.svg" alt="Decorators" loading="lazy" /></p>
+<ul>
+<li>
+<p>No holder strategy covers <strong>self-managed threads</strong>. Decorate the task instead:</p>
+<ul>
+<li><strong><code>DelegatingSecurityContextRunnable</code></strong> for tasks with no result;</li>
+<li><strong><code>DelegatingSecurityContextCallable&lt;T&gt;</code></strong> for tasks that return a value.</li>
+</ul>
+</li>
+<li>
+<p>Both copy the current context into the thread that runs the task (fig 6.11). The book writes one mode as &quot;MODE_INHERITEDTHREADLOCAL&quot;; the constant is <code>MODE_INHERITABLETHREADLOCAL</code>.</p>
+</li>
+<li>
+<p>Listing 6.13 wraps a <code>Callable</code> in <code>DelegatingSecurityContextCallable</code> before submitting it to an <code>ExecutorService</code>.</p>
+</li>
+<li>
+<p>Without the decorator the task throws a NullPointerException. With it, the endpoint returns <code>Ciao, user!</code>.</p>
+</li>
+</ul>
+<h3 id="6-2-5-forwarding-the-security-context-with-delegatingsecuritycontextexecutorservice">6.2.5 Forwarding the security context with DelegatingSecurityContextExecutorService</h3>
+<ul>
+<li>
+<p>Alternatively, decorate the <strong>thread pool</strong>, so plain tasks get the context (fig 6.12):</p>
+</li>
+<li>
+<p>Listing 6.14 wraps the pool itself in <code>DelegatingSecurityContextExecutorService</code>, so tasks submitted to it carry the context.</p>
+</li>
+</ul>
+<table>
+<thead>
+<tr>
+<th>Class (table 6.1)</th>
+<th>Decorates</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>DelegatingSecurityContextExecutor</code></td>
+<td><code>Executor</code>, the most abstract pool contract, so the pool implementation stays swappable</td>
+</tr>
+<tr>
+<td><code>DelegatingSecurityContextExecutorService</code></td>
+<td><code>ExecutorService</code></td>
+</tr>
+<tr>
+<td><code>DelegatingSecurityContextScheduledExecutorService</code></td>
+<td><code>ScheduledExecutorService</code>, for scheduled tasks</td>
+</tr>
+<tr>
+<td><code>DelegatingSecurityContextRunnable</code></td>
+<td>A <code>Runnable</code> task, no result</td>
+</tr>
+<tr>
+<td><code>DelegatingSecurityContextCallable</code></td>
+<td>A <code>Callable</code> task that returns a result</td>
+</tr>
+</tbody>
+</table>
+<h2 id="6-3-understanding-http-basic-and-form-based-login-authentications">6.3 Understanding HTTP Basic and form-based login authentications</h2>
+<ul>
+<li>HTTP Basic is simple: good for examples and proofs of concept, but not for every real case. This section customises it and introduces <strong>form login</strong>.</li>
+</ul>
+<h3 id="6-3-1-using-and-configuring-http-basic">6.3.1 Using and configuring HTTP Basic</h3>
+<ul>
+<li>
+<p><code>httpBasic()</code> takes a <code>Customizer&lt;HttpBasicConfigurer&lt;HttpSecurity&gt;&gt;</code></p>
+<ul>
+<li>It can set the <strong>realm</strong>, a protection space that uses one authentication method (RFC 2617, <a href="https://tools.ietf.org/html/rfc2617" target="_blank" rel="noopener noreferrer">https://tools.ietf.org/html/rfc2617</a>), and an <strong>entry point</strong> for failures.</li>
+</ul>
+</li>
+<li>
+<p>Listing 6.16 calls <code>httpBasic(c -&gt; c.realmName(&quot;OTHER&quot;))</code>; the same customizer can set <code>authenticationEntryPoint(...)</code>.</p>
+</li>
+<li>
+<p><code>curl -v</code> shows <code>WWW-Authenticate: Basic realm=&quot;OTHER&quot;</code>, but <strong>only on a 401</strong>, never on a 200.</p>
+</li>
+<li>
+<p>Customise the <strong>failure response</strong> when clients expect specific headers or a specific body, or to make sure the body leaks nothing sensitive</p>
+<ul>
+<li>The book notes that exposing sensitive data is among the most common mistakes and part of the OWASP Top 10 (<a href="https://owasp.org/www-project-top-ten/" target="_blank" rel="noopener noreferrer">https://owasp.org/www-project-top-ten/</a>).</li>
+</ul>
+</li>
+<li>
+<p><code>CustomEntryPoint</code> (listing 6.17) implements <code>AuthenticationEntryPoint</code>. Its <code>commence()</code> adds a custom <code>message</code> header and sets status <strong>401</strong></p>
+<ul>
+<li>it is plugged in with <code>c.authenticationEntryPoint(new CustomEntryPoint())</code>.</li>
+</ul>
+</li>
+<li>
+<p>A failing call now returns <code>401</code> with the custom <code>message</code> header (the book's value is a well-known film line), plus a <code>JSESSIONID</code> cookie.</p>
+</li>
+<li>
+<p>Listing 6.18 repeats the configuration with the older chained <code>http.authorizeHttpRequests().anyRequest().authenticated()</code> style that chapter 2 says has been left behind.</p>
+</li>
+<li>
+<p>The <code>AuthenticationEntryPoint</code> name is &quot;a little bit ambiguous&quot;, since it runs on failure</p>
+<ul>
+<li>The book says the component that uses it is the &quot;ExceptionTranslationManager&quot;, which handles <code>AccessDeniedException</code> and <code>AuthenticationException</code> from the chain and bridges Java exceptions to HTTP responses</li>
+<li>Spring Security's class with that role is <strong><code>ExceptionTranslationFilter</code></strong>.</li>
+</ul>
+</li>
+</ul>
+<h3 id="6-3-2-implementing-authentication-with-form-based-login">6.3.2 Implementing authentication with form-based login</h3>
+<ul>
+<li><strong>Form login</strong>
+<ul>
+<li>gives users a login form, page browsing once logged in, and log-out (fig 6.13)</li>
+<li>Spilcă ties it to <strong>small</strong> web apps because it keeps the security context in a <strong>server-side session</strong>, which is undesirable when you need horizontal scaling</li>
+<li>He defers that to the OAuth 2 chapters; the book says chapters 12 to 15, but OAuth 2 is part 4, chapters 13 to 16.</li>
+</ul>
+</li>
+</ul>
+<p><img src="/book-digest/spring-security-in-action/img/ssia-06-form-login.svg" alt="Form login flow" loading="lazy" /></p>
+<ul>
+<li>
+<p>Listing 6.19 calls <code>http.formLogin(Customizer.withDefaults())</code> with <code>anyRequest().authenticated()</code>.</p>
+</li>
+<li>
+<p>This alone gives a <strong>default login page</strong> (fig 6.14) and a <strong>log-out page</strong> at <code>/logout</code> (fig 6.16). The default <code>user</code> account with its printed UUID password works.</p>
+</li>
+<li>
+<p>With no other page defined, a successful login lands on a default <strong>error page</strong>.</p>
+</li>
+<li>
+<p>For a home page, follow the <strong>Spring MVC</strong> flow (fig 6.15): the dispatcher finds the controller action for the path, the action runs, and the view is rendered</p>
+<ul>
+<li>Put <code>home.html</code> (for example <code>&lt;h1&gt;Welcome&lt;/h1&gt;</code>) in <code>resources/static</code>:</li>
+</ul>
+</li>
+<li>
+<p>Listing 6.20 is a <code>@Controller</code> whose <code>/home</code> action returns <code>home.html</code>.</p>
+</li>
+<li>
+<p>Use <code>@Controller</code>, not <code>@RestController</code>, so Spring renders the named view instead of writing the string as the body.</p>
+</li>
+<li>
+<p>Unauthenticated users are sent to the login page, then back to the path they first asked for; a missing path shows the error page.</p>
+</li>
+<li>
+<p><code>formLogin()</code> exposes a <code>FormLoginConfigurer&lt;HttpSecurity&gt;</code>. For example, <code>defaultSuccessUrl(&quot;/home&quot;, true)</code> always lands on <code>/home</code> (listing 6.21).</p>
+</li>
+<li>
+<p>For finer control, use <strong><code>AuthenticationSuccessHandler</code></strong> and <strong><code>AuthenticationFailureHandler</code></strong>:</p>
+</li>
+<li>
+<p><code>CustomAuthenticationSuccessHandler</code> (listing 6.22) looks for the <code>read</code> authority in the authenticated user. It redirects to <code>/home</code> if found and to <code>/error</code> otherwise.</p>
+</li>
+<li>
+<p>Reasons to customise failures:</p>
+<ul>
+<li>a client expects a different status or a body, often a <strong>request identifier</strong> used to trace the request across systems;</li>
+<li>you want to <strong>sanitise</strong> the response so nothing sensitive leaks;</li>
+<li>you want to <strong>log</strong> the event for investigation.</li>
+</ul>
+</li>
+<li>
+<p><code>onAuthenticationFailure()</code> receives the request, the response and the <strong><code>AuthenticationException</code></strong></p>
+<ul>
+<li>the book's text says the &quot;Authentication object&quot;, but the signature shows the exception.</li>
+</ul>
+</li>
+<li>
+<p><code>CustomAuthenticationFailureHandler</code> (listing 6.23) adds a <code>failed</code> header (with a timestamp) to the response.</p>
+</li>
+<li>
+<p>The configuration (listings 6.24 and 6.25) passes both handlers to <code>formLogin(c -&gt; c.successHandler(...).failureHandler(...))</code> and keeps <code>httpBasic()</code> and <code>anyRequest().authenticated()</code>.</p>
+</li>
+<li>
+<p>Listing 6.24 defines two in-memory users built with <strong><code>User.withDefaultPasswordEncoder()</code></strong>: <code>john</code> (authority <code>read</code>) and <code>bill</code> (authority <code>write</code>)</p>
+<ul>
+<li>That builder is marked deprecated in Spring Security and meant for demos only (unverified).</li>
+</ul>
+</li>
+<li>
+<p>With <strong>only</strong> form login, HTTP Basic credentials on <code>/home</code> get <strong>302 Found</strong>, a redirect to the form</p>
+<ul>
+<li>Adding <code>httpBasic()</code> (listing 6.25) enables both, so <code>curl -u user:&lt;password&gt; http://localhost:8080/home</code> returns <code>&lt;h1&gt;Welcome&lt;/h1&gt;</code>.</li>
+</ul>
+</li>
+</ul>
+<h2 id="summary-points">Summary points</h2>
+<ul>
+<li><code>AuthenticationProvider</code> holds custom authentication logic. Keep responsibilities decoupled by delegating users to <code>UserDetailsService</code> and passwords to <code>PasswordEncoder</code>.</li>
+<li>The <code>SecurityContext</code> keeps the authenticated entity's details. The three holder modes behave differently across threads, and the inheritable mode reaches only threads Spring manages.</li>
+<li>For threads your own code creates, the ones the framework does <strong>not</strong> know about (the book's summary says &quot;is now aware&quot;), use <code>DelegatingSecurityContextRunnable</code>, <code>...Callable</code> or <code>...Executor</code>.</li>
+<li><code>formLogin()</code> auto-configures login and log-out, is highly customisable, and can be combined with HTTP Basic. Spilcă recommends it for small web apps.</li>
+</ul>
+<details class="callout c-note"><summary>Terms to carry forward</summary><div class="callout-body">
+<ul>
+<li><strong>Authentication / Principal / principal</strong>: the request being authenticated.</li>
+<li><strong>AuthenticationProvider / supports / authenticate / BadCredentialsException</strong>: authentication logic.</li>
+<li><strong>SecurityContext / SecurityContextHolder / MODE_THREADLOCAL / MODE_INHERITABLETHREADLOCAL / MODE_GLOBAL</strong>: holding the result.</li>
+<li><strong>DelegatingSecurityContextCallable / Runnable / ExecutorService / Executor / ScheduledExecutorService</strong>: context across threads.</li>
+<li><strong>Realm / WWW-Authenticate / AuthenticationEntryPoint / ExceptionTranslationFilter</strong>: HTTP Basic failures.</li>
+<li><strong>formLogin / defaultSuccessUrl / AuthenticationSuccessHandler / AuthenticationFailureHandler</strong>: form-based login.</li>
+</ul>
+</div></details>
+<h2 id="q-a">Q&amp;A</h2>
+<h2 id="source">Source</h2>
+<ul>
+<li>Laurențiu Spilcă, <em>Spring Security in Action</em>, 2nd ed. (Manning, 2024), chapter 6. O'Reilly: <a href="https://learning.oreilly.com/library/view/spring-security-in/9781633437975/" target="_blank" rel="noopener noreferrer">https://learning.oreilly.com/library/view/spring-security-in/9781633437975/</a></li>
+<li>RFC 2617: <a href="https://tools.ietf.org/html/rfc2617" target="_blank" rel="noopener noreferrer">https://tools.ietf.org/html/rfc2617</a> ; OWASP Top Ten: <a href="https://owasp.org/www-project-top-ten/" target="_blank" rel="noopener noreferrer">https://owasp.org/www-project-top-ten/</a></li>
+<li>Diagrams redrawn from figures 6.4 to 6.6, 6.8 to 6.13.</li>
+</ul>
+<h2 id="related">Related</h2>
+<ul>
+<li><a href="/book-digest/spring-security-in-action/ssia-02-hello-spring-security/">Spring Security in Action 2: Hello, Spring Security</a></li>
+<li><a href="/book-digest/spring-security-in-action/ssia-05-a-web-apps-security-begins-with-filters/">Spring Security in Action 5: A web app's security begins with filters</a></li>
+<li><a href="/book-digest/spring-security-in-action/ssia-07-configuring-endpoint-level-authorization-restricting-access/">Spring Security in Action 7: Configuring endpoint-level authorization: Restricting access</a></li>
+<li><a href="/book-digest/api-security-in-action/asia-04-session-cookie-authentication/">API Security in Action 4: Session cookie authentication</a></li>
+</ul>
+<nav class="pager"><a href="/book-digest/spring-security-in-action/ssia-05-a-web-apps-security-begins-with-filters/">&larr; Spring Security in Action 5: A web app&#x27;s security begins with filters</a><a href="/book-digest/spring-security-in-action/">Contents</a><a href="/book-digest/spring-security-in-action/ssia-07-configuring-endpoint-level-authorization-restricting-access/">Spring Security in Action 7: Configuring endpoint-level authorization: Restricting access &rarr;</a></nav></main>
+<style>
+main img{cursor:zoom-in}
+#zb{position:fixed;inset:0;background:rgba(0,0,0,.92);z-index:9999;display:none;touch-action:none;overflow:hidden}
+#zb img{position:absolute;left:0;top:0;transform-origin:0 0;max-width:none;background:#fff;border-radius:6px;user-select:none;-webkit-user-drag:none;cursor:grab}
+#zx{position:fixed;top:10px;right:12px;z-index:10000;display:none;font:600 15px system-ui;color:#fff;background:rgba(255,255,255,.18);border:0;border-radius:20px;padding:8px 14px}
+</style>
+<div id="zb"></div><button id="zx" aria-label="Close">Close</button>
+<script>
+(function(){
+var zb=document.getElementById('zb'),zx=document.getElementById('zx'),im=null,s=1,x=0,y=0,mn=1,P={},d0=0,s0=1,last=0,moved=false;
+function ap(){im.style.transform='translate('+x+'px,'+y+'px) scale('+s+')';}
+function fit(){var W=zb.clientWidth,H=zb.clientHeight,w=im.naturalWidth||W,h=im.naturalHeight||H;mn=Math.min(W/w,H/h,1);im.style.width=w+'px';im.style.height=h+'px';s=mn;x=(W-w*s)/2;y=(H-h*s)/2;ap();}
+function clamp(){var W=zb.clientWidth,H=zb.clientHeight,w=im.naturalWidth*s,h=im.naturalHeight*s;x=w<=W?(W-w)/2:Math.min(0,Math.max(W-w,x));y=h<=H?(H-h)/2:Math.min(0,Math.max(H-h,y));}
+function zoomAt(cx,cy,ns){ns=Math.max(mn,Math.min(ns,mn*8));x=cx-(cx-x)*ns/s;y=cy-(cy-y)*ns/s;s=ns;clamp();ap();}
+function open(src,alt){im=new Image();im.alt=alt||'';im.draggable=false;zb.innerHTML='';zb.appendChild(im);zb.style.display='block';zx.style.display='block';document.body.style.overflow='hidden';im.onload=fit;im.src=src;if(im.complete&&im.naturalWidth)fit();}
+function close(){zb.style.display='none';zx.style.display='none';zb.innerHTML='';document.body.style.overflow='';P={};}
+document.addEventListener('click',function(e){var t=e.target;if(t.tagName==='IMG'&&t.closest('main')&&zb.style.display!=='block'){e.preventDefault();open(t.currentSrc||t.src,t.alt);}});
+zx.addEventListener('click',close);
+document.addEventListener('keydown',function(e){if(e.key==='Escape')close();});
+zb.addEventListener('wheel',function(e){e.preventDefault();zoomAt(e.clientX,e.clientY,s*(e.deltaY<0?1.15:1/1.15));},{passive:false});
+zb.addEventListener('pointerdown',function(e){zb.setPointerCapture(e.pointerId);P[e.pointerId]={x:e.clientX,y:e.clientY};moved=false;var k=Object.keys(P);if(k.length===2){var a=P[k[0]],b=P[k[1]];d0=Math.hypot(a.x-b.x,a.y-b.y);s0=s;}});
+zb.addEventListener('pointermove',function(e){if(!P[e.pointerId])return;var k=Object.keys(P),o=P[e.pointerId];if(k.length===1){x+=e.clientX-o.x;y+=e.clientY-o.y;if(Math.abs(e.clientX-o.x)+Math.abs(e.clientY-o.y)>2)moved=true;P[e.pointerId]={x:e.clientX,y:e.clientY};clamp();ap();}else if(k.length===2){P[e.pointerId]={x:e.clientX,y:e.clientY};var a=P[k[0]],b=P[k[1]];moved=true;zoomAt((a.x+b.x)/2,(a.y+b.y)/2,s0*Math.hypot(a.x-b.x,a.y-b.y)/d0);}});
+function up(e){if(!P[e.pointerId])return;var wasOne=Object.keys(P).length===1;delete P[e.pointerId];if(wasOne&&!moved){var n=Date.now();if(n-last<300){zoomAt(e.clientX,e.clientY,s>mn*1.5?mn:mn*3);last=0;}else last=n;}}
+zb.addEventListener('pointerup',up);zb.addEventListener('pointercancel',function(e){delete P[e.pointerId];});
+})();
+</script>
+<script>
+(function(){var d=document.documentElement,b=document.getElementById('th');if(!b)return;
+var mq=window.matchMedia?matchMedia('(prefers-color-scheme: dark)'):null;
+function cur(){return d.getAttribute('data-theme')||(mq&&mq.matches?'dark':'light');}
+function lab(){b.textContent=cur()==='dark'?'Light':'Dark';}
+b.addEventListener('click',function(){var n=cur()==='dark'?'light':'dark';d.setAttribute('data-theme',n);try{localStorage.setItem('theme',n);}catch(e){}lab();});
+if(mq&&mq.addEventListener)mq.addEventListener('change',lab);lab();})();
+</script>
+<script>
+(function(){
+var h=document.documentElement;
+if(!/(^|\s)k(\s|$)/.test(h.className))return;
+try{
+var main=document.querySelector('main');if(!main)return;
+var G=32,W=0,PH=0,pg=0,np=1,fs=1.25,KEY='kpg:'+location.pathname,tm=null;
+function ls(k,v){try{if(v===undefined)return localStorage.getItem(k);localStorage.setItem(k,v);}catch(e){}return null;}
+var s0=parseFloat(ls('kfs'));if(s0>0.8&&s0<2.6)fs=s0;
+var kpn=main.querySelector('#kpn'),dP=kpn?kpn.getAttribute('data-prev'):'',dN=kpn?kpn.getAttribute('data-next'):'',lP=kpn?kpn.getAttribute('data-pl'):'',lN=kpn?kpn.getAttribute('data-nl'):'';
+var kp=document.createElement('div');kp.id='kp';
+while(main.firstChild)kp.appendChild(main.firstChild);
+main.appendChild(kp);
+var f=document.createElement('div');f.id='kf';
+// One bar at the top, so the whole screen below it is for reading: the site's own links (Index, Contents) first, then the page controls
+var nav='',tl=document.querySelectorAll('.top a.btn');
+for(var t=0;t<tl.length;t++){if(tl[t].id==='kt'||tl[t].getAttribute('aria-label'))continue;nav+='<a href="'+tl[t].getAttribute('href')+'">'+(tl[t].textContent||'').replace(/^\s*\u2630\s*/,'')+'</a>';}
+f.innerHTML=nav+'<button id="kfm" type="button">A&minus;</button><button id="kfp" type="button">A+</button><button id="kpv" type="button">&lsaquo; Back</button><span id="kn">1 / 1</span><button id="knx" type="button">Next &rsaquo;</button><a href="?kindle=0">Exit</a>';
+main.parentNode.insertBefore(f,main);
+h.className+=' kp';
+var kn=document.getElementById('kn'),bp=document.getElementById('kpv'),bn=document.getElementById('knx');
+function lay(keep){
+  var fr=np>1?pg/(np-1):0;
+  document.body.style.height=window.innerHeight+'px';
+  document.body.style.fontSize=fs+'em';
+  var cs=getComputedStyle(main);
+  W=Math.floor(main.clientWidth-parseFloat(cs.paddingLeft)-parseFloat(cs.paddingRight));
+  PH=Math.floor(main.clientHeight-parseFloat(cs.paddingTop)-parseFloat(cs.paddingBottom));
+  if(W<100||PH<100)return;
+  kp.style.width=W+'px';kp.style.height=PH+'px';
+  kp.style.webkitColumnWidth=W+'px';kp.style.columnWidth=W+'px';
+  kp.style.webkitColumnGap=G+'px';kp.style.columnGap=G+'px';
+  var im=kp.getElementsByTagName('img');
+  for(var i=0;i<im.length;i++)im[i].style.maxHeight=(PH-12)+'px';
+  var r0=kp.getBoundingClientRect().left,le=kp.lastElementChild,rt=le?le.getBoundingClientRect().right-r0:0;
+  var w=Math.max(kp.scrollWidth,rt);
+  np=Math.max(1,Math.ceil((w+G-4)/(W+G)));
+  pg=keep===false?pg:Math.round(fr*(np-1));
+  pg=Math.max(0,Math.min(np-1,pg));
+}
+function show(){
+  var tx='translateX('+(-pg*(W+G))+'px)';
+  kp.style.webkitTransform=tx;kp.style.transform=tx;
+  kn.textContent=(pg+1)+' / '+np;
+  bp.disabled=pg<=0&&!dP;bn.disabled=pg>=np-1&&!dN;
+  bp.innerHTML=(pg<=0&&dP)?'&lsaquo; Previous '+lP:'&lsaquo; Back';
+  bn.innerHTML=(pg>=np-1&&dN)?'Next '+lN+' &rsaquo;':'Next &rsaquo;';
+  main.scrollLeft=0;main.scrollTop=0;window.scrollTo(0,0);
+  ls(KEY,np>1?String(pg/(np-1)):'0');
+}
+function go(n){pg=Math.max(0,Math.min(np-1,n));show();}
+// At the last page Next goes on to the next chapter (or the next book); at the first page Back goes to the end of the previous one
+function leave(href,toEnd){try{var u=document.createElement('a');u.href=href;ls('kpg:'+u.pathname,toEnd?'1':'0');}catch(e){}location.href=href;}
+function nextP(){if(pg<np-1)go(pg+1);else if(dN)leave(dN,false);}
+function prevP(){if(pg>0)go(pg-1);else if(dP)leave(dP,true);}
+function sched(){clearTimeout(tm);tm=setTimeout(function(){lay(true);show();},60);}
+function toId(id){
+  var el=id&&document.getElementById(id);if(!el)return false;
+  var d=el.getBoundingClientRect().left-kp.getBoundingClientRect().left;
+  go(Math.floor((d+2)/(W+G)));return true;
+}
+function closest(n,sel){
+  var m=Element.prototype.matches||Element.prototype.webkitMatchesSelector||Element.prototype.msMatchesSelector;
+  while(n&&n.nodeType===1){if(m.call(n,sel))return n;n=n.parentNode;}
+  return null;
+}
+lay(false);
+var hid=location.hash?decodeURIComponent(location.hash.slice(1)):'';
+if(!(hid&&toId(hid))){
+  var sv=parseFloat(ls(KEY));
+  if(sv>=0&&sv<=1)pg=Math.round(sv*(np-1));
+  show();
+}
+document.addEventListener('click',function(e){
+  var n=e.target,a=closest(n,'a[href^="#"]');
+  if(a&&closest(a,'#kp')){e.preventDefault();toId(decodeURIComponent(a.getAttribute('href').slice(1)));return;}
+  if(closest(n,'a,button,summary,input,#kf,#zb,#zx,.top')||n.tagName==='IMG')return;
+  if(e.clientX/window.innerWidth<0.3)prevP();else nextP();
+});
+bp.addEventListener('click',prevP);
+bn.addEventListener('click',nextP);
+document.getElementById('kfm').addEventListener('click',function(){fs=Math.max(0.9,Math.round((fs-0.1)*10)/10);ls('kfs',String(fs));lay(true);show();});
+document.getElementById('kfp').addEventListener('click',function(){fs=Math.min(2.4,Math.round((fs+0.1)*10)/10);ls('kfs',String(fs));lay(true);show();});
+document.addEventListener('keydown',function(e){
+  var k=e.key;
+  if(k==='ArrowRight'||k==='PageDown'||k===' ')nextP();
+  else if(k==='ArrowLeft'||k==='PageUp')prevP();
+});
+main.addEventListener('scroll',function(){main.scrollLeft=0;main.scrollTop=0;});
+window.addEventListener('resize',sched);window.addEventListener('orientationchange',sched);window.addEventListener('load',sched);
+document.addEventListener('toggle',sched,true);
+kp.addEventListener('load',function(e){if(e.target&&e.target.tagName==='IMG')sched();},true);
+}catch(err){h.className=h.className.replace(/(^|\s)kp(\s|$)/,' ');}
+})();
+</script></body></html>

@@ -1,0 +1,488 @@
+<!doctype html>
+<html lang="en-GB"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex,nofollow,noarchive,nosnippet">
+<meta name="referrer" content="no-referrer">
+<title>Spring Security in Action 9: Configuring CSRF protection</title>
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/book-digest/style.css">
+<script>
+(function(){var d=document.documentElement,q=location.search,m=null;
+try{var th=localStorage.getItem('theme');if(th=='dark'||th=='light')d.setAttribute('data-theme',th);}catch(e){}
+try{if(/[?&]kindle=1/.test(q)){localStorage.setItem('kmode','1');document.cookie='kmode=1;path=/book-digest;max-age=31536000';}
+else if(/[?&]kindle=0/.test(q)){localStorage.setItem('kmode','0');document.cookie='kmode=0;path=/book-digest;max-age=31536000';}}catch(e){}
+try{m=localStorage.getItem('kmode');}catch(e){}
+if(m===null){var c=document.cookie.match(/(?:^|; )kmode=(\d)/);if(c)m=c[1];}
+if(/[?&]kindle=1/.test(q))m='1';else if(/[?&]kindle=0/.test(q))m='0';
+if(m==='1'||(m!=='0'&&/Kindle|Silk|KF[A-Z]{2,}|Kobo/i.test(navigator.userAgent))){d.className+=' k';d.setAttribute('data-theme','light');}})();
+</script></head><body>
+<div class="top"><a class="btn" href="/book-digest/">&#9776; Index</a><a class="btn" href="/book-digest/spring-security-in-action/">Contents</a><span class="ttl">Spring Security In Action</span><span class="sp"></span><a class="btn" href="/book-digest/spring-security-in-action/ssia-08-configuring-endpoint-level-authorization-applying-restrictions/" aria-label="Previous">&lsaquo; Prev</a><a class="btn" href="/book-digest/spring-security-in-action/ssia-10-configuring-cors/" aria-label="Next">Next &rsaquo;</a><button class="btn" id="th" type="button" title="Switch between light and dark theme">Dark</button><a class="btn" id="kt" href="?kindle=1" title="Page-turning view for e-readers">Kindle</a></div>
+<main>
+<div id="kpn" hidden data-prev="/book-digest/spring-security-in-action/ssia-08-configuring-endpoint-level-authorization-applying-restrictions/" data-pl="chapter" data-next="/book-digest/spring-security-in-action/ssia-10-configuring-cors/" data-nl="chapter"></div><h1 id="spring-security-in-action-9-configuring-csrf-protection">Spring Security in Action 9: Configuring CSRF protection</h1>
+<p>Source: Laurențiu Spilcă, <em>Spring Security in Action</em>, 2nd ed. (Manning, 2024), chapter 9. Previous: <a href="/book-digest/spring-security-in-action/ssia-08-configuring-endpoint-level-authorization-applying-restrictions/">Spring Security in Action 8: Configuring endpoint-level authorization: Applying restrictions</a>. Next: <a href="/book-digest/spring-security-in-action/ssia-10-configuring-cors/">Spring Security in Action 10: Configuring CORS</a>.</p>
+<div class="callout c-abstract"><div class="callout-title">Takeaways</div><div class="callout-body">
+<ul>
+<li><strong>CSRF</strong> tricks a logged-in user's browser into sending a mutating request from a foreign page; the server trusts it because the session is valid.</li>
+<li>Spring Security's <strong><code>CsrfFilter</code></strong> (on by default) lets GET, HEAD, TRACE and OPTIONS through. Every other method needs a <strong>CSRF token</strong> that the app handed to its own page; a missing or wrong token gets <strong>403</strong>.</li>
+<li>The default <code>CsrfTokenRepository</code> keeps tokens in the <strong>HTTP session</strong>. The filter exposes the current token as the request attribute <strong><code>_csrf</code></strong>, which a template renders into a hidden input.</li>
+<li>Customise CSRF protection in two ways:
+<ul>
+<li><strong><code>ignoringRequestMatchers()</code></strong> exempts chosen paths;</li>
+<li>three contracts (<code>CsrfToken</code>, <code>CsrfTokenRepository</code>, <code>CsrfTokenRequestHandler</code>) replace how tokens are made, stored and attached.</li>
+</ul>
+</li>
+<li>Two limits:
+<ul>
+<li>tokens fit apps where <strong>one server renders the frontend</strong>, not separately built clients such as mobile apps, which Spilcă routes to OAuth 2 (chapters 13 to 16);</li>
+<li><strong>never mutate data on GET</strong>, because GET needs no token.</li>
+</ul>
+</li>
+</ul>
+</div></div>
+<h2 id="introduction">Introduction</h2>
+<ul>
+<li>Earlier POST examples had to disable CSRF protection, because Spring Security <strong>enables it by default</strong>
+<ul>
+<li>This chapter explains the attack, the token mechanism, its practical use and its customisation.</li>
+</ul>
+</li>
+<li>Spilcă sees CSRF protection misused often: disabled where it is needed, or enabled where it is not. The fix is understanding the mechanism.</li>
+</ul>
+<h2 id="9-1-how-csrf-protection-works-in-spring-security">9.1 How CSRF protection works in Spring Security</h2>
+<ul>
+<li>Spilcă's scenario (fig 9.1):
+<ul>
+<li>you are logged into a web tool that manages your work files;</li>
+<li>you open a link in an email, which shows a blank page or redirects to a familiar shop;</li>
+<li>back at work, all your files are gone.</li>
+</ul>
+</li>
+<li>The foreign page called the file app's backend <strong>on your behalf</strong>, and the server trusted it because you were logged in
+<ul>
+<li>Spilcă argues that most users do not know these risks, so developers must protect them.</li>
+</ul>
+</li>
+</ul>
+<p><img src="/book-digest/spring-security-in-action/img/ssia-09-attack.svg" alt="CSRF attack" loading="lazy" /></p>
+<ul>
+<li><strong>Goal</strong>: only the app's own frontend may perform <strong>mutating operations</strong>, meaning by convention any method other than GET, HEAD, TRACE or OPTIONS.</li>
+<li><strong>Mechanism</strong>:
+<ul>
+<li>a user must GET a page before changing anything</li>
+<li>At that point the app issues a <strong>unique token</strong>, and it then accepts mutating requests only if they carry that token</li>
+<li>Knowing the token is taken as proof that the request comes from the app's own page (fig 9.2).</li>
+</ul>
+</li>
+</ul>
+<p><img src="/book-digest/spring-security-in-action/img/ssia-09-token.svg" alt="Token defence" loading="lazy" /></p>
+<ul>
+<li><strong><code>CsrfFilter</code></strong> lets the four safe methods pass. For any other request, a missing or incorrect token header produces <strong>403 Forbidden</strong>.</li>
+<li>Tokens are plain strings
+<ul>
+<li>The filter delegates their generation, storage and invalidation to a <strong><code>CsrfTokenRepository</code></strong></li>
+<li>The default stores them in the HTTP session and generates random values (fig 9.3); section 9.3 replaces it.</li>
+</ul>
+</li>
+</ul>
+<p><img src="/book-digest/spring-security-in-action/img/ssia-09-components.svg" alt="CsrfFilter components" loading="lazy" /></p>
+<ul>
+<li>
+<p><strong>Demo <code>ssia-ch9-ex1</code></strong>: <code>GET /hello</code> returns <code>Get Hello!</code> and <code>POST /hello</code> returns <code>Post Hello!</code>, with CSRF protection left on.</p>
+</li>
+<li>
+<p>The filter stores the token as a <strong><code>CsrfToken</code></strong> in the request attribute <strong><code>_csrf</code></strong>, so a custom filter added <strong>after</strong> <code>CsrfFilter</code> (chapter 5's technique) can log it (fig 9.4).</p>
+</li>
+<li>
+<p><code>CsrfTokenLogger</code> (listing 9.2) reads the <code>_csrf</code> request attribute as a <code>CsrfToken</code>, logs <code>getToken()</code>, and continues the chain.</p>
+</li>
+<li>
+<p>The book names the variable <code>o</code> and then calls <code>token.getToken()</code>, which does not compile; the variable should be <code>token</code>.</p>
+</li>
+<li>
+<p>It is registered with <code>http.addFilterAfter(new CsrfTokenLogger(), CsrfFilter.class)</code> and <code>anyRequest().permitAll()</code> (listing 9.3).</p>
+</li>
+<li>
+<p>Because the token lives in the session, the client must also replay the <strong>session cookie</strong>.</p>
+</li>
+<li>
+<p>The test sequence:</p>
+<ol>
+<li><code>curl -v</code> on <code>GET /hello</code> returns <code>Get Hello!</code> and a <code>JSESSIONID</code> cookie.</li>
+<li><code>POST /hello</code> without a token returns <strong>403</strong>.</li>
+<li><code>POST /hello</code> with that cookie and an <code>X-CSRF-TOKEN</code> header holding the logged token returns <code>Post Hello!</code>.</li>
+</ol>
+</li>
+<li>
+<p>The application log prints the token (<code>CSRF token tAlE3LB_R_KN48DFlRChc...</code>, truncated in the book).</p>
+</li>
+<li>
+<p>Reading it from the log is a teaching shortcut only. Spilcă notes that a real client can neither guess it nor read the server's logs</p>
+<ul>
+<li>the <strong>backend must put the token in its response</strong> (section 9.2).</li>
+</ul>
+</li>
+</ul>
+<h2 id="9-2-using-csrf-protection-in-practical-scenarios">9.2 Using CSRF protection in practical scenarios</h2>
+<ul>
+<li>CSRF protection belongs in <strong>browser web apps</strong> where the browser that loads the content can perform mutating operations. The simplest case is a standard Spring MVC app.</li>
+<li>Chapter 6's form-login app already used it: the login is a POST, and the default login form <strong>includes the token automatically</strong>.</li>
+<li>The plan (fig 9.5):
+<ol>
+<li>build a web app with form login;</li>
+<li>see how the default login uses CSRF tokens;</li>
+<li>add a POST call from the main page.</li>
+</ol>
+</li>
+<li><strong>Demo <code>ssia-ch9-ex2</code></strong> uses the <code>security</code>, <code>thymeleaf</code> and <code>web</code> starters.</li>
+<li>Its configuration (listing 9.4) has:
+<ul>
+<li>user <code>mary</code> with the <code>READ</code> authority;</li>
+<li><code>formLogin(c -&gt; c.defaultSuccessUrl(&quot;/main&quot;, true))</code>;</li>
+<li><code>anyRequest().authenticated()</code>.</li>
+</ul>
+</li>
+<li><code>MainController</code> serves <code>main.html</code> at <code>/main</code>. The book's listing 9.4 omits the <code>@Configuration</code> annotation on <code>ProjectConfig</code>.</li>
+<li>Inspecting the default login page shows a <strong>hidden input carrying the token</strong> (fig 9.6); that is why the login POST works with protection enabled.</li>
+<li>Add <code>ProductController</code> with <code>POST /product/add</code>, which logs the <code>name</code> request parameter, and a plain form on <code>main.html</code> posting to it
+<ul>
+<li>Submitting gives the default error page with <strong>403</strong>, because the token is missing (fig 9.7).</li>
+</ul>
+</li>
+<li>The fix is a <strong>hidden input</strong> rendered from the <code>_csrf</code> request attribute (listing 9.8).</li>
+</ul>
+<pre class="hl"><code><span class="cm">&lt;!-- hidden token field rendered by Thymeleaf (illustrative) --&gt;</span>
+<span class="p">&lt;</span><span class="nt">input</span> <span class="na">type</span><span class="o">=</span><span class="s">"hidden"</span> <span class="na">th:name</span><span class="o">=</span><span class="s">"${_csrf.parameterName}"</span> <span class="na">th:value</span><span class="o">=</span><span class="s">"${_csrf.token}"</span> <span class="p">/&gt;</span>
+</code></pre>
+<ul>
+<li>The <code>th:</code> prefix lets Thymeleaf print the values. Thymeleaf is a convenience, not a requirement; any view technology that can print the token works.</li>
+<li>Resubmitting succeeds (fig 9.8), and the log shows <code>Adding product Chocolate</code>.</li>
+<li><strong>Every mutating request from the page, including asynchronous JavaScript calls, must send a valid token.</strong> This is the most common way to show a request does not come from a third party.</li>
+<li>The boundary:
+<ul>
+<li>tokens suit an architecture where <strong>the same server serves frontend and backend</strong>;</li>
+<li>they fit badly when the client is <strong>independent</strong> of the backend, such as a mobile app or a separately developed Angular, React or Vue.js frontend;</li>
+<li>for those, Spilcă points to OAuth 2 in chapters 13 to 16, which decouples authentication from the resources being authorised.</li>
+</ul>
+</li>
+<li><strong>Never implement a data-changing operation on HTTP GET.</strong> GET endpoints need no CSRF token, so such an endpoint is unprotected; Spilcă says he sees this mistake too many times.</li>
+</ul>
+<h2 id="9-3-customizing-csrf-protection">9.3 Customizing CSRF protection</h2>
+<ul>
+<li>
+<p>The two most frequent customisations are:</p>
+<ul>
+<li>choosing the <strong>paths</strong> CSRF protection applies to;</li>
+<li><strong>managing tokens</strong> differently.</li>
+</ul>
+</li>
+<li>
+<p>The section's opening sentence says CSRF protection is used &quot;only when&quot; the page is generated by the same server, then lists a separate-origin web app and a mobile app as examples</p>
+<ul>
+<li>In context, those are the cases where tokens do <strong>not</strong> fit (section 9.2), and mobile apps go to OAuth 2.</li>
+</ul>
+</li>
+<li>
+<p><strong>Demo <code>ssia-ch9-ex3</code></strong> (web and security starters) has <code>POST /hello</code>, which stays protected, and <code>POST /ciao</code>, which is exempt (fig 9.9).</p>
+</li>
+<li>
+<p>Listing 9.10 configures <code>http.csrf(c -&gt; c.ignoringRequestMatchers(&quot;/ciao&quot;))</code> with <code>anyRequest().permitAll()</code>.</p>
+</li>
+<li>
+<p>The lambda parameter is a <strong><code>CsrfConfigurer</code></strong></p>
+<ul>
+<li>the book's later reference to a &quot;CsrfCustomizer object&quot; means the same thing. <code>ignoringRequestMatchers()</code> also accepts any <strong><code>RequestMatcher</code></strong>.</li>
+</ul>
+</li>
+<li>
+<p>The book shows two variants:</p>
+<ul>
+<li>an <code>MvcRequestMatcher</code> built from a <code>HandlerMappingIntrospector</code> and <code>/ciao</code>;</li>
+<li>a <code>RegexRequestMatcher(&quot;.*[0-9].*&quot;, HttpMethod.POST.name())</code>.</li>
+</ul>
+</li>
+<li>
+<p><strong>Session-stored tokens</strong> suit small apps but hurt <strong>horizontal scaling</strong>, because the HTTP session is stateful.</p>
+</li>
+<li>
+<p>Storing tokens elsewhere, such as a database, means implementing three contracts:</p>
+</li>
+</ul>
+<table>
+<thead>
+<tr>
+<th>Contract</th>
+<th>Role</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>CsrfToken</code></td>
+<td>The token itself: header name (default <code>X-CSRF-TOKEN</code>), parameter/attribute name (default <code>_csrf</code>), value</td>
+</tr>
+<tr>
+<td><code>CsrfTokenRepository</code></td>
+<td>Creates, stores and loads tokens</td>
+</tr>
+<tr>
+<td><code>CsrfTokenRequestHandler</code></td>
+<td>Sets the generated token on the HTTP request</td>
+</tr>
+</tbody>
+</table>
+<ul>
+<li>
+<p><code>CsrfToken</code> (listing 9.11) has three getters: <code>getHeaderName()</code>, <code>getParameterName()</code> and <code>getToken()</code>.</p>
+</li>
+<li>
+<p><strong><code>DefaultCsrfToken</code></strong> is the provided immutable implementation, used in the example.</p>
+</li>
+<li>
+<p>The design (fig 9.10) works as follows:</p>
+<ul>
+<li>each client has a <strong>unique identifier</strong>, sent in an <code>X-IDENTIFIER</code> header, which in practice would be obtained at login and change on every login;</li>
+<li>it replaces the session ID;</li>
+<li>tokens live in a MySQL table through Spring Data JPA.</li>
+</ul>
+</li>
+<li>
+<p>An alternative is tokens with an <strong>expiry time</strong> and no user link: accept a request if its token exists and has not expired. Spilcă leaves it as an exercise.</p>
+</li>
+<li>
+<p>Setup:</p>
+<ul>
+<li>add <code>spring-boot-starter-data-jpa</code> and <code>mysql-connector-j</code>;</li>
+<li>point <code>spring.datasource.url</code> at <code>jdbc:mysql://localhost/spring</code>;</li>
+<li>set <code>spring.sql.init.mode=always</code>;</li>
+<li>create the table from a schema file.</li>
+</ul>
+</li>
+<li>
+<p>The book names the schema file <code>schema.xml</code></p>
+<ul>
+<li>Spring Boot's SQL initialisation looks for <code>schema.sql</code> (<a href="https://docs.spring.io/spring-boot/how-to/data-initialization.html" target="_blank" rel="noopener noreferrer">Spring Boot docs</a>).</li>
+</ul>
+</li>
+<li>
+<p>The <code>token</code> table has three columns: <code>id</code> (auto-increment key), <code>identifier</code> and <code>token</code>.</p>
+</li>
+<li>
+<p>The <code>Token</code> entity has <code>id</code>, <code>identifier</code> (the client) and <code>token</code> (listing 9.12)</p>
+<ul>
+<li><code>JpaTokenRepository extends JpaRepository&lt;Token, Integer&gt;</code> adds <code>Optional&lt;Token&gt; findTokenByIdentifier(String identifier)</code> (listing 9.13).</li>
+</ul>
+</li>
+<li>
+<p><code>CustomCsrfTokenRepository</code> (a <code>@Component</code>) implements the three repository methods:</p>
+<ul>
+<li><strong><code>generateToken</code></strong> returns <code>new DefaultCsrfToken(&quot;X-CSRF-TOKEN&quot;, &quot;_csrf&quot;, UUID.randomUUID().toString())</code>, keeping the default names;</li>
+<li><strong><code>saveToken</code></strong> reads <code>X-IDENTIFIER</code>, updates that client's row if it exists, and otherwise inserts a new row;</li>
+<li><strong><code>loadToken</code></strong> reads <code>X-IDENTIFIER</code> and returns a <code>DefaultCsrfToken</code> built from the stored value, or <code>null</code>.</li>
+</ul>
+</li>
+<li>
+<p>The update branch never calls <code>save()</code>. With no surrounding transaction, the loaded entity is detached and the new value would not be written back</p>
+<ul>
+<li>an explicit <code>jpaTokenRepository.save(token)</code> makes it reliable (unverified against the book's project).</li>
+</ul>
+</li>
+<li>
+<p>Listing 9.19 plugs in both pieces inside <code>http.csrf(...)</code>:</p>
+<ul>
+<li><code>csrfTokenRepository(customTokenRepository)</code>;</li>
+<li><code>csrfTokenRequestHandler(new CsrfTokenRequestAttributeHandler())</code>.</li>
+</ul>
+</li>
+<li>
+<p><strong><code>CsrfTokenRequestAttributeHandler</code></strong></p>
+<ul>
+<li>puts the repository's token on the request as an attribute</li>
+<li>Spring Security's default, <strong><code>XorCsrfTokenRequestAttributeHandler</code></strong>, does more: it mixes a <code>SecureRandom</code> value into the token's bytes with XOR</li>
+<li>Spilcă uses the simple handler to keep the example small.</li>
+</ul>
+</li>
+<li>
+<p>Testing the flow (fig 9.11):</p>
+<ul>
+<li>add <code>GET /hello</code> to obtain a token;</li>
+<li>the row stored for client 12345 holds <code>2bc652f5-258b-4a26-b456-928e9bad71f8</code>, which is then sent back.</li>
+</ul>
+</li>
+</ul>
+<p><img src="/book-digest/spring-security-in-action/img/ssia-09-custom.svg" alt="Custom repository flow" loading="lazy" /></p>
+<ul>
+<li>The flow test has three steps:
+<ol>
+<li><code>GET /hello</code> with <code>X-IDENTIFIER: 12345</code> stores a new token.</li>
+<li><code>POST /hello</code> with that identifier and the stored token in <code>X-CSRF-TOKEN</code> returns <code>Post Hello!</code>.</li>
+<li>A POST without the headers returns <strong>403</strong>.</li>
+</ol>
+</li>
+</ul>
+<h2 id="summary-points">Summary points</h2>
+<ul>
+<li>CSRF tricks a user into loading a page whose forgery script acts as the logged-in user.</li>
+<li>Spring Security enables CSRF protection by default, starting from an HTTP filter.</li>
+<li>Customise it through three contracts:
+<ul>
+<li><code>CsrfToken</code>;</li>
+<li><code>CsrfTokenRepository</code>;</li>
+<li><code>CsrfTokenRequestHandler</code>.</li>
+</ul>
+</li>
+</ul>
+<details class="callout c-note"><summary>Terms to carry forward</summary><div class="callout-body">
+<ul>
+<li><strong>CSRF / mutating vs safe methods</strong>: the attack and the conventional split.</li>
+<li><strong>CsrfFilter / 403</strong>: the entry point and its rejection.</li>
+<li><strong>CSRF token / <code>_csrf</code> attribute / <code>X-CSRF-TOKEN</code> header / hidden input</strong>: how the token travels.</li>
+<li><strong>CsrfTokenRepository (session default) / DefaultCsrfToken</strong>: storage.</li>
+<li><strong>CsrfTokenRequestHandler / XorCsrfTokenRequestAttributeHandler</strong>: attaching the token.</li>
+<li><strong>ignoringRequestMatchers</strong>: exempt paths.</li>
+<li><strong>No mutation on GET</strong>: the rule that keeps the token meaningful.</li>
+</ul>
+</div></details>
+<h2 id="q-a">Q&amp;A</h2>
+<h2 id="source">Source</h2>
+<ul>
+<li>Laurențiu Spilcă, <em>Spring Security in Action</em>, 2nd ed. (Manning, 2024), chapter 9. O'Reilly: <a href="https://learning.oreilly.com/library/view/spring-security-in/9781633437975/" target="_blank" rel="noopener noreferrer">https://learning.oreilly.com/library/view/spring-security-in/9781633437975/</a></li>
+<li>Spring Boot, database initialisation (<code>schema.sql</code>): <a href="https://docs.spring.io/spring-boot/how-to/data-initialization.html" target="_blank" rel="noopener noreferrer">https://docs.spring.io/spring-boot/how-to/data-initialization.html</a></li>
+<li>Diagrams redrawn from figures 9.1 to 9.4, 9.10 and 9.11.</li>
+</ul>
+<h2 id="related">Related</h2>
+<ul>
+<li><a href="/book-digest/spring-security-in-action/ssia-08-configuring-endpoint-level-authorization-applying-restrictions/">Spring Security in Action 8: Configuring endpoint-level authorization: Applying restrictions</a></li>
+<li><a href="/book-digest/spring-security-in-action/ssia-10-configuring-cors/">Spring Security in Action 10: Configuring CORS</a></li>
+<li><a href="/book-digest/spring-security-in-action/ssia-06-implementing-authentications/">Spring Security in Action 6: Implementing authentications</a></li>
+<li><a href="/book-digest/api-security-in-action/asia-04-session-cookie-authentication/">API Security in Action 4: Session cookie authentication</a></li>
+<li><a href="/book-digest/web-application-security/was-29-defending-against-csrf-attacks/">Web Application Security 29: Defending Against CSRF Attacks</a></li>
+</ul>
+<nav class="pager"><a href="/book-digest/spring-security-in-action/ssia-08-configuring-endpoint-level-authorization-applying-restrictions/">&larr; Spring Security in Action 8: Configuring endpoint-level authorization: Applying restrictions</a><a href="/book-digest/spring-security-in-action/">Contents</a><a href="/book-digest/spring-security-in-action/ssia-10-configuring-cors/">Spring Security in Action 10: Configuring CORS &rarr;</a></nav></main>
+<style>
+main img{cursor:zoom-in}
+#zb{position:fixed;inset:0;background:rgba(0,0,0,.92);z-index:9999;display:none;touch-action:none;overflow:hidden}
+#zb img{position:absolute;left:0;top:0;transform-origin:0 0;max-width:none;background:#fff;border-radius:6px;user-select:none;-webkit-user-drag:none;cursor:grab}
+#zx{position:fixed;top:10px;right:12px;z-index:10000;display:none;font:600 15px system-ui;color:#fff;background:rgba(255,255,255,.18);border:0;border-radius:20px;padding:8px 14px}
+</style>
+<div id="zb"></div><button id="zx" aria-label="Close">Close</button>
+<script>
+(function(){
+var zb=document.getElementById('zb'),zx=document.getElementById('zx'),im=null,s=1,x=0,y=0,mn=1,P={},d0=0,s0=1,last=0,moved=false;
+function ap(){im.style.transform='translate('+x+'px,'+y+'px) scale('+s+')';}
+function fit(){var W=zb.clientWidth,H=zb.clientHeight,w=im.naturalWidth||W,h=im.naturalHeight||H;mn=Math.min(W/w,H/h,1);im.style.width=w+'px';im.style.height=h+'px';s=mn;x=(W-w*s)/2;y=(H-h*s)/2;ap();}
+function clamp(){var W=zb.clientWidth,H=zb.clientHeight,w=im.naturalWidth*s,h=im.naturalHeight*s;x=w<=W?(W-w)/2:Math.min(0,Math.max(W-w,x));y=h<=H?(H-h)/2:Math.min(0,Math.max(H-h,y));}
+function zoomAt(cx,cy,ns){ns=Math.max(mn,Math.min(ns,mn*8));x=cx-(cx-x)*ns/s;y=cy-(cy-y)*ns/s;s=ns;clamp();ap();}
+function open(src,alt){im=new Image();im.alt=alt||'';im.draggable=false;zb.innerHTML='';zb.appendChild(im);zb.style.display='block';zx.style.display='block';document.body.style.overflow='hidden';im.onload=fit;im.src=src;if(im.complete&&im.naturalWidth)fit();}
+function close(){zb.style.display='none';zx.style.display='none';zb.innerHTML='';document.body.style.overflow='';P={};}
+document.addEventListener('click',function(e){var t=e.target;if(t.tagName==='IMG'&&t.closest('main')&&zb.style.display!=='block'){e.preventDefault();open(t.currentSrc||t.src,t.alt);}});
+zx.addEventListener('click',close);
+document.addEventListener('keydown',function(e){if(e.key==='Escape')close();});
+zb.addEventListener('wheel',function(e){e.preventDefault();zoomAt(e.clientX,e.clientY,s*(e.deltaY<0?1.15:1/1.15));},{passive:false});
+zb.addEventListener('pointerdown',function(e){zb.setPointerCapture(e.pointerId);P[e.pointerId]={x:e.clientX,y:e.clientY};moved=false;var k=Object.keys(P);if(k.length===2){var a=P[k[0]],b=P[k[1]];d0=Math.hypot(a.x-b.x,a.y-b.y);s0=s;}});
+zb.addEventListener('pointermove',function(e){if(!P[e.pointerId])return;var k=Object.keys(P),o=P[e.pointerId];if(k.length===1){x+=e.clientX-o.x;y+=e.clientY-o.y;if(Math.abs(e.clientX-o.x)+Math.abs(e.clientY-o.y)>2)moved=true;P[e.pointerId]={x:e.clientX,y:e.clientY};clamp();ap();}else if(k.length===2){P[e.pointerId]={x:e.clientX,y:e.clientY};var a=P[k[0]],b=P[k[1]];moved=true;zoomAt((a.x+b.x)/2,(a.y+b.y)/2,s0*Math.hypot(a.x-b.x,a.y-b.y)/d0);}});
+function up(e){if(!P[e.pointerId])return;var wasOne=Object.keys(P).length===1;delete P[e.pointerId];if(wasOne&&!moved){var n=Date.now();if(n-last<300){zoomAt(e.clientX,e.clientY,s>mn*1.5?mn:mn*3);last=0;}else last=n;}}
+zb.addEventListener('pointerup',up);zb.addEventListener('pointercancel',function(e){delete P[e.pointerId];});
+})();
+</script>
+<script>
+(function(){var d=document.documentElement,b=document.getElementById('th');if(!b)return;
+var mq=window.matchMedia?matchMedia('(prefers-color-scheme: dark)'):null;
+function cur(){return d.getAttribute('data-theme')||(mq&&mq.matches?'dark':'light');}
+function lab(){b.textContent=cur()==='dark'?'Light':'Dark';}
+b.addEventListener('click',function(){var n=cur()==='dark'?'light':'dark';d.setAttribute('data-theme',n);try{localStorage.setItem('theme',n);}catch(e){}lab();});
+if(mq&&mq.addEventListener)mq.addEventListener('change',lab);lab();})();
+</script>
+<script>
+(function(){
+var h=document.documentElement;
+if(!/(^|\s)k(\s|$)/.test(h.className))return;
+try{
+var main=document.querySelector('main');if(!main)return;
+var G=32,W=0,PH=0,pg=0,np=1,fs=1.25,KEY='kpg:'+location.pathname,tm=null;
+function ls(k,v){try{if(v===undefined)return localStorage.getItem(k);localStorage.setItem(k,v);}catch(e){}return null;}
+var s0=parseFloat(ls('kfs'));if(s0>0.8&&s0<2.6)fs=s0;
+var kpn=main.querySelector('#kpn'),dP=kpn?kpn.getAttribute('data-prev'):'',dN=kpn?kpn.getAttribute('data-next'):'',lP=kpn?kpn.getAttribute('data-pl'):'',lN=kpn?kpn.getAttribute('data-nl'):'';
+var kp=document.createElement('div');kp.id='kp';
+while(main.firstChild)kp.appendChild(main.firstChild);
+main.appendChild(kp);
+var f=document.createElement('div');f.id='kf';
+// One bar at the top, so the whole screen below it is for reading: the site's own links (Index, Contents) first, then the page controls
+var nav='',tl=document.querySelectorAll('.top a.btn');
+for(var t=0;t<tl.length;t++){if(tl[t].id==='kt'||tl[t].getAttribute('aria-label'))continue;nav+='<a href="'+tl[t].getAttribute('href')+'">'+(tl[t].textContent||'').replace(/^\s*\u2630\s*/,'')+'</a>';}
+f.innerHTML=nav+'<button id="kfm" type="button">A&minus;</button><button id="kfp" type="button">A+</button><button id="kpv" type="button">&lsaquo; Back</button><span id="kn">1 / 1</span><button id="knx" type="button">Next &rsaquo;</button><a href="?kindle=0">Exit</a>';
+main.parentNode.insertBefore(f,main);
+h.className+=' kp';
+var kn=document.getElementById('kn'),bp=document.getElementById('kpv'),bn=document.getElementById('knx');
+function lay(keep){
+  var fr=np>1?pg/(np-1):0;
+  document.body.style.height=window.innerHeight+'px';
+  document.body.style.fontSize=fs+'em';
+  var cs=getComputedStyle(main);
+  W=Math.floor(main.clientWidth-parseFloat(cs.paddingLeft)-parseFloat(cs.paddingRight));
+  PH=Math.floor(main.clientHeight-parseFloat(cs.paddingTop)-parseFloat(cs.paddingBottom));
+  if(W<100||PH<100)return;
+  kp.style.width=W+'px';kp.style.height=PH+'px';
+  kp.style.webkitColumnWidth=W+'px';kp.style.columnWidth=W+'px';
+  kp.style.webkitColumnGap=G+'px';kp.style.columnGap=G+'px';
+  var im=kp.getElementsByTagName('img');
+  for(var i=0;i<im.length;i++)im[i].style.maxHeight=(PH-12)+'px';
+  var r0=kp.getBoundingClientRect().left,le=kp.lastElementChild,rt=le?le.getBoundingClientRect().right-r0:0;
+  var w=Math.max(kp.scrollWidth,rt);
+  np=Math.max(1,Math.ceil((w+G-4)/(W+G)));
+  pg=keep===false?pg:Math.round(fr*(np-1));
+  pg=Math.max(0,Math.min(np-1,pg));
+}
+function show(){
+  var tx='translateX('+(-pg*(W+G))+'px)';
+  kp.style.webkitTransform=tx;kp.style.transform=tx;
+  kn.textContent=(pg+1)+' / '+np;
+  bp.disabled=pg<=0&&!dP;bn.disabled=pg>=np-1&&!dN;
+  bp.innerHTML=(pg<=0&&dP)?'&lsaquo; Previous '+lP:'&lsaquo; Back';
+  bn.innerHTML=(pg>=np-1&&dN)?'Next '+lN+' &rsaquo;':'Next &rsaquo;';
+  main.scrollLeft=0;main.scrollTop=0;window.scrollTo(0,0);
+  ls(KEY,np>1?String(pg/(np-1)):'0');
+}
+function go(n){pg=Math.max(0,Math.min(np-1,n));show();}
+// At the last page Next goes on to the next chapter (or the next book); at the first page Back goes to the end of the previous one
+function leave(href,toEnd){try{var u=document.createElement('a');u.href=href;ls('kpg:'+u.pathname,toEnd?'1':'0');}catch(e){}location.href=href;}
+function nextP(){if(pg<np-1)go(pg+1);else if(dN)leave(dN,false);}
+function prevP(){if(pg>0)go(pg-1);else if(dP)leave(dP,true);}
+function sched(){clearTimeout(tm);tm=setTimeout(function(){lay(true);show();},60);}
+function toId(id){
+  var el=id&&document.getElementById(id);if(!el)return false;
+  var d=el.getBoundingClientRect().left-kp.getBoundingClientRect().left;
+  go(Math.floor((d+2)/(W+G)));return true;
+}
+function closest(n,sel){
+  var m=Element.prototype.matches||Element.prototype.webkitMatchesSelector||Element.prototype.msMatchesSelector;
+  while(n&&n.nodeType===1){if(m.call(n,sel))return n;n=n.parentNode;}
+  return null;
+}
+lay(false);
+var hid=location.hash?decodeURIComponent(location.hash.slice(1)):'';
+if(!(hid&&toId(hid))){
+  var sv=parseFloat(ls(KEY));
+  if(sv>=0&&sv<=1)pg=Math.round(sv*(np-1));
+  show();
+}
+document.addEventListener('click',function(e){
+  var n=e.target,a=closest(n,'a[href^="#"]');
+  if(a&&closest(a,'#kp')){e.preventDefault();toId(decodeURIComponent(a.getAttribute('href').slice(1)));return;}
+  if(closest(n,'a,button,summary,input,#kf,#zb,#zx,.top')||n.tagName==='IMG')return;
+  if(e.clientX/window.innerWidth<0.3)prevP();else nextP();
+});
+bp.addEventListener('click',prevP);
+bn.addEventListener('click',nextP);
+document.getElementById('kfm').addEventListener('click',function(){fs=Math.max(0.9,Math.round((fs-0.1)*10)/10);ls('kfs',String(fs));lay(true);show();});
+document.getElementById('kfp').addEventListener('click',function(){fs=Math.min(2.4,Math.round((fs+0.1)*10)/10);ls('kfs',String(fs));lay(true);show();});
+document.addEventListener('keydown',function(e){
+  var k=e.key;
+  if(k==='ArrowRight'||k==='PageDown'||k===' ')nextP();
+  else if(k==='ArrowLeft'||k==='PageUp')prevP();
+});
+main.addEventListener('scroll',function(){main.scrollLeft=0;main.scrollTop=0;});
+window.addEventListener('resize',sched);window.addEventListener('orientationchange',sched);window.addEventListener('load',sched);
+document.addEventListener('toggle',sched,true);
+kp.addEventListener('load',function(e){if(e.target&&e.target.tagName==='IMG')sched();},true);
+}catch(err){h.className=h.className.replace(/(^|\s)kp(\s|$)/,' ');}
+})();
+</script></body></html>

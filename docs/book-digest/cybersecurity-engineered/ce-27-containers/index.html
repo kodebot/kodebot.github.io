@@ -1,0 +1,305 @@
+<!doctype html>
+<html lang="en-GB"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex,nofollow,noarchive,nosnippet">
+<meta name="referrer" content="no-referrer">
+<title>Chapter 27: Containers: Namespaces, Capabilities and Images</title>
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/book-digest/style.css">
+<script>
+(function(){var d=document.documentElement,q=location.search,m=null;
+try{var th=localStorage.getItem('theme');if(th=='dark'||th=='light')d.setAttribute('data-theme',th);}catch(e){}
+try{if(/[?&]kindle=1/.test(q)){localStorage.setItem('kmode','1');document.cookie='kmode=1;path=/book-digest;max-age=31536000';}
+else if(/[?&]kindle=0/.test(q)){localStorage.setItem('kmode','0');document.cookie='kmode=0;path=/book-digest;max-age=31536000';}}catch(e){}
+try{m=localStorage.getItem('kmode');}catch(e){}
+if(m===null){var c=document.cookie.match(/(?:^|; )kmode=(\d)/);if(c)m=c[1];}
+if(/[?&]kindle=1/.test(q))m='1';else if(/[?&]kindle=0/.test(q))m='0';
+if(m==='1'||(m!=='0'&&/Kindle|Silk|KF[A-Z]{2,}|Kobo/i.test(navigator.userAgent))){d.className+=' k';d.setAttribute('data-theme','light');}})();
+</script></head><body>
+<div class="top"><a class="btn" href="/book-digest/">&#9776; Index</a><a class="btn" href="/book-digest/cybersecurity-engineered/">Contents</a><span class="ttl">Cybersecurity, Engineered (working title, draft)</span><span class="sp"></span><a class="btn" href="/book-digest/cybersecurity-engineered/ce-26-cloud-misconfiguration-and-detection/" aria-label="Previous">&lsaquo; Prev</a><a class="btn" href="/book-digest/cybersecurity-engineered/ce-28-attacking-and-defending-kubernetes/" aria-label="Next">Next &rsaquo;</a><button class="btn" id="th" type="button" title="Switch between light and dark theme">Dark</button><a class="btn" id="kt" href="?kindle=1" title="Page-turning view for e-readers">Kindle</a></div>
+<main>
+<div id="kpn" hidden data-prev="/book-digest/cybersecurity-engineered/ce-26-cloud-misconfiguration-and-detection/" data-pl="chapter" data-next="/book-digest/cybersecurity-engineered/ce-28-attacking-and-defending-kubernetes/" data-nl="chapter"></div><h1 id="chapter-27-containers-namespaces-capabilities-and-images">Chapter 27: Containers: Namespaces, Capabilities and Images</h1>
+<blockquote>
+<p><strong>In this chapter</strong></p>
+<ul>
+<li>What a container really is: an ordinary process with the kernel's isolation features wrapped around it.</li>
+<li>Why breakouts come far more often from configuration than from kernel exploits.</li>
+<li>The settings that shrink a container: non-root, no capabilities, read-only, no host access.</li>
+<li>Images as attack surface: what they contain, what they leak, and how small they can be.</li>
+<li>Sandboxed runtimes for the workloads that deserve more than a shared kernel.</li>
+</ul>
+</blockquote>
+<h2 id="the-incident">The incident</h2>
+<p><em>(Illustrative.)</em> A platform review of the EKS workloads, prompted by chapters 21 and 25, lists four container findings:</p>
+<ol>
+<li><strong>The image builder pod mounts the node's container runtime socket</strong>, so CI jobs can build images &quot;without Docker-in-Docker&quot;.</li>
+<li><strong>Every service image is based on a full Linux distribution</strong> with a shell, a package manager and <code>curl</code>.</li>
+<li><strong>No pod sets a <code>securityContext</code></strong>, so every container runs as root with the runtime's default capabilities.</li>
+<li><strong>The thumbnail service from chapter 21</strong>, which parses customer files with a native library, runs in the same node pool, with the same kernel, as the ledger.</li>
+</ol>
+<h2 id="how-it-works">How it works</h2>
+<h3 id="a-container-is-a-process">A container is a process</h3>
+<p>Martin and Hausenblas quote Christian Brauner and Stéphane Graber: a container is a <strong>userspace fiction</strong>. There is no single &quot;container&quot; object in the kernel, only features bundled around an ordinary process (<em>Hacking Kubernetes</em>, ch. 2; <a href="/book-digest/hacking-kubernetes/hk-02-pod-level-resources/">Hacking Kubernetes 2: Pod-Level Resources</a>):</p>
+<table>
+<thead>
+<tr>
+<th>Feature</th>
+<th>What it changes</th>
+<th>Example</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><strong>Namespaces</strong></td>
+<td>what the process can <strong>see</strong></td>
+<td>its own process tree, mounts, network, hostname, user IDs</td>
+</tr>
+<tr>
+<td><strong>cgroups</strong></td>
+<td>what it can <strong>consume</strong></td>
+<td>CPU, memory, process count</td>
+</tr>
+<tr>
+<td><strong>Capabilities</strong></td>
+<td>which slices of root's power it holds</td>
+<td><code>NET_BIND_SERVICE</code> without the rest</td>
+</tr>
+<tr>
+<td><strong>LSMs and seccomp</strong></td>
+<td>which actions and system calls policy allows</td>
+<td>an AppArmor profile; a seccomp filter</td>
+</tr>
+</tbody>
+</table>
+<p>The Keep adds the consequence of the first two rows: namespaces hide things, cgroups ration them, and neither changes the fact that every container on a node shares <strong>one kernel</strong> (<em>Cybersecurity: The Keep</em>, ch. 26). The Keep's checked milestones date the parts: Linux namespaces from 2002, cgroups contributed by Google in 2007, LXC in 2008 and Docker in 2013 (<code>research/milestones.md</code>).</p>
+<p><img src="/book-digest/cybersecurity-engineered/img/ch27-container.svg" alt="A container: one process, four kinds of fence, one shared kernel" loading="lazy" /></p>
+<h3 id="breakouts-are-mostly-configuration">Breakouts are mostly configuration</h3>
+<p>Martin and Hausenblas's verdict is that container breakout happens far more through <strong>misconfiguration</strong> than through kernel exploits (hk-02). The Keep makes the same point with a bind mount: mounting part of the host's filesystem into a container is a deliberate hole in the mount namespace, and once it exists, isolation is irrelevant for those paths (ch. 26). The worst cases:</p>
+<ul>
+<li><strong><code>privileged: true</code></strong> disables every namespace but the process one, unmasks virtual filesystems, disables LSMs and grants all capabilities. Martin and Hausenblas report Liz Rice calling it the most dangerous flag in the history of computing (paraphrase) (hk-02).</li>
+<li><strong>A mounted runtime socket.</strong> In Kubernetes Goat's breakout scenario, a web app's command-injection bug plus a mounted containerd socket gave control of every container and image on the node: a client talking to that socket is effectively the node's administrator (Kubernetes Goat; <a href="/book-digest/kubernetes-goat/kgoat-02-breakout-and-lateral-movement/">Kubernetes Goat 02: Breakout and Lateral Movement</a>). Finding 1 is this.</li>
+<li><strong>Writable <code>hostPath</code> mounts</strong> and host namespaces (<code>hostPID</code>, <code>hostNetwork</code>, <code>hostIPC</code>), each of which hands a container part of the host (hk-02).</li>
+<li><strong>Dangerous capabilities</strong> such as <code>SYS_ADMIN</code>, <code>SYS_PTRACE</code> and <code>DAC_OVERRIDE</code> (chapter 22).</li>
+</ul>
+<p>Root matters even without these. Without root, and sometimes <code>CAP_SYS_ADMIN</code>, many breakouts in Martin and Hausenblas's book are nullified, because an unprivileged process must first escalate inside the container (hk-02). Madden's table says the same thing from the other side: running as root inside a container is host root, and can sometimes escape (<em>API Security in Action</em>, ch. 10; <a href="/book-digest/api-security-in-action/asia-10-microservice-apis-in-kubernetes/">API Security in Action 10: Microservice APIs in Kubernetes</a>).</p>
+<h3 id="the-hardened-securitycontext">The hardened <code>securityContext</code></h3>
+<p>Martin and Hausenblas call the <code>securityContext</code> the strongest defence against breakout and the first defence after a remote-code-execution bug (hk-02). The settings, with what each prevents:</p>
+<ul>
+<li><strong><code>runAsNonRoot: true</code></strong> and a high, non-zero <code>runAsUser</code>: no accidental root. They note <code>runAsNonRoot</code> alone stops many of the breakouts in their book.</li>
+<li><strong><code>allowPrivilegeEscalation: false</code></strong>: no gaining privileges through setuid files (Madden, ch. 10).</li>
+<li><strong><code>capabilities: drop: [ALL]</code></strong>, then add back only what is needed.</li>
+<li><strong><code>readOnlyRootFilesystem: true</code></strong>: stops some drive-by changes, though they warn it is <strong>not a boundary</strong>, since code can run from memory and <code>/tmp</code> and <code>/dev/shm</code> stay writable.</li>
+<li><strong><code>seccompProfile</code></strong>: the runtime's default profile at least; they note containerd's default has blocked some runtime zero-days.</li>
+<li><strong>Never</strong> <code>privileged</code>, host namespaces, or writable <code>hostPath</code>.</li>
+</ul>
+<p><img src="/book-digest/cybersecurity-engineered/img/ch27-settings.svg" alt="What each setting takes away" loading="lazy" /></p>
+<h3 id="images">Images</h3>
+<p>The image is the container's file system, so everything in it is available to an attacker who gets code running. Madden's example uses a multi-stage build that copies only the application into Google's <strong>distroless</strong> Java image, which has no shell or package manager; as he puts it, an attacker &quot;would be quite happy to find curl&quot; (ch. 10). Martin and Hausenblas give a concrete reason to remove Bash: a common reverse shell relies on Bash's virtual <code>/dev/tcp/</code> file system, which <code>sh</code> lacks (hk-02). Finding 2 leaves all of these tools in place.</p>
+<p>Images also leak. Piper's flAWS 2 showed that an image's metadata records the build commands, so a secret written during a build is readable by anyone who can pull the image (chapter 26; <a href="/book-digest/flaws-cloud/flaws-02-flaws2-attacker-path/">flAWS 02: flAWS 2 Attacker Path</a>). And images age: Martin and Hausenblas treat CVE scanning of images as minimum viable security, with SBOMs and signing on top (ch. 4; chapter 29).</p>
+<h3 id="sandboxed-runtimes">Sandboxed runtimes</h3>
+<p>Every container on a node shares its kernel, so a kernel bug reachable from one container threatens all of them. <strong>Sandboxes</strong> put a smaller layer between the workload and the host kernel: <strong>gVisor</strong> (a user-space kernel in Go), <strong>Firecracker</strong> (a minimal virtual machine monitor in Rust) and <strong>Kata Containers</strong> (a VM per pod). Martin and Hausenblas recommend them for <strong>sensitive</strong> workloads and for <strong>untrusted</strong> ones that handle risky input, using Kubernetes <code>RuntimeClass</code> to choose them per pod, while noting that misconfiguration on web-facing software remains the likelier risk, so fix that first (ch. 3; <a href="/book-digest/hacking-kubernetes/hk-03-container-runtime-isolation/">Hacking Kubernetes 3: Container Runtime Isolation</a>). Finding 4, a native parser of customer files, is exactly their &quot;untrusted input&quot; case.</p>
+<h2 id="the-attack">The attack</h2>
+<p><em>(Illustrative, concept level.)</em> An attacker finds a command-injection bug in a CI plugin that runs inside the image builder pod. Through the mounted runtime socket they start a new container on the node with the host's root file system mounted, read the node's kubelet credentials, and from there reach every pod on the node, including the ledger's.</p>
+<h2 id="the-fix">The fix</h2>
+<p><strong>Build images without the node's runtime.</strong> Remove the socket mount and use a rootless or daemonless builder, as Kubernetes Goat advises (kgoat-02).</p>
+<p><strong>Make images small.</strong> A multi-stage build with a distroless runtime image, in the style of Madden's <em>(illustrative; image names and tags are not verified against current releases (unverified))</em>:</p>
+<pre class="hl"><code><span class="c"># Dockerfile</span>
+<span class="k">FROM</span><span class="w"> </span><span class="s">eclipse-temurin:25-jdk</span><span class="w"> </span><span class="k">AS</span><span class="w"> </span><span class="s">build</span>
+<span class="k">WORKDIR</span><span class="w"> </span><span class="s">/src</span>
+<span class="k">COPY</span><span class="w"> </span>.<span class="w"> </span>.
+<span class="k">RUN</span><span class="w"> </span>./mvnw<span class="w"> </span>-q<span class="w"> </span>package<span class="w"> </span>-DskipTests
+
+<span class="k">FROM</span><span class="w"> </span><span class="s">gcr.io/distroless/java25-debian12:nonroot</span>
+<span class="k">COPY</span><span class="w"> </span>--from<span class="o">=</span>build<span class="w"> </span>/src/target/ledger.jar<span class="w"> </span>/app/ledger.jar
+<span class="k">ENTRYPOINT</span><span class="w"> </span><span class="p">[</span><span class="s2">"java"</span><span class="p">,</span><span class="w"> </span><span class="s2">"-jar"</span><span class="p">,</span><span class="w"> </span><span class="s2">"/app/ledger.jar"</span><span class="p">]</span>
+</code></pre>
+<p>No secrets in any <code>RUN</code> or <code>COPY</code> step; secrets arrive at run time (chapter 8).</p>
+<p><strong>Set the <code>securityContext</code> on every pod</strong> <em>(illustrative)</em>:</p>
+<pre class="hl"><code><span class="c1"># ledger-deployment.yaml (excerpt)</span>
+<span class="nt">spec</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">template</span><span class="p">:</span>
+<span class="w">    </span><span class="nt">spec</span><span class="p">:</span>
+<span class="w">      </span><span class="nt">automountServiceAccountToken</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">false</span>
+<span class="w">      </span><span class="nt">securityContext</span><span class="p">:</span>
+<span class="w">        </span><span class="nt">runAsNonRoot</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">true</span>
+<span class="w">        </span><span class="nt">runAsUser</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">10001</span>
+<span class="w">        </span><span class="nt">seccompProfile</span><span class="p">:</span>
+<span class="w">          </span><span class="nt">type</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">RuntimeDefault</span>
+<span class="w">      </span><span class="nt">containers</span><span class="p">:</span>
+<span class="w">        </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">ledger</span>
+<span class="w">          </span><span class="nt">image</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">registry.example/ledger@sha256:&lt;digest&gt;</span>
+<span class="w">          </span><span class="nt">securityContext</span><span class="p">:</span>
+<span class="w">            </span><span class="nt">allowPrivilegeEscalation</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">false</span>
+<span class="w">            </span><span class="nt">readOnlyRootFilesystem</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">true</span>
+<span class="w">            </span><span class="nt">capabilities</span><span class="p">:</span>
+<span class="w">              </span><span class="nt">drop</span><span class="p">:</span>
+<span class="w">                </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">ALL</span>
+<span class="w">          </span><span class="nt">volumeMounts</span><span class="p">:</span>
+<span class="w">            </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">tmp</span>
+<span class="w">              </span><span class="nt">mountPath</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">/tmp</span>
+<span class="w">      </span><span class="nt">volumes</span><span class="p">:</span>
+<span class="w">        </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">tmp</span>
+<span class="w">          </span><span class="nt">emptyDir</span><span class="p">:</span><span class="w"> </span><span class="p p-Indicator">{}</span>
+</code></pre>
+<p>The writable <code>emptyDir</code> gives the JVM a temporary directory without making the root file system writable. <code>automountServiceAccountToken: false</code> follows the EKS guide's advice for pods that never call the Kubernetes API (chapter 25). Chapter 28 shows how to make these settings mandatory rather than hoped for.</p>
+<p><strong>Sandbox the thumbnail service.</strong> Run it with a sandboxed <code>RuntimeClass</code> in its own node pool, combining chapter 21's isolation with a separate kernel.</p>
+<p>What these choices cost:</p>
+<ul>
+<li><strong>Distroless images are harder to debug</strong>: no shell to <code>exec</code> into. Ephemeral debug containers or good logs have to replace it.</li>
+<li><strong>Read-only root file systems</strong> break software that writes to unexpected paths, each of which needs a volume.</li>
+<li><strong>Sandboxes</strong> cost startup time and compatibility (hk-03).</li>
+</ul>
+<h2 id="reviewing-for-it">Reviewing for it</h2>
+<ul>
+<li>Does any pod mount a runtime socket, a writable <code>hostPath</code>, or use host namespaces?</li>
+<li>Is any pod <code>privileged</code>? Which pods add capabilities, and which?</li>
+<li>Does every pod run as non-root with privilege escalation disabled?</li>
+<li>What is in each image: a shell, a package manager, network tools? When was each base image last rebuilt?</li>
+<li>Could any build step have written a secret into an image layer?</li>
+<li>Which workloads parse untrusted input, and do they share nodes with sensitive ones?</li>
+</ul>
+<h2 id="try-it">Try it</h2>
+<ol>
+<li>Run <code>docker history --no-trunc &lt;image&gt;</code> on one of your images and read every build command.</li>
+<li>Start a container with and without <code>--cap-drop ALL</code> and <code>--read-only</code> and see what breaks.</li>
+<li>Try <code>kubectl exec</code> into a distroless pod and note what is missing.</li>
+<li>Run Kubesec or kubeaudit against a test cluster's manifests (hk-02).</li>
+</ol>
+<h2 id="sources">Sources</h2>
+<ul>
+<li>Andrew Martin and Michael Hausenblas, <em>Hacking Kubernetes</em> (O'Reilly, 2021): chapter 2 (containers as a userspace fiction, misconfiguration over exploits, <code>privileged</code>, capabilities, hardened <code>securityContext</code>, removing Bash), chapter 3 (sandboxes, RuntimeClass) and chapter 4 (image scanning). Digests: <a href="/book-digest/hacking-kubernetes/hk-02-pod-level-resources/">Hacking Kubernetes 2: Pod-Level Resources</a>, <a href="/book-digest/hacking-kubernetes/hk-03-container-runtime-isolation/">Hacking Kubernetes 3: Container Runtime Isolation</a>, <a href="/book-digest/hacking-kubernetes/hk-04-applications-and-supply-chain/">Hacking Kubernetes 4: Applications and Supply Chain</a>. <a href="https://learning.oreilly.com/library/view/hacking-kubernetes/9781492081722/" target="_blank" rel="noopener noreferrer">https://learning.oreilly.com/library/view/hacking-kubernetes/9781492081722/</a></li>
+<li>Neil Madden, <em>API Security in Action</em> (Manning, 2021), chapter 10: distroless images, multi-stage builds, the securityContext settings table. Digest: <a href="/book-digest/api-security-in-action/asia-10-microservice-apis-in-kubernetes/">API Security in Action 10: Microservice APIs in Kubernetes</a>.</li>
+<li>Madhu Akula, Kubernetes Goat: runtime-socket breakout scenario. Digest: <a href="/book-digest/kubernetes-goat/kgoat-02-breakout-and-lateral-movement/">Kubernetes Goat 02: Breakout and Lateral Movement</a>. <a href="https://madhuakula.com/kubernetes-goat/docs/" target="_blank" rel="noopener noreferrer">https://madhuakula.com/kubernetes-goat/docs/</a></li>
+<li>Scott Piper, flAWS 2: build commands in image metadata. Digest: <a href="/book-digest/flaws-cloud/flaws-02-flaws2-attacker-path/">flAWS 02: flAWS 2 Attacker Path</a>. <a href="http://flaws2.cloud/" target="_blank" rel="noopener noreferrer">http://flaws2.cloud/</a></li>
+<li><em>Cybersecurity: The Keep</em> (the author's earlier book), chapter 26 &quot;The Quarantine House&quot; (namespaces, cgroups, shared kernel, bind mounts) and checked <code>research/milestones.md</code> (namespaces 2002, cgroups 2007, LXC 2008, Docker 2013).</li>
+</ul>
+<nav class="pager"><a href="/book-digest/cybersecurity-engineered/ce-26-cloud-misconfiguration-and-detection/">&larr; Chapter 26: Cloud Misconfiguration and Detection</a><a href="/book-digest/cybersecurity-engineered/">Contents</a><a href="/book-digest/cybersecurity-engineered/ce-28-attacking-and-defending-kubernetes/">Chapter 28: Attacking and Defending Kubernetes &rarr;</a></nav></main>
+<style>
+main img{cursor:zoom-in}
+#zb{position:fixed;inset:0;background:rgba(0,0,0,.92);z-index:9999;display:none;touch-action:none;overflow:hidden}
+#zb img{position:absolute;left:0;top:0;transform-origin:0 0;max-width:none;background:#fff;border-radius:6px;user-select:none;-webkit-user-drag:none;cursor:grab}
+#zx{position:fixed;top:10px;right:12px;z-index:10000;display:none;font:600 15px system-ui;color:#fff;background:rgba(255,255,255,.18);border:0;border-radius:20px;padding:8px 14px}
+</style>
+<div id="zb"></div><button id="zx" aria-label="Close">Close</button>
+<script>
+(function(){
+var zb=document.getElementById('zb'),zx=document.getElementById('zx'),im=null,s=1,x=0,y=0,mn=1,P={},d0=0,s0=1,last=0,moved=false;
+function ap(){im.style.transform='translate('+x+'px,'+y+'px) scale('+s+')';}
+function fit(){var W=zb.clientWidth,H=zb.clientHeight,w=im.naturalWidth||W,h=im.naturalHeight||H;mn=Math.min(W/w,H/h,1);im.style.width=w+'px';im.style.height=h+'px';s=mn;x=(W-w*s)/2;y=(H-h*s)/2;ap();}
+function clamp(){var W=zb.clientWidth,H=zb.clientHeight,w=im.naturalWidth*s,h=im.naturalHeight*s;x=w<=W?(W-w)/2:Math.min(0,Math.max(W-w,x));y=h<=H?(H-h)/2:Math.min(0,Math.max(H-h,y));}
+function zoomAt(cx,cy,ns){ns=Math.max(mn,Math.min(ns,mn*8));x=cx-(cx-x)*ns/s;y=cy-(cy-y)*ns/s;s=ns;clamp();ap();}
+function open(src,alt){im=new Image();im.alt=alt||'';im.draggable=false;zb.innerHTML='';zb.appendChild(im);zb.style.display='block';zx.style.display='block';document.body.style.overflow='hidden';im.onload=fit;im.src=src;if(im.complete&&im.naturalWidth)fit();}
+function close(){zb.style.display='none';zx.style.display='none';zb.innerHTML='';document.body.style.overflow='';P={};}
+document.addEventListener('click',function(e){var t=e.target;if(t.tagName==='IMG'&&t.closest('main')&&zb.style.display!=='block'){e.preventDefault();open(t.currentSrc||t.src,t.alt);}});
+zx.addEventListener('click',close);
+document.addEventListener('keydown',function(e){if(e.key==='Escape')close();});
+zb.addEventListener('wheel',function(e){e.preventDefault();zoomAt(e.clientX,e.clientY,s*(e.deltaY<0?1.15:1/1.15));},{passive:false});
+zb.addEventListener('pointerdown',function(e){zb.setPointerCapture(e.pointerId);P[e.pointerId]={x:e.clientX,y:e.clientY};moved=false;var k=Object.keys(P);if(k.length===2){var a=P[k[0]],b=P[k[1]];d0=Math.hypot(a.x-b.x,a.y-b.y);s0=s;}});
+zb.addEventListener('pointermove',function(e){if(!P[e.pointerId])return;var k=Object.keys(P),o=P[e.pointerId];if(k.length===1){x+=e.clientX-o.x;y+=e.clientY-o.y;if(Math.abs(e.clientX-o.x)+Math.abs(e.clientY-o.y)>2)moved=true;P[e.pointerId]={x:e.clientX,y:e.clientY};clamp();ap();}else if(k.length===2){P[e.pointerId]={x:e.clientX,y:e.clientY};var a=P[k[0]],b=P[k[1]];moved=true;zoomAt((a.x+b.x)/2,(a.y+b.y)/2,s0*Math.hypot(a.x-b.x,a.y-b.y)/d0);}});
+function up(e){if(!P[e.pointerId])return;var wasOne=Object.keys(P).length===1;delete P[e.pointerId];if(wasOne&&!moved){var n=Date.now();if(n-last<300){zoomAt(e.clientX,e.clientY,s>mn*1.5?mn:mn*3);last=0;}else last=n;}}
+zb.addEventListener('pointerup',up);zb.addEventListener('pointercancel',function(e){delete P[e.pointerId];});
+})();
+</script>
+<script>
+(function(){var d=document.documentElement,b=document.getElementById('th');if(!b)return;
+var mq=window.matchMedia?matchMedia('(prefers-color-scheme: dark)'):null;
+function cur(){return d.getAttribute('data-theme')||(mq&&mq.matches?'dark':'light');}
+function lab(){b.textContent=cur()==='dark'?'Light':'Dark';}
+b.addEventListener('click',function(){var n=cur()==='dark'?'light':'dark';d.setAttribute('data-theme',n);try{localStorage.setItem('theme',n);}catch(e){}lab();});
+if(mq&&mq.addEventListener)mq.addEventListener('change',lab);lab();})();
+</script>
+<script>
+(function(){
+var h=document.documentElement;
+if(!/(^|\s)k(\s|$)/.test(h.className))return;
+try{
+var main=document.querySelector('main');if(!main)return;
+var G=32,W=0,PH=0,pg=0,np=1,fs=1.25,KEY='kpg:'+location.pathname,tm=null;
+function ls(k,v){try{if(v===undefined)return localStorage.getItem(k);localStorage.setItem(k,v);}catch(e){}return null;}
+var s0=parseFloat(ls('kfs'));if(s0>0.8&&s0<2.6)fs=s0;
+var kpn=main.querySelector('#kpn'),dP=kpn?kpn.getAttribute('data-prev'):'',dN=kpn?kpn.getAttribute('data-next'):'',lP=kpn?kpn.getAttribute('data-pl'):'',lN=kpn?kpn.getAttribute('data-nl'):'';
+var kp=document.createElement('div');kp.id='kp';
+while(main.firstChild)kp.appendChild(main.firstChild);
+main.appendChild(kp);
+var f=document.createElement('div');f.id='kf';
+// One bar at the top, so the whole screen below it is for reading: the site's own links (Index, Contents) first, then the page controls
+var nav='',tl=document.querySelectorAll('.top a.btn');
+for(var t=0;t<tl.length;t++){if(tl[t].id==='kt'||tl[t].getAttribute('aria-label'))continue;nav+='<a href="'+tl[t].getAttribute('href')+'">'+(tl[t].textContent||'').replace(/^\s*\u2630\s*/,'')+'</a>';}
+f.innerHTML=nav+'<button id="kfm" type="button">A&minus;</button><button id="kfp" type="button">A+</button><button id="kpv" type="button">&lsaquo; Back</button><span id="kn">1 / 1</span><button id="knx" type="button">Next &rsaquo;</button><a href="?kindle=0">Exit</a>';
+main.parentNode.insertBefore(f,main);
+h.className+=' kp';
+var kn=document.getElementById('kn'),bp=document.getElementById('kpv'),bn=document.getElementById('knx');
+function lay(keep){
+  var fr=np>1?pg/(np-1):0;
+  document.body.style.height=window.innerHeight+'px';
+  document.body.style.fontSize=fs+'em';
+  var cs=getComputedStyle(main);
+  W=Math.floor(main.clientWidth-parseFloat(cs.paddingLeft)-parseFloat(cs.paddingRight));
+  PH=Math.floor(main.clientHeight-parseFloat(cs.paddingTop)-parseFloat(cs.paddingBottom));
+  if(W<100||PH<100)return;
+  kp.style.width=W+'px';kp.style.height=PH+'px';
+  kp.style.webkitColumnWidth=W+'px';kp.style.columnWidth=W+'px';
+  kp.style.webkitColumnGap=G+'px';kp.style.columnGap=G+'px';
+  var im=kp.getElementsByTagName('img');
+  for(var i=0;i<im.length;i++)im[i].style.maxHeight=(PH-12)+'px';
+  var r0=kp.getBoundingClientRect().left,le=kp.lastElementChild,rt=le?le.getBoundingClientRect().right-r0:0;
+  var w=Math.max(kp.scrollWidth,rt);
+  np=Math.max(1,Math.ceil((w+G-4)/(W+G)));
+  pg=keep===false?pg:Math.round(fr*(np-1));
+  pg=Math.max(0,Math.min(np-1,pg));
+}
+function show(){
+  var tx='translateX('+(-pg*(W+G))+'px)';
+  kp.style.webkitTransform=tx;kp.style.transform=tx;
+  kn.textContent=(pg+1)+' / '+np;
+  bp.disabled=pg<=0&&!dP;bn.disabled=pg>=np-1&&!dN;
+  bp.innerHTML=(pg<=0&&dP)?'&lsaquo; Previous '+lP:'&lsaquo; Back';
+  bn.innerHTML=(pg>=np-1&&dN)?'Next '+lN+' &rsaquo;':'Next &rsaquo;';
+  main.scrollLeft=0;main.scrollTop=0;window.scrollTo(0,0);
+  ls(KEY,np>1?String(pg/(np-1)):'0');
+}
+function go(n){pg=Math.max(0,Math.min(np-1,n));show();}
+// At the last page Next goes on to the next chapter (or the next book); at the first page Back goes to the end of the previous one
+function leave(href,toEnd){try{var u=document.createElement('a');u.href=href;ls('kpg:'+u.pathname,toEnd?'1':'0');}catch(e){}location.href=href;}
+function nextP(){if(pg<np-1)go(pg+1);else if(dN)leave(dN,false);}
+function prevP(){if(pg>0)go(pg-1);else if(dP)leave(dP,true);}
+function sched(){clearTimeout(tm);tm=setTimeout(function(){lay(true);show();},60);}
+function toId(id){
+  var el=id&&document.getElementById(id);if(!el)return false;
+  var d=el.getBoundingClientRect().left-kp.getBoundingClientRect().left;
+  go(Math.floor((d+2)/(W+G)));return true;
+}
+function closest(n,sel){
+  var m=Element.prototype.matches||Element.prototype.webkitMatchesSelector||Element.prototype.msMatchesSelector;
+  while(n&&n.nodeType===1){if(m.call(n,sel))return n;n=n.parentNode;}
+  return null;
+}
+lay(false);
+var hid=location.hash?decodeURIComponent(location.hash.slice(1)):'';
+if(!(hid&&toId(hid))){
+  var sv=parseFloat(ls(KEY));
+  if(sv>=0&&sv<=1)pg=Math.round(sv*(np-1));
+  show();
+}
+document.addEventListener('click',function(e){
+  var n=e.target,a=closest(n,'a[href^="#"]');
+  if(a&&closest(a,'#kp')){e.preventDefault();toId(decodeURIComponent(a.getAttribute('href').slice(1)));return;}
+  if(closest(n,'a,button,summary,input,#kf,#zb,#zx,.top')||n.tagName==='IMG')return;
+  if(e.clientX/window.innerWidth<0.3)prevP();else nextP();
+});
+bp.addEventListener('click',prevP);
+bn.addEventListener('click',nextP);
+document.getElementById('kfm').addEventListener('click',function(){fs=Math.max(0.9,Math.round((fs-0.1)*10)/10);ls('kfs',String(fs));lay(true);show();});
+document.getElementById('kfp').addEventListener('click',function(){fs=Math.min(2.4,Math.round((fs+0.1)*10)/10);ls('kfs',String(fs));lay(true);show();});
+document.addEventListener('keydown',function(e){
+  var k=e.key;
+  if(k==='ArrowRight'||k==='PageDown'||k===' ')nextP();
+  else if(k==='ArrowLeft'||k==='PageUp')prevP();
+});
+main.addEventListener('scroll',function(){main.scrollLeft=0;main.scrollTop=0;});
+window.addEventListener('resize',sched);window.addEventListener('orientationchange',sched);window.addEventListener('load',sched);
+document.addEventListener('toggle',sched,true);
+kp.addEventListener('load',function(e){if(e.target&&e.target.tagName==='IMG')sched();},true);
+}catch(err){h.className=h.className.replace(/(^|\s)kp(\s|$)/,' ');}
+})();
+</script></body></html>

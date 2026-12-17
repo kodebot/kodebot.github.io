@@ -1,0 +1,309 @@
+<!doctype html>
+<html lang="en-GB"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex,nofollow,noarchive,nosnippet">
+<meta name="referrer" content="no-referrer">
+<title>Chapter 20: Rate Limits, Gateways and Service-to-Service Security</title>
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/book-digest/style.css">
+<script>
+(function(){var d=document.documentElement,q=location.search,m=null;
+try{var th=localStorage.getItem('theme');if(th=='dark'||th=='light')d.setAttribute('data-theme',th);}catch(e){}
+try{if(/[?&]kindle=1/.test(q)){localStorage.setItem('kmode','1');document.cookie='kmode=1;path=/book-digest;max-age=31536000';}
+else if(/[?&]kindle=0/.test(q)){localStorage.setItem('kmode','0');document.cookie='kmode=0;path=/book-digest;max-age=31536000';}}catch(e){}
+try{m=localStorage.getItem('kmode');}catch(e){}
+if(m===null){var c=document.cookie.match(/(?:^|; )kmode=(\d)/);if(c)m=c[1];}
+if(/[?&]kindle=1/.test(q))m='1';else if(/[?&]kindle=0/.test(q))m='0';
+if(m==='1'||(m!=='0'&&/Kindle|Silk|KF[A-Z]{2,}|Kobo/i.test(navigator.userAgent))){d.className+=' k';d.setAttribute('data-theme','light');}})();
+</script></head><body>
+<div class="top"><a class="btn" href="/book-digest/">&#9776; Index</a><a class="btn" href="/book-digest/cybersecurity-engineered/">Contents</a><span class="ttl">Cybersecurity, Engineered (working title, draft)</span><span class="sp"></span><a class="btn" href="/book-digest/cybersecurity-engineered/ce-19-the-api-attack-surface/" aria-label="Previous">&lsaquo; Prev</a><a class="btn" href="/book-digest/cybersecurity-engineered/ce-21-memory-corruption/" aria-label="Next">Next &rsaquo;</a><button class="btn" id="th" type="button" title="Switch between light and dark theme">Dark</button><a class="btn" id="kt" href="?kindle=1" title="Page-turning view for e-readers">Kindle</a></div>
+<main>
+<div id="kpn" hidden data-prev="/book-digest/cybersecurity-engineered/ce-19-the-api-attack-surface/" data-pl="chapter" data-next="/book-digest/cybersecurity-engineered/ce-21-memory-corruption/" data-nl="chapter"></div><h1 id="chapter-20-rate-limits-gateways-and-service-to-service-security">Chapter 20: Rate Limits, Gateways and Service-to-Service Security</h1>
+<blockquote>
+<p><strong>In this chapter</strong></p>
+<ul>
+<li>Why every request needs a cost ceiling, and where rate limits belong.</li>
+<li>What an API gateway is good for, and what it cannot fix.</li>
+<li>Authenticating services to each other: API keys, client credentials, mutual TLS.</li>
+<li>Passing the user's identity downstream so an internal service does not become a confused deputy.</li>
+<li>Network policies as the last barrier against lateral movement.</li>
+</ul>
+</blockquote>
+<h2 id="the-incident">The incident</h2>
+<p><em>(Illustrative.)</em> A bad weekend for the savings platform:</p>
+<ol>
+<li><strong>An SMS bill.</strong> The &quot;send me a one-time passcode&quot; endpoint has no rate limit. A script requests codes for thousands of phone numbers, and the platform pays for every message. This is the API4 risk from chapter 19.</li>
+<li><strong>A trusted caller.</strong> The ledger service accepts any request from inside the cluster that presents a shared API key. The key is in an environment variable of six services. When the document service from chapter 17 is exploited, the attacker uses that key to call the ledger directly.</li>
+<li><strong>Plain HTTP inside.</strong> TLS ends at the load balancer (chapter 7); pod-to-pod traffic is unencrypted and unauthenticated, so any pod can call any other.</li>
+</ol>
+<h2 id="how-it-works">How it works</h2>
+<h3 id="rate-limiting-the-first-decision">Rate limiting: the first decision</h3>
+<p>Madden places <strong>rate limiting first</strong> among an API's security controls, before authentication, audit logging and access control, and states the first rule of availability: never let unauthenticated requests consume significant resources (<em>API Security in Action</em>, ch. 3; <a href="/book-digest/api-security-in-action/asia-03-securing-the-natter-api/">API Security in Action 3: Securing the Natter API</a>). Network-level floods are handled by firewalls and DoS-protection services; application-layer attacks send valid requests at a high rate, so every request must be counted and the excess rejected with <strong>429 Too Many Requests</strong> and a <code>Retry-After</code> header.</p>
+<p>He recommends limits at more than one layer:</p>
+<ul>
+<li><strong>At the edge</strong> (load balancer, gateway or ingress), as the first line.</li>
+<li><strong>On each server</strong> as well, for defence in depth, with each server's limit set to its share of the total and below what it can really handle (1,000 requests per second across 10 servers is about 100 each).</li>
+</ul>
+<p>OWASP's API4 widens the reason: each request costs bandwidth, CPU, memory or <strong>paid services</strong> such as SMS, email or biometric checks, so missing limits cause runaway cost as well as denial of service (<a href="/book-digest/owasp-api-security-top-10/owasp-api-top-10/">OWASP API Security Top 10 (2023)</a>). Finding 1 needs a limit per phone number and per caller, not only a global one, because a global limit lets the attacker spread requests across many numbers until the limit is reached for everyone.</p>
+<h3 id="how-a-gateway-limits-traffic">How a gateway limits traffic</h3>
+<p>Raje describes AWS API Gateway's two rates (<em>Security and Microservice Architecture on AWS</em>, ch. 6; <a href="/book-digest/security-and-microservice-architecture-on-aws/sma-06-public-facing-services/">Security and Microservice Architecture on AWS 6: Public-Facing Services</a>):</p>
+<ul>
+<li>a <strong>sustained rate</strong>, the long-term average;</li>
+<li>a <strong>burst rate</strong>, computed by a <strong>token bucket</strong> whose size is the burst limit.</li>
+</ul>
+<p>With a burst limit of 5,000, 10,000 requests spread evenly over a second are all served, but 10,000 arriving in the first millisecond see 5,000 served and the rest throttled. Per-client limits come from <strong>usage plans</strong>, which identify clients by API key. He notes that throttled requests are still charged, so a gateway limit caps damage to the services behind it, not the gateway bill.</p>
+<p><img src="/book-digest/cybersecurity-engineered/img/ch20-bucket.svg" alt="A token bucket: bursts up to the bucket size, then the refill rate" loading="lazy" /></p>
+<h3 id="what-a-gateway-is-and-is-not">What a gateway is, and is not</h3>
+<p>A gateway is a specialised reverse proxy that makes many APIs look like one and can handle authentication, rate limiting, TLS and routing (asia-01; <a href="/book-digest/api-security-in-action/asia-01-what-is-api-security/">API Security in Action 1: What Is API Security?</a>). Raje's edge design makes it the <strong>only</strong> path in for end users, with a bastion host as the only path for maintainers (sma-06). Madden's limit is the important half: a gateway cannot fix poor security in the API itself, and a misconfigured gateway adds risk of its own (asia-01). Chapter 19's forgotten <code>/v1</code> route was a gateway misconfiguration.</p>
+<h3 id="authenticating-services">Authenticating services</h3>
+<p>Service accounts are often <strong>more privileged</strong> than users, so Madden argues they deserve <strong>stronger</strong> credentials (ch. 11; <a href="/book-digest/api-security-in-action/asia-11-securing-service-to-service-apis/">API Security in Action 11: Securing service-to-service APIs</a>). His options, from simplest to strongest:</p>
+<table>
+<thead>
+<tr>
+<th>Option</th>
+<th>How the service proves itself</th>
+<th>Weakness</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>API key or JWT bearer token</td>
+<td>presents a secret or token</td>
+<td>anyone who copies it can use it</td>
+</tr>
+<tr>
+<td>OAuth2 client credentials</td>
+<td>gets a token from the authorisation server</td>
+<td>still a bearer token</td>
+</tr>
+<tr>
+<td><strong>Mutual TLS</strong></td>
+<td>proves possession of a private key in the handshake</td>
+<td>needs a PKI</td>
+</tr>
+</tbody>
+</table>
+<p>Mutual TLS is stronger because of <code>CertificateVerify</code>: the client signs the transcript of the whole handshake, which proves it holds the private key and binds the proof to this one connection, so it cannot be replayed (asia-11). <strong>Certificate-bound access tokens</strong> (RFC 8705) extend this to OAuth: the token records a hash of the client's certificate, so a stolen token is useless without the private key.</p>
+<p>Running a PKI for every service is work, which is why Madden and Raje both point to a <strong>service mesh</strong>: sidecar proxies beside each pod handle certificates and upgrade pod-to-pod HTTP to mTLS without application changes (asia-10, <a href="/book-digest/api-security-in-action/asia-10-microservice-apis-in-kubernetes/">API Security in Action 10: Microservice APIs in Kubernetes</a>; Raje ch. 7, <a href="/book-digest/security-and-microservice-architecture-on-aws/sma-07-security-in-transit/">Security and Microservice Architecture on AWS 7: Security in Transit</a>). Raje notes mTLS at the gateway is common in business-to-business APIs and standards such as open banking (sma-06).</p>
+<h3 id="confused-deputies-inside-the-cluster">Confused deputies inside the cluster</h3>
+<p>A service that calls a backend with <strong>its own, more privileged credentials</strong> while serving a user is a candidate <strong>confused deputy</strong>. Madden's example is a 2018 Kubernetes API server flaw: the API server opened a backend connection with cluster-admin-level credentials, and an attacker could keep it open and send their own commands (ch. 11). The fix is to pass the <strong>original request's context</strong>: service authentication shows the request comes from a trusted service, and the <strong>user's</strong> identity decides what is permitted.</p>
+<p>Passing the user's own token everywhere has costs: introspection at every hop, and any compromised service can reuse it. Madden's <strong>phantom token</strong> pattern resolves this inside a trust boundary: the gateway introspects the customer's opaque token once and forwards a <strong>short-lived signed JWT</strong> to the services, which can verify it but not mint it (ch. 11).</p>
+<p><img src="/book-digest/cybersecurity-engineered/img/ch20-service-calls.svg" alt="Service-to-service: mTLS for the service, a short-lived token for the user" loading="lazy" /></p>
+<h3 id="network-policies">Network policies</h3>
+<p>Finally, Kubernetes <strong>network policies</strong> allowlist which pods may talk to which, to slow lateral movement. Madden's rules: a pod no policy selects allows everything, and both <code>Ingress</code> and <code>Egress</code> must be declared, because an unlisted type stays open (ch. 10). He is explicit that they <strong>do not replace API authorisation</strong>: an SSRF request comes from a legitimate service, so network rules and mesh proxies authenticate it like any other.</p>
+<h2 id="the-attack">The attack</h2>
+<p><em>(Illustrative, concept level.)</em></p>
+<ul>
+<li><strong>Cost.</strong> A script requests one-time codes for a list of numbers. Each succeeds; the cost lands on the platform.</li>
+<li><strong>Lateral movement.</strong> From the compromised document service, the attacker reads the shared ledger key from the environment and calls the ledger's &quot;post adjustment&quot; endpoint. The ledger sees a valid key from inside the cluster and complies. No user identity is involved, so nothing checks whether any customer asked for it.</li>
+</ul>
+<h2 id="the-fix">The fix</h2>
+<p><strong>Limit at the edge and in the service.</strong> Set gateway or ingress limits per client, and add a per-key limit in the service for the expensive operation. A minimal per-phone-number limiter using Guava's <code>RateLimiter</code>, as in Madden's example (which notes Guava marks it unstable), <em>(illustrative)</em>:</p>
+<pre class="hl"><code><span class="c1">// PasscodeLimiter.java</span>
+<span class="kd">public</span><span class="w"> </span><span class="kd">class</span> <span class="nc">PasscodeLimiter</span>
+<span class="p">{</span>
+<span class="w">    </span><span class="kd">private</span><span class="w"> </span><span class="kd">final</span><span class="w"> </span><span class="n">Cache</span><span class="o">&lt;</span><span class="n">String</span><span class="p">,</span><span class="w"> </span><span class="n">RateLimiter</span><span class="o">&gt;</span><span class="w"> </span><span class="n">perNumber</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">CacheBuilder</span><span class="p">.</span><span class="na">newBuilder</span><span class="p">()</span>
+<span class="w">        </span><span class="p">.</span><span class="na">expireAfterAccess</span><span class="p">(</span><span class="n">Duration</span><span class="p">.</span><span class="na">ofHours</span><span class="p">(</span><span class="mi">1</span><span class="p">))</span>
+<span class="w">        </span><span class="p">.</span><span class="na">build</span><span class="p">();</span>
+
+<span class="w">    </span><span class="kd">public</span><span class="w"> </span><span class="kt">boolean</span><span class="w"> </span><span class="nf">allow</span><span class="p">(</span><span class="n">String</span><span class="w"> </span><span class="n">phoneNumber</span><span class="p">)</span><span class="w"> </span><span class="kd">throws</span><span class="w"> </span><span class="n">ExecutionException</span>
+<span class="w">    </span><span class="p">{</span>
+<span class="w">        </span><span class="n">RateLimiter</span><span class="w"> </span><span class="n">limiter</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">perNumber</span><span class="p">.</span><span class="na">get</span><span class="p">(</span><span class="n">phoneNumber</span><span class="p">,</span><span class="w"> </span><span class="p">()</span><span class="w"> </span><span class="o">-&gt;</span><span class="w"> </span><span class="n">RateLimiter</span><span class="p">.</span><span class="na">create</span><span class="p">(</span><span class="mf">1.0</span><span class="w"> </span><span class="o">/</span><span class="w"> </span><span class="mi">60</span><span class="p">));</span><span class="w"> </span><span class="c1">// one per minute</span>
+<span class="w">        </span><span class="k">return</span><span class="w"> </span><span class="n">limiter</span><span class="p">.</span><span class="na">tryAcquire</span><span class="p">();</span>
+<span class="w">    </span><span class="p">}</span>
+<span class="p">}</span>
+</code></pre>
+<p>The controller returns 429 with <code>Retry-After</code> when <code>allow</code> is false. With several replicas, each holds its own counts, so a shared store is needed for an exact per-number limit across the cluster (unverified: distributed rate limiting is not covered in the digests).</p>
+<p><strong>Give services their own identities.</strong> Remove the shared key. Each service gets a mesh identity (mTLS), and the ledger authorises callers by that identity: only the transfer service may post.</p>
+<p><strong>Pass the user, not just the service.</strong> The transfer service forwards the short-lived customer JWT from the gateway, and the ledger checks that the customer in the token owns the account being changed (chapter 11). The document service has no reason to call the ledger at all.</p>
+<p><strong>Allowlist pod traffic.</strong> A network policy in the style of Madden's example <em>(illustrative)</em>:</p>
+<pre class="hl"><code><span class="c1"># ledger-network-policy.yaml</span>
+<span class="nt">apiVersion</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">networking.k8s.io/v1</span>
+<span class="nt">kind</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">NetworkPolicy</span>
+<span class="nt">metadata</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">ledger-network-policy</span>
+<span class="w">  </span><span class="nt">namespace</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">savings</span>
+<span class="nt">spec</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">podSelector</span><span class="p">:</span>
+<span class="w">    </span><span class="nt">matchLabels</span><span class="p">:</span>
+<span class="w">      </span><span class="nt">app</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">ledger</span>
+<span class="w">  </span><span class="nt">policyTypes</span><span class="p">:</span>
+<span class="w">    </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">Ingress</span>
+<span class="w">    </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">Egress</span>
+<span class="w">  </span><span class="nt">ingress</span><span class="p">:</span>
+<span class="w">    </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">from</span><span class="p">:</span>
+<span class="w">        </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">podSelector</span><span class="p">:</span>
+<span class="w">            </span><span class="nt">matchLabels</span><span class="p">:</span>
+<span class="w">              </span><span class="nt">app</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">transfer-service</span>
+<span class="w">      </span><span class="nt">ports</span><span class="p">:</span>
+<span class="w">        </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">protocol</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">TCP</span>
+<span class="w">          </span><span class="nt">port</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">8443</span>
+<span class="w">  </span><span class="nt">egress</span><span class="p">:</span>
+<span class="w">    </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">to</span><span class="p">:</span>
+<span class="w">        </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">podSelector</span><span class="p">:</span>
+<span class="w">            </span><span class="nt">matchLabels</span><span class="p">:</span>
+<span class="w">              </span><span class="nt">app</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">ledger-db-proxy</span>
+<span class="w">      </span><span class="nt">ports</span><span class="p">:</span>
+<span class="w">        </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">protocol</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">TCP</span>
+<span class="w">          </span><span class="nt">port</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">27017</span>
+</code></pre>
+<p>A real policy also needs an egress rule for DNS, or name lookups from the ledger fail (unverified: not covered in the digests).</p>
+<p>What these fixes cost:</p>
+<ul>
+<li><strong>Limits block real customers</strong> at the edges: a customer who genuinely needs three codes in a minute is refused. Limits need monitoring and tuning.</li>
+<li><strong>A service mesh is a new system</strong> to run, upgrade and debug; its certificate authority becomes critical infrastructure.</li>
+<li><strong>Network policies drift</strong>: every new dependency needs a rule, and a missing rule appears as a mysterious timeout.</li>
+</ul>
+<h2 id="reviewing-for-it">Reviewing for it</h2>
+<ul>
+<li>Which endpoints cost money or significant CPU per call? What limits them, per caller and per target?</li>
+<li>Do 429 responses carry <code>Retry-After</code>, and do clients respect it?</li>
+<li>Is there any path to a service that bypasses the gateway?</li>
+<li>Are any service credentials shared between services? Where are they stored?</li>
+<li>When a service calls another on a user's behalf, does the user's identity travel with the call, and is it checked?</li>
+<li>Does every namespace have a default-deny network policy? Are both ingress and egress declared?</li>
+</ul>
+<h2 id="try-it">Try it</h2>
+<ol>
+<li>In a test environment, send 50 rapid requests to an endpoint and check for 429 and <code>Retry-After</code>.</li>
+<li>Draw the call graph between your services and mark which edges carry a user identity and which only a service credential.</li>
+<li>In a local Kubernetes cluster with a network-policy-capable plugin, apply a default-deny policy to one namespace and watch what breaks.</li>
+<li>List every place your services read an API key from the environment.</li>
+</ol>
+<h2 id="sources">Sources</h2>
+<ul>
+<li>Neil Madden, <em>API Security in Action</em> (Manning, 2021): chapter 1 (gateways and their limits), chapter 3 (rate limiting first, 429, per-server share, Guava <code>RateLimiter</code>), chapter 10 (service mesh, network policies, their limits), chapter 11 (service credentials, mTLS and <code>CertificateVerify</code>, RFC 8705, confused deputy and the 2018 Kubernetes flaw, phantom tokens). Digests: <a href="/book-digest/api-security-in-action/asia-01-what-is-api-security/">API Security in Action 1: What Is API Security?</a>, <a href="/book-digest/api-security-in-action/asia-03-securing-the-natter-api/">API Security in Action 3: Securing the Natter API</a>, <a href="/book-digest/api-security-in-action/asia-10-microservice-apis-in-kubernetes/">API Security in Action 10: Microservice APIs in Kubernetes</a>, <a href="/book-digest/api-security-in-action/asia-11-securing-service-to-service-apis/">API Security in Action 11: Securing service-to-service APIs</a>. <a href="https://learning.oreilly.com/library/view/api-security-in/9781617296024/" target="_blank" rel="noopener noreferrer">https://learning.oreilly.com/library/view/api-security-in/9781617296024/</a></li>
+<li>Gaurav Raje, <em>Security and Microservice Architecture on AWS</em> (O'Reilly, 2021): chapter 6 (edge design, API Gateway sustained and burst rates, token bucket, usage plans, mTLS for B2B, throttled requests charged) and chapter 7 (service mesh and mTLS). Digests: <a href="/book-digest/security-and-microservice-architecture-on-aws/sma-06-public-facing-services/">Security and Microservice Architecture on AWS 6: Public-Facing Services</a>, <a href="/book-digest/security-and-microservice-architecture-on-aws/sma-07-security-in-transit/">Security and Microservice Architecture on AWS 7: Security in Transit</a>. <a href="https://learning.oreilly.com/library/view/security-and-microservice/9781098101459/" target="_blank" rel="noopener noreferrer">https://learning.oreilly.com/library/view/security-and-microservice/9781098101459/</a></li>
+<li>OWASP API Security Top 10 (2023), API4 Unrestricted Resource Consumption. Digest: <a href="/book-digest/owasp-api-security-top-10/owasp-api-top-10/">OWASP API Security Top 10 (2023)</a>. <a href="https://api-security.owasp.org/editions/2023/en/0x11-t10/" target="_blank" rel="noopener noreferrer">https://api-security.owasp.org/editions/2023/en/0x11-t10/</a></li>
+<li>RFC 8705, OAuth 2.0 Mutual-TLS Client Authentication and Certificate-Bound Access Tokens: <a href="https://www.rfc-editor.org/rfc/rfc8705" target="_blank" rel="noopener noreferrer">https://www.rfc-editor.org/rfc/rfc8705</a></li>
+</ul>
+<nav class="pager"><a href="/book-digest/cybersecurity-engineered/ce-19-the-api-attack-surface/">&larr; Chapter 19: The API Attack Surface: the OWASP API Top 10</a><a href="/book-digest/cybersecurity-engineered/">Contents</a><a href="/book-digest/cybersecurity-engineered/ce-21-memory-corruption/">Chapter 21: Memory Corruption: Stack, Heap, ASLR and Canaries &rarr;</a></nav></main>
+<style>
+main img{cursor:zoom-in}
+#zb{position:fixed;inset:0;background:rgba(0,0,0,.92);z-index:9999;display:none;touch-action:none;overflow:hidden}
+#zb img{position:absolute;left:0;top:0;transform-origin:0 0;max-width:none;background:#fff;border-radius:6px;user-select:none;-webkit-user-drag:none;cursor:grab}
+#zx{position:fixed;top:10px;right:12px;z-index:10000;display:none;font:600 15px system-ui;color:#fff;background:rgba(255,255,255,.18);border:0;border-radius:20px;padding:8px 14px}
+</style>
+<div id="zb"></div><button id="zx" aria-label="Close">Close</button>
+<script>
+(function(){
+var zb=document.getElementById('zb'),zx=document.getElementById('zx'),im=null,s=1,x=0,y=0,mn=1,P={},d0=0,s0=1,last=0,moved=false;
+function ap(){im.style.transform='translate('+x+'px,'+y+'px) scale('+s+')';}
+function fit(){var W=zb.clientWidth,H=zb.clientHeight,w=im.naturalWidth||W,h=im.naturalHeight||H;mn=Math.min(W/w,H/h,1);im.style.width=w+'px';im.style.height=h+'px';s=mn;x=(W-w*s)/2;y=(H-h*s)/2;ap();}
+function clamp(){var W=zb.clientWidth,H=zb.clientHeight,w=im.naturalWidth*s,h=im.naturalHeight*s;x=w<=W?(W-w)/2:Math.min(0,Math.max(W-w,x));y=h<=H?(H-h)/2:Math.min(0,Math.max(H-h,y));}
+function zoomAt(cx,cy,ns){ns=Math.max(mn,Math.min(ns,mn*8));x=cx-(cx-x)*ns/s;y=cy-(cy-y)*ns/s;s=ns;clamp();ap();}
+function open(src,alt){im=new Image();im.alt=alt||'';im.draggable=false;zb.innerHTML='';zb.appendChild(im);zb.style.display='block';zx.style.display='block';document.body.style.overflow='hidden';im.onload=fit;im.src=src;if(im.complete&&im.naturalWidth)fit();}
+function close(){zb.style.display='none';zx.style.display='none';zb.innerHTML='';document.body.style.overflow='';P={};}
+document.addEventListener('click',function(e){var t=e.target;if(t.tagName==='IMG'&&t.closest('main')&&zb.style.display!=='block'){e.preventDefault();open(t.currentSrc||t.src,t.alt);}});
+zx.addEventListener('click',close);
+document.addEventListener('keydown',function(e){if(e.key==='Escape')close();});
+zb.addEventListener('wheel',function(e){e.preventDefault();zoomAt(e.clientX,e.clientY,s*(e.deltaY<0?1.15:1/1.15));},{passive:false});
+zb.addEventListener('pointerdown',function(e){zb.setPointerCapture(e.pointerId);P[e.pointerId]={x:e.clientX,y:e.clientY};moved=false;var k=Object.keys(P);if(k.length===2){var a=P[k[0]],b=P[k[1]];d0=Math.hypot(a.x-b.x,a.y-b.y);s0=s;}});
+zb.addEventListener('pointermove',function(e){if(!P[e.pointerId])return;var k=Object.keys(P),o=P[e.pointerId];if(k.length===1){x+=e.clientX-o.x;y+=e.clientY-o.y;if(Math.abs(e.clientX-o.x)+Math.abs(e.clientY-o.y)>2)moved=true;P[e.pointerId]={x:e.clientX,y:e.clientY};clamp();ap();}else if(k.length===2){P[e.pointerId]={x:e.clientX,y:e.clientY};var a=P[k[0]],b=P[k[1]];moved=true;zoomAt((a.x+b.x)/2,(a.y+b.y)/2,s0*Math.hypot(a.x-b.x,a.y-b.y)/d0);}});
+function up(e){if(!P[e.pointerId])return;var wasOne=Object.keys(P).length===1;delete P[e.pointerId];if(wasOne&&!moved){var n=Date.now();if(n-last<300){zoomAt(e.clientX,e.clientY,s>mn*1.5?mn:mn*3);last=0;}else last=n;}}
+zb.addEventListener('pointerup',up);zb.addEventListener('pointercancel',function(e){delete P[e.pointerId];});
+})();
+</script>
+<script>
+(function(){var d=document.documentElement,b=document.getElementById('th');if(!b)return;
+var mq=window.matchMedia?matchMedia('(prefers-color-scheme: dark)'):null;
+function cur(){return d.getAttribute('data-theme')||(mq&&mq.matches?'dark':'light');}
+function lab(){b.textContent=cur()==='dark'?'Light':'Dark';}
+b.addEventListener('click',function(){var n=cur()==='dark'?'light':'dark';d.setAttribute('data-theme',n);try{localStorage.setItem('theme',n);}catch(e){}lab();});
+if(mq&&mq.addEventListener)mq.addEventListener('change',lab);lab();})();
+</script>
+<script>
+(function(){
+var h=document.documentElement;
+if(!/(^|\s)k(\s|$)/.test(h.className))return;
+try{
+var main=document.querySelector('main');if(!main)return;
+var G=32,W=0,PH=0,pg=0,np=1,fs=1.25,KEY='kpg:'+location.pathname,tm=null;
+function ls(k,v){try{if(v===undefined)return localStorage.getItem(k);localStorage.setItem(k,v);}catch(e){}return null;}
+var s0=parseFloat(ls('kfs'));if(s0>0.8&&s0<2.6)fs=s0;
+var kpn=main.querySelector('#kpn'),dP=kpn?kpn.getAttribute('data-prev'):'',dN=kpn?kpn.getAttribute('data-next'):'',lP=kpn?kpn.getAttribute('data-pl'):'',lN=kpn?kpn.getAttribute('data-nl'):'';
+var kp=document.createElement('div');kp.id='kp';
+while(main.firstChild)kp.appendChild(main.firstChild);
+main.appendChild(kp);
+var f=document.createElement('div');f.id='kf';
+// One bar at the top, so the whole screen below it is for reading: the site's own links (Index, Contents) first, then the page controls
+var nav='',tl=document.querySelectorAll('.top a.btn');
+for(var t=0;t<tl.length;t++){if(tl[t].id==='kt'||tl[t].getAttribute('aria-label'))continue;nav+='<a href="'+tl[t].getAttribute('href')+'">'+(tl[t].textContent||'').replace(/^\s*\u2630\s*/,'')+'</a>';}
+f.innerHTML=nav+'<button id="kfm" type="button">A&minus;</button><button id="kfp" type="button">A+</button><button id="kpv" type="button">&lsaquo; Back</button><span id="kn">1 / 1</span><button id="knx" type="button">Next &rsaquo;</button><a href="?kindle=0">Exit</a>';
+main.parentNode.insertBefore(f,main);
+h.className+=' kp';
+var kn=document.getElementById('kn'),bp=document.getElementById('kpv'),bn=document.getElementById('knx');
+function lay(keep){
+  var fr=np>1?pg/(np-1):0;
+  document.body.style.height=window.innerHeight+'px';
+  document.body.style.fontSize=fs+'em';
+  var cs=getComputedStyle(main);
+  W=Math.floor(main.clientWidth-parseFloat(cs.paddingLeft)-parseFloat(cs.paddingRight));
+  PH=Math.floor(main.clientHeight-parseFloat(cs.paddingTop)-parseFloat(cs.paddingBottom));
+  if(W<100||PH<100)return;
+  kp.style.width=W+'px';kp.style.height=PH+'px';
+  kp.style.webkitColumnWidth=W+'px';kp.style.columnWidth=W+'px';
+  kp.style.webkitColumnGap=G+'px';kp.style.columnGap=G+'px';
+  var im=kp.getElementsByTagName('img');
+  for(var i=0;i<im.length;i++)im[i].style.maxHeight=(PH-12)+'px';
+  var r0=kp.getBoundingClientRect().left,le=kp.lastElementChild,rt=le?le.getBoundingClientRect().right-r0:0;
+  var w=Math.max(kp.scrollWidth,rt);
+  np=Math.max(1,Math.ceil((w+G-4)/(W+G)));
+  pg=keep===false?pg:Math.round(fr*(np-1));
+  pg=Math.max(0,Math.min(np-1,pg));
+}
+function show(){
+  var tx='translateX('+(-pg*(W+G))+'px)';
+  kp.style.webkitTransform=tx;kp.style.transform=tx;
+  kn.textContent=(pg+1)+' / '+np;
+  bp.disabled=pg<=0&&!dP;bn.disabled=pg>=np-1&&!dN;
+  bp.innerHTML=(pg<=0&&dP)?'&lsaquo; Previous '+lP:'&lsaquo; Back';
+  bn.innerHTML=(pg>=np-1&&dN)?'Next '+lN+' &rsaquo;':'Next &rsaquo;';
+  main.scrollLeft=0;main.scrollTop=0;window.scrollTo(0,0);
+  ls(KEY,np>1?String(pg/(np-1)):'0');
+}
+function go(n){pg=Math.max(0,Math.min(np-1,n));show();}
+// At the last page Next goes on to the next chapter (or the next book); at the first page Back goes to the end of the previous one
+function leave(href,toEnd){try{var u=document.createElement('a');u.href=href;ls('kpg:'+u.pathname,toEnd?'1':'0');}catch(e){}location.href=href;}
+function nextP(){if(pg<np-1)go(pg+1);else if(dN)leave(dN,false);}
+function prevP(){if(pg>0)go(pg-1);else if(dP)leave(dP,true);}
+function sched(){clearTimeout(tm);tm=setTimeout(function(){lay(true);show();},60);}
+function toId(id){
+  var el=id&&document.getElementById(id);if(!el)return false;
+  var d=el.getBoundingClientRect().left-kp.getBoundingClientRect().left;
+  go(Math.floor((d+2)/(W+G)));return true;
+}
+function closest(n,sel){
+  var m=Element.prototype.matches||Element.prototype.webkitMatchesSelector||Element.prototype.msMatchesSelector;
+  while(n&&n.nodeType===1){if(m.call(n,sel))return n;n=n.parentNode;}
+  return null;
+}
+lay(false);
+var hid=location.hash?decodeURIComponent(location.hash.slice(1)):'';
+if(!(hid&&toId(hid))){
+  var sv=parseFloat(ls(KEY));
+  if(sv>=0&&sv<=1)pg=Math.round(sv*(np-1));
+  show();
+}
+document.addEventListener('click',function(e){
+  var n=e.target,a=closest(n,'a[href^="#"]');
+  if(a&&closest(a,'#kp')){e.preventDefault();toId(decodeURIComponent(a.getAttribute('href').slice(1)));return;}
+  if(closest(n,'a,button,summary,input,#kf,#zb,#zx,.top')||n.tagName==='IMG')return;
+  if(e.clientX/window.innerWidth<0.3)prevP();else nextP();
+});
+bp.addEventListener('click',prevP);
+bn.addEventListener('click',nextP);
+document.getElementById('kfm').addEventListener('click',function(){fs=Math.max(0.9,Math.round((fs-0.1)*10)/10);ls('kfs',String(fs));lay(true);show();});
+document.getElementById('kfp').addEventListener('click',function(){fs=Math.min(2.4,Math.round((fs+0.1)*10)/10);ls('kfs',String(fs));lay(true);show();});
+document.addEventListener('keydown',function(e){
+  var k=e.key;
+  if(k==='ArrowRight'||k==='PageDown'||k===' ')nextP();
+  else if(k==='ArrowLeft'||k==='PageUp')prevP();
+});
+main.addEventListener('scroll',function(){main.scrollLeft=0;main.scrollTop=0;});
+window.addEventListener('resize',sched);window.addEventListener('orientationchange',sched);window.addEventListener('load',sched);
+document.addEventListener('toggle',sched,true);
+kp.addEventListener('load',function(e){if(e.target&&e.target.tagName==='IMG')sched();},true);
+}catch(err){h.className=h.className.replace(/(^|\s)kp(\s|$)/,' ');}
+})();
+</script></body></html>

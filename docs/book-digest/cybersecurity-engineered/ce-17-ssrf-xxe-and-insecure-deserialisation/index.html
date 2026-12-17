@@ -1,0 +1,277 @@
+<!doctype html>
+<html lang="en-GB"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex,nofollow,noarchive,nosnippet">
+<meta name="referrer" content="no-referrer">
+<title>Chapter 17: SSRF, XXE and Insecure Deserialisation</title>
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/book-digest/style.css">
+<script>
+(function(){var d=document.documentElement,q=location.search,m=null;
+try{var th=localStorage.getItem('theme');if(th=='dark'||th=='light')d.setAttribute('data-theme',th);}catch(e){}
+try{if(/[?&]kindle=1/.test(q)){localStorage.setItem('kmode','1');document.cookie='kmode=1;path=/book-digest;max-age=31536000';}
+else if(/[?&]kindle=0/.test(q)){localStorage.setItem('kmode','0');document.cookie='kmode=0;path=/book-digest;max-age=31536000';}}catch(e){}
+try{m=localStorage.getItem('kmode');}catch(e){}
+if(m===null){var c=document.cookie.match(/(?:^|; )kmode=(\d)/);if(c)m=c[1];}
+if(/[?&]kindle=1/.test(q))m='1';else if(/[?&]kindle=0/.test(q))m='0';
+if(m==='1'||(m!=='0'&&/Kindle|Silk|KF[A-Z]{2,}|Kobo/i.test(navigator.userAgent))){d.className+=' k';d.setAttribute('data-theme','light');}})();
+</script></head><body>
+<div class="top"><a class="btn" href="/book-digest/">&#9776; Index</a><a class="btn" href="/book-digest/cybersecurity-engineered/">Contents</a><span class="ttl">Cybersecurity, Engineered (working title, draft)</span><span class="sp"></span><a class="btn" href="/book-digest/cybersecurity-engineered/ce-16-csrf-clickjacking-and-samesite/" aria-label="Previous">&lsaquo; Prev</a><a class="btn" href="/book-digest/cybersecurity-engineered/ce-18-business-logic-race-conditions-and-file-uploads/" aria-label="Next">Next &rsaquo;</a><button class="btn" id="th" type="button" title="Switch between light and dark theme">Dark</button><a class="btn" id="kt" href="?kindle=1" title="Page-turning view for e-readers">Kindle</a></div>
+<main>
+<div id="kpn" hidden data-prev="/book-digest/cybersecurity-engineered/ce-16-csrf-clickjacking-and-samesite/" data-pl="chapter" data-next="/book-digest/cybersecurity-engineered/ce-18-business-logic-race-conditions-and-file-uploads/" data-nl="chapter"></div><h1 id="chapter-17-ssrf-xxe-and-insecure-deserialisation">Chapter 17: SSRF, XXE and Insecure Deserialisation</h1>
+<blockquote>
+<p><strong>In this chapter</strong></p>
+<ul>
+<li>Three bugs where the server, not the browser, is turned against itself.</li>
+<li>SSRF: the server fetches a URL the attacker chose, from a network position the attacker cannot reach.</li>
+<li>XXE: an XML parser reads files or URLs because the document asked it to.</li>
+<li>Insecure deserialisation: turning bytes back into objects runs code the attacker picked.</li>
+</ul>
+</blockquote>
+<h2 id="the-incident">The incident</h2>
+<p><em>(Illustrative.)</em> Three findings from one quarter's work on the savings platform:</p>
+<ol>
+<li><strong>Import a document by URL.</strong> Customers can attach a supporting document to a mortgage-savings application by pasting a link. The document service fetches it from inside the EKS cluster.</li>
+<li><strong>Partner statements in XML.</strong> A partner bank sends monthly statements as XML; the import job parses them with the JDK's default parser settings.</li>
+<li><strong>A cached session object.</strong> An old service stores customer preferences in a cache as Java-serialised objects, and reads them back with <code>ObjectInputStream</code>. The cache is reachable from several services.</li>
+</ol>
+<p>None of the three involves a browser. Each makes the platform's own code do something for an attacker.</p>
+<h2 id="how-it-works">How it works</h2>
+<h3 id="ssrf-borrowing-the-server-s-position">SSRF: borrowing the server's position</h3>
+<p><strong>Server-side request forgery</strong> makes the <strong>server</strong> fetch an attacker-chosen URL, abusing its trusted network position to reach systems the attacker cannot (PortSwigger; <a href="/book-digest/portswigger-web-security-academy/psw-04-ssrf/">PortSwigger 04: Server-Side Request Forgery (SSRF)</a>). PortSwigger's classic targets:</p>
+<ul>
+<li><strong><code>localhost</code></strong>, where admin interfaces often trust local requests without authentication.</li>
+<li><strong>Private-range back ends</strong>, such as <code>192.168.0.68/admin</code>, protected only by network topology.</li>
+<li><strong>The cloud metadata service</strong> at <code>169.254.169.254</code>, which can hand out the instance's credentials.</li>
+</ul>
+<p>The third one matters most on AWS: a pod that can reach the metadata service and fetch it on an attacker's behalf can leak credentials for the node's IAM role. Chapter 25 follows that path through the flAWS exercises.</p>
+<p>Filters fail in predictable ways (psw-04). <strong>Blocklists</strong> of <code>127.0.0.1</code> and <code>localhost</code> fall to alternative encodings of the same address and to attacker domains that resolve to it. <strong>Allowlists</strong> checked with string matching fall to URL-parsing tricks, such as credentials before the host (<code>https://expected-host@evil-host</code>), and to <strong>open redirects</strong> on an allowed domain, since the client validates the first URL and then follows the redirect. In <strong>blind SSRF</strong> the response is not returned, but the request still happens, and PortSwigger notes it can still reach remote code execution on a back-end component.</p>
+<h3 id="xxe-the-parser-does-what-the-document-says">XXE: the parser does what the document says</h3>
+<p>An XML document can declare <strong>external entities</strong>: references, defined in its document type definition (DTD), that pull data from outside the document. Hoffman's point is that an external entity is resolved <strong>on the machine that parses the file</strong>, so a reference to <code>file:///etc/passwd</code> makes the server read its own file. That single capability is the whole attack (<em>Web Application Security</em>, 2nd ed., ch. 12; <a href="/book-digest/web-application-security/was-12-xml-external-entity/">Web Application Security 12: XML External Entity</a>). If the parsed result is returned, the file comes back with it; if not, data can be exfiltrated out-of-band during parsing. An external entity can also point at a URL, which turns XXE into SSRF (psw-04).</p>
+<p>XML hides in more places than XML endpoints: Hoffman lists SVG, HTML, PDF and RTF as XML-like formats many parsers accept (ch. 12). And many <strong>Java</strong> XML parsers resolve external entities by default, so &quot;we never turned it on&quot; is no defence (ch. 30; <a href="/book-digest/web-application-security/was-30-defending-against-xxe/">Web Application Security 30: Defending Against XXE</a>).</p>
+<p><img src="/book-digest/cybersecurity-engineered/img/ch17-ssrf-xxe.svg" alt="SSRF and XXE: the attacker borrows the server" loading="lazy" /></p>
+<h3 id="insecure-deserialisation-bytes-that-choose-their-own-class">Insecure deserialisation: bytes that choose their own class</h3>
+<p><strong>Deserialisation</strong> turns bytes back into objects. Some formats let the bytes name the <strong>class</strong> to create, and Madden explains why that is dangerous in Java: some libraries run code in constructors (and similar hooks) of deserialised classes, so an attacker who controls the bytes chooses which code runs. Java's own <code>Serializable</code> mechanism is affected, and so was Jackson Databind (CVE-2017-7525), through a polymorphic-typing feature that is off by default (<em>API Security in Action</em>, ch. 2; <a href="/book-digest/api-security-in-action/asia-02-secure-api-development/">API Security in Action 2: Secure API Development</a>).</p>
+<p>The ASVS states the rule: untrusted deserialisation must use a <strong>type allowlist</strong> or restrict client-chosen types, and mechanisms documented as impossible to make safe must not be used with untrusted input (ASVS 1.5.2; <a href="/book-digest/owasp-asvs/asvs-01-encoding-and-sanitization/">ASVS 5.0 V1: Encoding and Sanitization</a>). The ASVS also lists deserialisation of untrusted data among &quot;dangerous functionality&quot; to locate and isolate (V15; <a href="/book-digest/owasp-asvs/asvs-15-secure-coding-and-architecture/">ASVS 5.0 V15: Secure Coding and Architecture</a>). Google's <em>Building Secure and Reliable Systems</em> recommends the structural fix: use libraries <strong>built for untrusted input</strong>, such as Protocol Buffers (<a href="/book-digest/building-secure-and-reliable-systems/bsrs-12-writing-code/">Building Secure and Reliable Systems, 12: Writing Code</a>).</p>
+<p><img src="/book-digest/cybersecurity-engineered/img/ch17-deserialise.svg" alt="Who picks the class" loading="lazy" /></p>
+<p>Finding 3 is a cache that several services can write to, read with <code>ObjectInputStream</code>. Anyone who can write a cache entry, through another service's bug for example, can choose what the reading service instantiates.</p>
+<h2 id="the-attack">The attack</h2>
+<p><em>(Illustrative, concept level.)</em></p>
+<ul>
+<li><strong>SSRF.</strong> A customer pastes a link to the metadata address instead of a document. The document service fetches it from inside the cluster and stores the response as the &quot;document&quot;, which the customer can then download.</li>
+<li><strong>XXE.</strong> A malicious or compromised partner file declares an external entity pointing at a local file on the import worker, and references it inside a field that ends up in an error report.</li>
+<li><strong>Deserialisation.</strong> An attacker who gains write access to the cache stores a crafted serialised object. The next time the preferences service reads that key, the JVM instantiates the attacker's choice of classes from its classpath.</li>
+</ul>
+<h2 id="the-fix">The fix</h2>
+<p><strong>SSRF: allowlist, resolve, check, no redirects.</strong> PortSwigger's prevention list: allowlist host and scheme, validate <strong>after</strong> DNS resolution, block private, loopback and link-local ranges, and disable redirects (psw-04). A sketch <em>(illustrative)</em>:</p>
+<pre class="hl"><code><span class="c1">// DocumentFetcher.java</span>
+<span class="kd">public</span><span class="w"> </span><span class="kd">class</span> <span class="nc">DocumentFetcher</span>
+<span class="p">{</span>
+<span class="w">    </span><span class="kd">private</span><span class="w"> </span><span class="kd">static</span><span class="w"> </span><span class="kd">final</span><span class="w"> </span><span class="n">Set</span><span class="o">&lt;</span><span class="n">String</span><span class="o">&gt;</span><span class="w"> </span><span class="n">ALLOWED_HOSTS</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">Set</span><span class="p">.</span><span class="na">of</span><span class="p">(</span><span class="s">"docs.partner-bank.example"</span><span class="p">);</span>
+
+<span class="w">    </span><span class="kd">private</span><span class="w"> </span><span class="kd">final</span><span class="w"> </span><span class="n">HttpClient</span><span class="w"> </span><span class="n">client</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">HttpClient</span><span class="p">.</span><span class="na">newBuilder</span><span class="p">()</span>
+<span class="w">        </span><span class="p">.</span><span class="na">followRedirects</span><span class="p">(</span><span class="n">HttpClient</span><span class="p">.</span><span class="na">Redirect</span><span class="p">.</span><span class="na">NEVER</span><span class="p">)</span><span class="w"> </span><span class="c1">// a redirect could leave the allowlist</span>
+<span class="w">        </span><span class="p">.</span><span class="na">build</span><span class="p">();</span>
+
+<span class="w">    </span><span class="kd">public</span><span class="w"> </span><span class="kt">byte</span><span class="o">[]</span><span class="w"> </span><span class="nf">fetch</span><span class="p">(</span><span class="n">String</span><span class="w"> </span><span class="n">rawUrl</span><span class="p">)</span><span class="w"> </span><span class="kd">throws</span><span class="w"> </span><span class="n">IOException</span><span class="p">,</span><span class="w"> </span><span class="n">InterruptedException</span>
+<span class="w">    </span><span class="p">{</span>
+<span class="w">        </span><span class="n">URI</span><span class="w"> </span><span class="n">uri</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">URI</span><span class="p">.</span><span class="na">create</span><span class="p">(</span><span class="n">rawUrl</span><span class="p">);</span>
+<span class="w">        </span><span class="k">if</span><span class="w"> </span><span class="p">(</span><span class="o">!</span><span class="s">"https"</span><span class="p">.</span><span class="na">equals</span><span class="p">(</span><span class="n">uri</span><span class="p">.</span><span class="na">getScheme</span><span class="p">())</span><span class="w"> </span><span class="o">||</span><span class="w"> </span><span class="o">!</span><span class="n">ALLOWED_HOSTS</span><span class="p">.</span><span class="na">contains</span><span class="p">(</span><span class="n">uri</span><span class="p">.</span><span class="na">getHost</span><span class="p">()))</span>
+<span class="w">        </span><span class="p">{</span>
+<span class="w">            </span><span class="k">throw</span><span class="w"> </span><span class="k">new</span><span class="w"> </span><span class="n">IllegalArgumentException</span><span class="p">(</span><span class="s">"host not allowed"</span><span class="p">);</span>
+<span class="w">        </span><span class="p">}</span>
+<span class="w">        </span><span class="k">for</span><span class="w"> </span><span class="p">(</span><span class="n">InetAddress</span><span class="w"> </span><span class="n">address</span><span class="w"> </span><span class="p">:</span><span class="w"> </span><span class="n">InetAddress</span><span class="p">.</span><span class="na">getAllByName</span><span class="p">(</span><span class="n">uri</span><span class="p">.</span><span class="na">getHost</span><span class="p">()))</span>
+<span class="w">        </span><span class="p">{</span>
+<span class="w">            </span><span class="k">if</span><span class="w"> </span><span class="p">(</span><span class="n">address</span><span class="p">.</span><span class="na">isLoopbackAddress</span><span class="p">()</span><span class="w"> </span><span class="o">||</span><span class="w"> </span><span class="n">address</span><span class="p">.</span><span class="na">isSiteLocalAddress</span><span class="p">()</span>
+<span class="w">                </span><span class="o">||</span><span class="w"> </span><span class="n">address</span><span class="p">.</span><span class="na">isLinkLocalAddress</span><span class="p">()</span><span class="w"> </span><span class="o">||</span><span class="w"> </span><span class="n">address</span><span class="p">.</span><span class="na">isAnyLocalAddress</span><span class="p">())</span>
+<span class="w">            </span><span class="p">{</span>
+<span class="w">                </span><span class="k">throw</span><span class="w"> </span><span class="k">new</span><span class="w"> </span><span class="n">IllegalArgumentException</span><span class="p">(</span><span class="s">"internal address"</span><span class="p">);</span>
+<span class="w">            </span><span class="p">}</span>
+<span class="w">        </span><span class="p">}</span>
+<span class="w">        </span><span class="n">HttpResponse</span><span class="o">&lt;</span><span class="kt">byte</span><span class="o">[]&gt;</span><span class="w"> </span><span class="n">response</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">client</span><span class="p">.</span><span class="na">send</span><span class="p">(</span>
+<span class="w">            </span><span class="n">HttpRequest</span><span class="p">.</span><span class="na">newBuilder</span><span class="p">(</span><span class="n">uri</span><span class="p">).</span><span class="na">GET</span><span class="p">().</span><span class="na">build</span><span class="p">(),</span>
+<span class="w">            </span><span class="n">HttpResponse</span><span class="p">.</span><span class="na">BodyHandlers</span><span class="p">.</span><span class="na">ofByteArray</span><span class="p">());</span>
+<span class="w">        </span><span class="k">return</span><span class="w"> </span><span class="n">response</span><span class="p">.</span><span class="na">body</span><span class="p">();</span>
+<span class="w">    </span><span class="p">}</span>
+<span class="p">}</span>
+</code></pre>
+<p><code>isLinkLocalAddress()</code> covers <code>169.254.0.0/16</code>, which includes the metadata address. One gap remains: the client resolves the name again when it connects, so a name that changes its answer between check and connect could slip through (unverified: DNS rebinding is not covered in the digests). That is why PortSwigger pairs the application check with network controls: enforce <strong>IMDSv2</strong> and restrict pod <strong>egress</strong>, so even a successful SSRF cannot reach the metadata service or internal services (psw-04; chapters 25 and 28).</p>
+<p>A better product fix is often to remove the feature: let customers <strong>upload</strong> the file instead of giving a URL.</p>
+<p><strong>XXE: turn off DTDs.</strong> Hoffman calls this usually a one-line fix (ch. 30) <em>(illustrative)</em>:</p>
+<pre class="hl"><code><span class="c1">// StatementParser.java</span>
+<span class="n">DocumentBuilderFactory</span><span class="w"> </span><span class="n">factory</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">DocumentBuilderFactory</span><span class="p">.</span><span class="na">newInstance</span><span class="p">();</span>
+<span class="n">factory</span><span class="p">.</span><span class="na">setFeature</span><span class="p">(</span><span class="s">"http://apache.org/xml/features/disallow-doctype-decl"</span><span class="p">,</span><span class="w"> </span><span class="kc">true</span><span class="p">);</span><span class="w"> </span><span class="c1">// no DTD, so no external entities</span>
+<span class="n">DocumentBuilder</span><span class="w"> </span><span class="n">builder</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">factory</span><span class="p">.</span><span class="na">newDocumentBuilder</span><span class="p">();</span>
+<span class="n">Document</span><span class="w"> </span><span class="n">statement</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">builder</span><span class="p">.</span><span class="na">parse</span><span class="p">(</span><span class="n">input</span><span class="p">);</span>
+</code></pre>
+<p>ASVS 1.5.1 requires XML parsers to be restrictive with external entities disabled. Where the data is just hierarchical records, Hoffman suggests moving to <strong>JSON</strong>, which has no entities and removes the class of bug; XML keeps its place for real document formats such as SVG (ch. 30). Apply the same setting to every library that parses XML-like uploads.</p>
+<p><strong>Deserialisation: do not let bytes choose classes.</strong> Replace Java serialisation in the cache with JSON mapped to a fixed record type, so the reader decides the class <em>(illustrative)</em>:</p>
+<pre class="hl"><code><span class="c1">// PreferencesCache.java</span>
+<span class="kd">public</span><span class="w"> </span><span class="n">Preferences</span><span class="w"> </span><span class="nf">read</span><span class="p">(</span><span class="n">String</span><span class="w"> </span><span class="n">key</span><span class="p">)</span><span class="w"> </span><span class="kd">throws</span><span class="w"> </span><span class="n">IOException</span>
+<span class="p">{</span>
+<span class="w">    </span><span class="kt">byte</span><span class="o">[]</span><span class="w"> </span><span class="n">bytes</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">cache</span><span class="p">.</span><span class="na">get</span><span class="p">(</span><span class="n">key</span><span class="p">);</span>
+<span class="w">    </span><span class="k">return</span><span class="w"> </span><span class="n">objectMapper</span><span class="p">.</span><span class="na">readValue</span><span class="p">(</span><span class="n">bytes</span><span class="p">,</span><span class="w"> </span><span class="n">Preferences</span><span class="p">.</span><span class="na">class</span><span class="p">);</span><span class="w"> </span><span class="c1">// the type is fixed by the code, not the data</span>
+<span class="p">}</span>
+</code></pre>
+<p>Keep Jackson's polymorphic default typing off, as it is by default (asia-02). Where Java serialisation cannot be removed yet, restrict it to an allowlist of classes, as ASVS 1.5.2 requires; the JDK offers <code>ObjectInputFilter</code> for this (unverified: the API is not named in the digests).</p>
+<p>What these fixes cost:</p>
+<ul>
+<li><strong>SSRF allowlists limit the feature.</strong> Customers whose documents live elsewhere cannot use URL import. That is usually right.</li>
+<li><strong>Network egress rules are a second system</strong> to maintain, and too-broad rules give a false sense of safety.</li>
+<li><strong>Moving off Java serialisation</strong> means a migration of cached or stored data, and every reader and writer has to change together.</li>
+</ul>
+<h2 id="reviewing-for-it">Reviewing for it</h2>
+<ul>
+<li>Where does the server fetch a URL that came, in whole or in part, from a request, a file or a database row? Webhooks, link previews and import features are the usual places.</li>
+<li>Does the HTTP client follow redirects?</li>
+<li>Are pods able to reach <code>169.254.169.254</code>? Is IMDSv2 required?</li>
+<li>Which XML parsers are in use, including inside libraries that handle SVG, office documents or PDFs? Are DTDs disabled?</li>
+<li>Is <code>ObjectInputStream</code>, or any library that reads a class name from the data, used on bytes another party can influence?</li>
+<li>Is Jackson default typing, or <code>@JsonTypeInfo</code> with class names, enabled anywhere?</li>
+</ul>
+<h2 id="try-it">Try it</h2>
+<ol>
+<li>In a local app, point a URL-fetch feature at <code>http://localhost:&lt;port&gt;</code> of another local service and see whether it is reachable. Then add the checks above and retry.</li>
+<li>Search the codebase for <code>DocumentBuilderFactory</code>, <code>SAXParserFactory</code>, <code>XMLInputFactory</code> and <code>TransformerFactory</code>, and check each for disabled DTDs.</li>
+<li>Search for <code>ObjectInputStream</code>, <code>readObject</code> and <code>enableDefaultTyping</code> / <code>activateDefaultTyping</code>.</li>
+<li>Read PortSwigger's SSRF and XXE topics alongside this chapter; the labs are yours to solve.</li>
+</ol>
+<h2 id="sources">Sources</h2>
+<ul>
+<li>PortSwigger Web Security Academy, &quot;Server-side request forgery (SSRF)&quot;: targets, filter bypasses, blind SSRF, prevention including IMDSv2 and egress. Digest: <a href="/book-digest/portswigger-web-security-academy/psw-04-ssrf/">PortSwigger 04: Server-Side Request Forgery (SSRF)</a>. <a href="https://portswigger.net/web-security/ssrf" target="_blank" rel="noopener noreferrer">https://portswigger.net/web-security/ssrf</a></li>
+<li>Andrew Hoffman, <em>Web Application Security</em>, 2nd ed. (O'Reilly, 2024), chapter 12 &quot;XML External Entity&quot; and chapter 30 &quot;Defending Against XXE&quot; (the one-line fix, Java defaults, JSON). Digests: <a href="/book-digest/web-application-security/was-12-xml-external-entity/">Web Application Security 12: XML External Entity</a>, <a href="/book-digest/web-application-security/was-30-defending-against-xxe/">Web Application Security 30: Defending Against XXE</a>. <a href="https://learning.oreilly.com/library/view/web-application-security/9781098143923/" target="_blank" rel="noopener noreferrer">https://learning.oreilly.com/library/view/web-application-security/9781098143923/</a></li>
+<li>Neil Madden, <em>API Security in Action</em> (Manning, 2021), chapter 2: insecure deserialisation in Java, CVE-2017-7525, allowlisting classes. Digest: <a href="/book-digest/api-security-in-action/asia-02-secure-api-development/">API Security in Action 2: Secure API Development</a>.</li>
+<li>OWASP, <em>ASVS 5.0.0</em>, V1.5 Safe deserialization (1.5.1, 1.5.2) and V15 dangerous functionality. Digests: <a href="/book-digest/owasp-asvs/asvs-01-encoding-and-sanitization/">ASVS 5.0 V1: Encoding and Sanitization</a>, <a href="/book-digest/owasp-asvs/asvs-15-secure-coding-and-architecture/">ASVS 5.0 V15: Secure Coding and Architecture</a>. <a href="https://github.com/OWASP/ASVS/blob/v5.0.0_release/5.0/en/0x10-V1-Encoding-and-Sanitization.md" target="_blank" rel="noopener noreferrer">https://github.com/OWASP/ASVS/blob/v5.0.0_release/5.0/en/0x10-V1-Encoding-and-Sanitization.md</a></li>
+<li>Michał Czapiński and Julian Bangert, with Thomas Maufer and Kavita Guliani, &quot;Writing Code&quot;, chapter 12 of <em>Building Secure and Reliable Systems</em> (O'Reilly, 2020): libraries built for untrusted input. Digest: <a href="/book-digest/building-secure-and-reliable-systems/bsrs-12-writing-code/">Building Secure and Reliable Systems, 12: Writing Code</a>. <a href="https://google.github.io/building-secure-and-reliable-systems/raw/ch12.html" target="_blank" rel="noopener noreferrer">https://google.github.io/building-secure-and-reliable-systems/raw/ch12.html</a></li>
+<li>OWASP Deserialization Cheat Sheet (cited by asia-02 and asvs-01): <a href="https://cheatsheetseries.owasp.org/cheatsheets/Deserialization_Cheat_Sheet.html" target="_blank" rel="noopener noreferrer">https://cheatsheetseries.owasp.org/cheatsheets/Deserialization_Cheat_Sheet.html</a></li>
+</ul>
+<nav class="pager"><a href="/book-digest/cybersecurity-engineered/ce-16-csrf-clickjacking-and-samesite/">&larr; Chapter 16: CSRF, Clickjacking and SameSite</a><a href="/book-digest/cybersecurity-engineered/">Contents</a><a href="/book-digest/cybersecurity-engineered/ce-18-business-logic-race-conditions-and-file-uploads/">Chapter 18: Business Logic, Race Conditions and File Uploads &rarr;</a></nav></main>
+<style>
+main img{cursor:zoom-in}
+#zb{position:fixed;inset:0;background:rgba(0,0,0,.92);z-index:9999;display:none;touch-action:none;overflow:hidden}
+#zb img{position:absolute;left:0;top:0;transform-origin:0 0;max-width:none;background:#fff;border-radius:6px;user-select:none;-webkit-user-drag:none;cursor:grab}
+#zx{position:fixed;top:10px;right:12px;z-index:10000;display:none;font:600 15px system-ui;color:#fff;background:rgba(255,255,255,.18);border:0;border-radius:20px;padding:8px 14px}
+</style>
+<div id="zb"></div><button id="zx" aria-label="Close">Close</button>
+<script>
+(function(){
+var zb=document.getElementById('zb'),zx=document.getElementById('zx'),im=null,s=1,x=0,y=0,mn=1,P={},d0=0,s0=1,last=0,moved=false;
+function ap(){im.style.transform='translate('+x+'px,'+y+'px) scale('+s+')';}
+function fit(){var W=zb.clientWidth,H=zb.clientHeight,w=im.naturalWidth||W,h=im.naturalHeight||H;mn=Math.min(W/w,H/h,1);im.style.width=w+'px';im.style.height=h+'px';s=mn;x=(W-w*s)/2;y=(H-h*s)/2;ap();}
+function clamp(){var W=zb.clientWidth,H=zb.clientHeight,w=im.naturalWidth*s,h=im.naturalHeight*s;x=w<=W?(W-w)/2:Math.min(0,Math.max(W-w,x));y=h<=H?(H-h)/2:Math.min(0,Math.max(H-h,y));}
+function zoomAt(cx,cy,ns){ns=Math.max(mn,Math.min(ns,mn*8));x=cx-(cx-x)*ns/s;y=cy-(cy-y)*ns/s;s=ns;clamp();ap();}
+function open(src,alt){im=new Image();im.alt=alt||'';im.draggable=false;zb.innerHTML='';zb.appendChild(im);zb.style.display='block';zx.style.display='block';document.body.style.overflow='hidden';im.onload=fit;im.src=src;if(im.complete&&im.naturalWidth)fit();}
+function close(){zb.style.display='none';zx.style.display='none';zb.innerHTML='';document.body.style.overflow='';P={};}
+document.addEventListener('click',function(e){var t=e.target;if(t.tagName==='IMG'&&t.closest('main')&&zb.style.display!=='block'){e.preventDefault();open(t.currentSrc||t.src,t.alt);}});
+zx.addEventListener('click',close);
+document.addEventListener('keydown',function(e){if(e.key==='Escape')close();});
+zb.addEventListener('wheel',function(e){e.preventDefault();zoomAt(e.clientX,e.clientY,s*(e.deltaY<0?1.15:1/1.15));},{passive:false});
+zb.addEventListener('pointerdown',function(e){zb.setPointerCapture(e.pointerId);P[e.pointerId]={x:e.clientX,y:e.clientY};moved=false;var k=Object.keys(P);if(k.length===2){var a=P[k[0]],b=P[k[1]];d0=Math.hypot(a.x-b.x,a.y-b.y);s0=s;}});
+zb.addEventListener('pointermove',function(e){if(!P[e.pointerId])return;var k=Object.keys(P),o=P[e.pointerId];if(k.length===1){x+=e.clientX-o.x;y+=e.clientY-o.y;if(Math.abs(e.clientX-o.x)+Math.abs(e.clientY-o.y)>2)moved=true;P[e.pointerId]={x:e.clientX,y:e.clientY};clamp();ap();}else if(k.length===2){P[e.pointerId]={x:e.clientX,y:e.clientY};var a=P[k[0]],b=P[k[1]];moved=true;zoomAt((a.x+b.x)/2,(a.y+b.y)/2,s0*Math.hypot(a.x-b.x,a.y-b.y)/d0);}});
+function up(e){if(!P[e.pointerId])return;var wasOne=Object.keys(P).length===1;delete P[e.pointerId];if(wasOne&&!moved){var n=Date.now();if(n-last<300){zoomAt(e.clientX,e.clientY,s>mn*1.5?mn:mn*3);last=0;}else last=n;}}
+zb.addEventListener('pointerup',up);zb.addEventListener('pointercancel',function(e){delete P[e.pointerId];});
+})();
+</script>
+<script>
+(function(){var d=document.documentElement,b=document.getElementById('th');if(!b)return;
+var mq=window.matchMedia?matchMedia('(prefers-color-scheme: dark)'):null;
+function cur(){return d.getAttribute('data-theme')||(mq&&mq.matches?'dark':'light');}
+function lab(){b.textContent=cur()==='dark'?'Light':'Dark';}
+b.addEventListener('click',function(){var n=cur()==='dark'?'light':'dark';d.setAttribute('data-theme',n);try{localStorage.setItem('theme',n);}catch(e){}lab();});
+if(mq&&mq.addEventListener)mq.addEventListener('change',lab);lab();})();
+</script>
+<script>
+(function(){
+var h=document.documentElement;
+if(!/(^|\s)k(\s|$)/.test(h.className))return;
+try{
+var main=document.querySelector('main');if(!main)return;
+var G=32,W=0,PH=0,pg=0,np=1,fs=1.25,KEY='kpg:'+location.pathname,tm=null;
+function ls(k,v){try{if(v===undefined)return localStorage.getItem(k);localStorage.setItem(k,v);}catch(e){}return null;}
+var s0=parseFloat(ls('kfs'));if(s0>0.8&&s0<2.6)fs=s0;
+var kpn=main.querySelector('#kpn'),dP=kpn?kpn.getAttribute('data-prev'):'',dN=kpn?kpn.getAttribute('data-next'):'',lP=kpn?kpn.getAttribute('data-pl'):'',lN=kpn?kpn.getAttribute('data-nl'):'';
+var kp=document.createElement('div');kp.id='kp';
+while(main.firstChild)kp.appendChild(main.firstChild);
+main.appendChild(kp);
+var f=document.createElement('div');f.id='kf';
+// One bar at the top, so the whole screen below it is for reading: the site's own links (Index, Contents) first, then the page controls
+var nav='',tl=document.querySelectorAll('.top a.btn');
+for(var t=0;t<tl.length;t++){if(tl[t].id==='kt'||tl[t].getAttribute('aria-label'))continue;nav+='<a href="'+tl[t].getAttribute('href')+'">'+(tl[t].textContent||'').replace(/^\s*\u2630\s*/,'')+'</a>';}
+f.innerHTML=nav+'<button id="kfm" type="button">A&minus;</button><button id="kfp" type="button">A+</button><button id="kpv" type="button">&lsaquo; Back</button><span id="kn">1 / 1</span><button id="knx" type="button">Next &rsaquo;</button><a href="?kindle=0">Exit</a>';
+main.parentNode.insertBefore(f,main);
+h.className+=' kp';
+var kn=document.getElementById('kn'),bp=document.getElementById('kpv'),bn=document.getElementById('knx');
+function lay(keep){
+  var fr=np>1?pg/(np-1):0;
+  document.body.style.height=window.innerHeight+'px';
+  document.body.style.fontSize=fs+'em';
+  var cs=getComputedStyle(main);
+  W=Math.floor(main.clientWidth-parseFloat(cs.paddingLeft)-parseFloat(cs.paddingRight));
+  PH=Math.floor(main.clientHeight-parseFloat(cs.paddingTop)-parseFloat(cs.paddingBottom));
+  if(W<100||PH<100)return;
+  kp.style.width=W+'px';kp.style.height=PH+'px';
+  kp.style.webkitColumnWidth=W+'px';kp.style.columnWidth=W+'px';
+  kp.style.webkitColumnGap=G+'px';kp.style.columnGap=G+'px';
+  var im=kp.getElementsByTagName('img');
+  for(var i=0;i<im.length;i++)im[i].style.maxHeight=(PH-12)+'px';
+  var r0=kp.getBoundingClientRect().left,le=kp.lastElementChild,rt=le?le.getBoundingClientRect().right-r0:0;
+  var w=Math.max(kp.scrollWidth,rt);
+  np=Math.max(1,Math.ceil((w+G-4)/(W+G)));
+  pg=keep===false?pg:Math.round(fr*(np-1));
+  pg=Math.max(0,Math.min(np-1,pg));
+}
+function show(){
+  var tx='translateX('+(-pg*(W+G))+'px)';
+  kp.style.webkitTransform=tx;kp.style.transform=tx;
+  kn.textContent=(pg+1)+' / '+np;
+  bp.disabled=pg<=0&&!dP;bn.disabled=pg>=np-1&&!dN;
+  bp.innerHTML=(pg<=0&&dP)?'&lsaquo; Previous '+lP:'&lsaquo; Back';
+  bn.innerHTML=(pg>=np-1&&dN)?'Next '+lN+' &rsaquo;':'Next &rsaquo;';
+  main.scrollLeft=0;main.scrollTop=0;window.scrollTo(0,0);
+  ls(KEY,np>1?String(pg/(np-1)):'0');
+}
+function go(n){pg=Math.max(0,Math.min(np-1,n));show();}
+// At the last page Next goes on to the next chapter (or the next book); at the first page Back goes to the end of the previous one
+function leave(href,toEnd){try{var u=document.createElement('a');u.href=href;ls('kpg:'+u.pathname,toEnd?'1':'0');}catch(e){}location.href=href;}
+function nextP(){if(pg<np-1)go(pg+1);else if(dN)leave(dN,false);}
+function prevP(){if(pg>0)go(pg-1);else if(dP)leave(dP,true);}
+function sched(){clearTimeout(tm);tm=setTimeout(function(){lay(true);show();},60);}
+function toId(id){
+  var el=id&&document.getElementById(id);if(!el)return false;
+  var d=el.getBoundingClientRect().left-kp.getBoundingClientRect().left;
+  go(Math.floor((d+2)/(W+G)));return true;
+}
+function closest(n,sel){
+  var m=Element.prototype.matches||Element.prototype.webkitMatchesSelector||Element.prototype.msMatchesSelector;
+  while(n&&n.nodeType===1){if(m.call(n,sel))return n;n=n.parentNode;}
+  return null;
+}
+lay(false);
+var hid=location.hash?decodeURIComponent(location.hash.slice(1)):'';
+if(!(hid&&toId(hid))){
+  var sv=parseFloat(ls(KEY));
+  if(sv>=0&&sv<=1)pg=Math.round(sv*(np-1));
+  show();
+}
+document.addEventListener('click',function(e){
+  var n=e.target,a=closest(n,'a[href^="#"]');
+  if(a&&closest(a,'#kp')){e.preventDefault();toId(decodeURIComponent(a.getAttribute('href').slice(1)));return;}
+  if(closest(n,'a,button,summary,input,#kf,#zb,#zx,.top')||n.tagName==='IMG')return;
+  if(e.clientX/window.innerWidth<0.3)prevP();else nextP();
+});
+bp.addEventListener('click',prevP);
+bn.addEventListener('click',nextP);
+document.getElementById('kfm').addEventListener('click',function(){fs=Math.max(0.9,Math.round((fs-0.1)*10)/10);ls('kfs',String(fs));lay(true);show();});
+document.getElementById('kfp').addEventListener('click',function(){fs=Math.min(2.4,Math.round((fs+0.1)*10)/10);ls('kfs',String(fs));lay(true);show();});
+document.addEventListener('keydown',function(e){
+  var k=e.key;
+  if(k==='ArrowRight'||k==='PageDown'||k===' ')nextP();
+  else if(k==='ArrowLeft'||k==='PageUp')prevP();
+});
+main.addEventListener('scroll',function(){main.scrollLeft=0;main.scrollTop=0;});
+window.addEventListener('resize',sched);window.addEventListener('orientationchange',sched);window.addEventListener('load',sched);
+document.addEventListener('toggle',sched,true);
+kp.addEventListener('load',function(e){if(e.target&&e.target.tagName==='IMG')sched();},true);
+}catch(err){h.className=h.className.replace(/(^|\s)kp(\s|$)/,' ');}
+})();
+</script></body></html>

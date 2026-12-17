@@ -1,0 +1,386 @@
+<!doctype html>
+<html lang="en-GB"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex,nofollow,noarchive,nosnippet">
+<meta name="referrer" content="no-referrer">
+<title>Chapter 9: Authentication, Sessions, MFA and Passkeys</title>
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/book-digest/style.css">
+<script>
+(function(){var d=document.documentElement,q=location.search,m=null;
+try{var th=localStorage.getItem('theme');if(th=='dark'||th=='light')d.setAttribute('data-theme',th);}catch(e){}
+try{if(/[?&]kindle=1/.test(q)){localStorage.setItem('kmode','1');document.cookie='kmode=1;path=/book-digest;max-age=31536000';}
+else if(/[?&]kindle=0/.test(q)){localStorage.setItem('kmode','0');document.cookie='kmode=0;path=/book-digest;max-age=31536000';}}catch(e){}
+try{m=localStorage.getItem('kmode');}catch(e){}
+if(m===null){var c=document.cookie.match(/(?:^|; )kmode=(\d)/);if(c)m=c[1];}
+if(/[?&]kindle=1/.test(q))m='1';else if(/[?&]kindle=0/.test(q))m='0';
+if(m==='1'||(m!=='0'&&/Kindle|Silk|KF[A-Z]{2,}|Kobo/i.test(navigator.userAgent))){d.className+=' k';d.setAttribute('data-theme','light');}})();
+</script></head><body>
+<div class="top"><a class="btn" href="/book-digest/">&#9776; Index</a><a class="btn" href="/book-digest/cybersecurity-engineered/">Contents</a><span class="ttl">Cybersecurity, Engineered (working title, draft)</span><span class="sp"></span><a class="btn" href="/book-digest/cybersecurity-engineered/ce-08-keys-in-production/" aria-label="Previous">&lsaquo; Prev</a><a class="btn" href="/book-digest/cybersecurity-engineered/ce-10-oauth2-oidc-and-jwt-pitfalls/" aria-label="Next">Next &rsaquo;</a><button class="btn" id="th" type="button" title="Switch between light and dark theme">Dark</button><a class="btn" id="kt" href="?kindle=1" title="Page-turning view for e-readers">Kindle</a></div>
+<main>
+<div id="kpn" hidden data-prev="/book-digest/cybersecurity-engineered/ce-08-keys-in-production/" data-pl="chapter" data-next="/book-digest/cybersecurity-engineered/ce-10-oauth2-oidc-and-jwt-pitfalls/" data-nl="chapter"></div><h1 id="chapter-9-authentication-sessions-mfa-and-passkeys">Chapter 9: Authentication, Sessions, MFA and Passkeys</h1>
+<blockquote>
+<p><strong>In this chapter</strong></p>
+<ul>
+<li>Authentication proves who someone is once; a session carries that proof across every later request.</li>
+<li>Why login error messages, timing and lockout rules are security decisions.</li>
+<li>How session IDs are hijacked, fixed and kept alive, and the cookie settings that resist each.</li>
+<li>MFA factors ranked by strength, and why passkeys resist phishing when codes do not.</li>
+</ul>
+</blockquote>
+<h2 id="the-incident">The incident</h2>
+<p><em>(Illustrative.)</em> The savings platform's customer portal reports a cluster of account takeovers. Investigation finds three things working together:</p>
+<ol>
+<li>The login form says &quot;no account with that email&quot; for unknown users and &quot;wrong password&quot; for known ones.</li>
+<li>Failed logins are rate-limited <strong>per IP address</strong> only.</li>
+<li>The session cookie is called <code>JSESSIONID</code>, is not <code>HttpOnly</code>, and keeps the same value from before login to after it.</li>
+</ol>
+<p>Attackers fed a list of breached email-and-password pairs through many IP addresses. The error messages told them which emails had accounts; the per-IP limit never fired; and the passwords that customers had reused elsewhere did the rest.</p>
+<h2 id="how-it-works">How it works</h2>
+<h3 id="authentication-then-a-session">Authentication, then a session</h3>
+<p>The OWASP Authentication Cheat Sheet defines <strong>authentication</strong> as verifying that an entity is who it claims to be, using authenticators such as passwords, fingerprints or security tokens (<a href="/book-digest/owasp-cheat-sheets/ocs-04-authentication/">OWASP Cheat Sheets 4: Authentication</a>). HTTP is stateless, so after login the server issues a <strong>session ID</strong> that links each later request to that proof. The Session Management Cheat Sheet makes the consequence explicit: while valid, the session ID is as strong as the best credential used to log in, so leaking, predicting or fixing it is <strong>session hijacking</strong> (<a href="/book-digest/owasp-cheat-sheets/ocs-05-session-management/">OWASP Cheat Sheets 5: Session Management</a>).</p>
+<p>That gives two jobs, each with its own failures:</p>
+<table>
+<thead>
+<tr>
+<th>Job</th>
+<th>Main threats</th>
+<th>Chapter section</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Prove identity at login</td>
+<td>enumeration, guessing, credential stuffing, phishing</td>
+<td>login, MFA and passkeys below</td>
+</tr>
+<tr>
+<td>Carry identity across requests</td>
+<td>theft, prediction, fixation, sessions that never end</td>
+<td>sessions below</td>
+</tr>
+</tbody>
+</table>
+<h3 id="login-don-t-help-the-attacker-narrow-the-search">Login: don't help the attacker narrow the search</h3>
+<p>Hoffman describes how distinct login errors turn into an attack (<em>Web Application Security</em>, 2nd ed., ch. 23; <a href="/book-digest/web-application-security/was-23-secure-user-experience/">Web Application Security 23: Secure User Experience</a>):</p>
+<ol>
+<li>Login says &quot;wrong password&quot; for real users and &quot;user does not exist&quot; for others.</li>
+<li>The attacker runs a list of candidate usernames through it and keeps those that get &quot;wrong password&quot;.</li>
+<li>With valid usernames known, they focus breaches, phishing or guessing on just the password.</li>
+</ol>
+<p>Narrowing the goal to a password for a known username cuts the work and enables stealthier, targeted methods. The OWASP sheet's fix is a single generic response for login, recovery and sign-up, in <strong>constant time</strong>, because a &quot;quick exit&quot; for unknown users is a timing leak, and with the same status code, because 200 versus 403 leaks too:</p>
+<table>
+<thead>
+<tr>
+<th>Feature</th>
+<th>Leaks</th>
+<th>Generic</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Login</td>
+<td>&quot;Login for user foo: invalid password.&quot;</td>
+<td>&quot;Login failed; invalid user ID or password.&quot;</td>
+</tr>
+<tr>
+<td>Recovery</td>
+<td>&quot;This email address doesn't exist in our database.&quot;</td>
+<td>&quot;If that email address is in our database, we will send you an email to reset your password.&quot;</td>
+</tr>
+<tr>
+<td>Sign-up</td>
+<td>&quot;This user ID is already in use.&quot;</td>
+<td>&quot;A link to activate your account has been emailed to the address provided.&quot;</td>
+</tr>
+</tbody>
+</table>
+<p>ASVS 6.3.8 requires the same at level 3 (<a href="/book-digest/owasp-asvs/asvs-06-authentication/">ASVS 5.0 V6: Authentication</a>).</p>
+<h3 id="guessing-at-scale">Guessing at scale</h3>
+<p>The OWASP sheet separates three automated attacks: <strong>brute force</strong> (many passwords, one account), <strong>credential stuffing</strong> (breached pairs from other sites) and <strong>password spraying</strong> (one weak password, many accounts). No single defence is complete, so layer them:</p>
+<ul>
+<li><strong>MFA</strong>, which the sheet calls the strongest defence.</li>
+<li><strong>Lockout counted per account, not per IP</strong>, so a distributed attacker cannot bypass it, with exponential back-off and a way around it (such as password reset) so it cannot become a denial of service against real users.</li>
+<li><strong>CAPTCHA</strong> after a few failures, treated as a speed bump only, because it is often solved by automation or outsourcing.</li>
+<li><strong>Breached-password checks</strong> at registration and change (chapter 4's ASVS V6.2 rules).</li>
+</ul>
+<h3 id="sessions-an-unguessable-id-in-a-well-configured-cookie">Sessions: an unguessable ID in a well-configured cookie</h3>
+<p>The Session Management sheet's rules (<a href="/book-digest/owasp-cheat-sheets/ocs-05-session-management/">OWASP Cheat Sheets 5: Session Management</a>):</p>
+<ul>
+<li><strong>Meaningless and random.</strong> At least 64 bits of entropy from a CSPRNG (128 if you generate your own); no user data inside. Use the framework's session mechanism rather than inventing one.</li>
+<li><strong>Generic name.</strong> Defaults such as <code>JSESSIONID</code> reveal the stack; rename to something like <code>id</code>.</li>
+<li><strong>Cookies only.</strong> IDs in URLs leak through logs, history and <code>Referer</code> headers, and make fixation easy. Never keep session IDs or tokens in <code>localStorage</code> or <code>sessionStorage</code>, because any script in the origin can read them, so one XSS exposes them all.</li>
+<li><strong>Cookie attributes:</strong></li>
+</ul>
+<pre class="hl"><code><span class="err">Set-Cookie: __Host-id=&lt;value&gt;; Secure; HttpOnly; SameSite=Strict; Path=/</span>
+</code></pre>
+<table>
+<thead>
+<tr>
+<th>Attribute</th>
+<th>What it does</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>Secure</code></td>
+<td>sent only over HTTPS</td>
+</tr>
+<tr>
+<td><code>HttpOnly</code></td>
+<td>hidden from JavaScript, so XSS cannot read it (it can still make requests that carry it)</td>
+</tr>
+<tr>
+<td><code>SameSite=Strict</code> or <code>Lax</code></td>
+<td>limits cross-site sending; defence in depth against CSRF (chapter 16)</td>
+</tr>
+<tr>
+<td><code>__Host-</code> prefix</td>
+<td>forces <code>Secure</code>, no <code>Domain</code>, <code>Path=/</code>, so subdomains cannot set or read it</td>
+</tr>
+</tbody>
+</table>
+<h3 id="the-session-s-life-cycle">The session's life cycle</h3>
+<p><img src="/book-digest/cybersecurity-engineered/img/ch09-session-lifecycle.svg" alt="Session life cycle: renew on login, end on timeout or logout" loading="lazy" /></p>
+<p>Four rules from the same sheet and ASVS V7 (<a href="/book-digest/owasp-asvs/asvs-07-session-management/">ASVS 5.0 V7: Session Management</a>):</p>
+<ul>
+<li><strong>Renew on every privilege change.</strong> Issue a new ID at login, password change or role switch, and destroy the old one. Otherwise an attacker who planted an ID in the victim's browser before login (<strong>session fixation</strong>) inherits the logged-in session.</li>
+<li><strong>Be strict.</strong> Never accept an ID the server did not issue; issue a fresh one and alert.</li>
+<li><strong>Expire on the server.</strong> Use an idle timeout and an absolute timeout. The sheet's examples are 2 to 5 minutes idle for high-value applications and 15 to 30 for low risk, with NIST SP 800-63B-4 upper bounds such as 24 hours overall and 1 hour inactivity at AAL2. ASVS V7 makes the exact numbers a documented, risk-based decision.</li>
+<li><strong>Logout means revoke.</strong> Invalidate every ID of the logical session on the server, and send <code>Cache-Control: no-store</code> on sensitive pages.</li>
+</ul>
+<p>Sensitive changes need <strong>re-authentication</strong> with the current password or another bound authenticator, because a stolen session, XSS, CSRF or a moment at an unlocked computer is otherwise enough. Never use security questions (ocs-04).</p>
+<h3 id="mfa-factors-are-not-equal">MFA: factors are not equal</h3>
+<p>Hoffman's case for MFA is simple: compromise then needs both the password and the user's device (<em>Web Application Security</em>, ch. 21; <a href="/book-digest/web-application-security/was-21-secure-application-architecture/">Web Application Security 21: Secure Application Architecture</a>). The ASVS adds strength rules (V6):</p>
+<table>
+<thead>
+<tr>
+<th>Factor</th>
+<th>ASVS 5.0 view</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Email code</td>
+<td>never an authentication factor (6.3.6)</td>
+</tr>
+<tr>
+<td>SMS or phone code</td>
+<td>NIST &quot;restricted&quot;; only for previously validated numbers, alongside stronger options; not at all at level 3 (6.6.1)</td>
+</tr>
+<tr>
+<td>TOTP app</td>
+<td>usable once, valid at most 30 seconds, checked against a trusted clock (6.5.1, 6.5.5, 6.5.8)</td>
+</tr>
+<tr>
+<td>Push approval</td>
+<td>rate-limited against push bombing; number matching helps (6.6.4)</td>
+</tr>
+<tr>
+<td>Hardware or device-bound passkey</td>
+<td>required as one factor at level 3: hardware-based, phishing-resistant, needs a user action (6.3.3)</td>
+</tr>
+</tbody>
+</table>
+<p>MFA is mandatory at ASVS level 2 (6.3.3).</p>
+<h3 id="why-passkeys-resist-phishing">Why passkeys resist phishing</h3>
+<p>A code from SMS or an app can be phished: a fake login page asks for it and relays it to the real site within its validity window. <strong>FIDO</strong> authenticators use public-key challenge-response instead (ocs-04). The site sends a challenge; the authenticator signs it with a private key that never leaves it. Because the key is looked up <strong>by the site's origin</strong>, a look-alike domain gets no signature to relay. FIDO2 is WebAuthn plus CTAP, and WebAuthn underlies <strong>passkeys</strong>. The OWASP Proactive Controls place WebAuthn and passkeys at AAL3, the level defined by cryptographic proof of key possession (<a href="/book-digest/owasp-proactive-controls/opc-07-secure-digital-identities/">Proactive Controls 7: Secure Digital Identities</a>).</p>
+<p>The sheet adds a caution: do not assume a passkey is hardware-backed or non-exportable, because synced passkeys exist; only attestation proves it.</p>
+<p><img src="/book-digest/cybersecurity-engineered/img/ch09-phishing.svg" alt="Why a phishing page gets a code but not a passkey signature" loading="lazy" /></p>
+<h2 id="the-attack">The attack</h2>
+<p><em>(Illustrative, concept level.)</em></p>
+<ol>
+<li><strong>Enumerate.</strong> The attacker submits a breach list's email addresses and keeps those that get &quot;wrong password&quot;.</li>
+<li><strong>Stuff.</strong> For each valid email they try the password from the breach, spreading requests over many IP addresses so no single IP trips the limit.</li>
+<li><strong>Take over.</strong> Reused passwords succeed. With no MFA, that is the whole login.</li>
+<li><strong>Persist.</strong> Because the session cookie is readable by JavaScript, an XSS bug elsewhere on the site would also hand over live sessions; because the ID is not renewed at login, a planted ID would be inherited.</li>
+</ol>
+<h2 id="the-fix">The fix</h2>
+<p>Return one generic error in constant time, count failures per account, rename and harden the session cookie, renew the ID at login, and offer passkeys with TOTP as a fallback. The session part, using the servlet API that the OWASP sheet names (<code>HttpSession.invalidate()</code>) <em>(illustrative)</em>:</p>
+<pre class="hl"><code><span class="c1">// LoginController.java</span>
+<span class="nd">@PostMapping</span><span class="p">(</span><span class="s">"/login"</span><span class="p">)</span>
+<span class="kd">public</span><span class="w"> </span><span class="n">ResponseEntity</span><span class="o">&lt;</span><span class="n">Void</span><span class="o">&gt;</span><span class="w"> </span><span class="nf">login</span><span class="p">(</span><span class="nd">@RequestBody</span><span class="w"> </span><span class="n">LoginRequest</span><span class="w"> </span><span class="n">body</span><span class="p">,</span><span class="w"> </span><span class="n">HttpServletRequest</span><span class="w"> </span><span class="n">request</span><span class="p">)</span>
+<span class="p">{</span>
+<span class="w">    </span><span class="n">Optional</span><span class="o">&lt;</span><span class="n">Customer</span><span class="o">&gt;</span><span class="w"> </span><span class="n">customer</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">authenticator</span><span class="p">.</span><span class="na">verify</span><span class="p">(</span><span class="n">body</span><span class="p">.</span><span class="na">email</span><span class="p">(),</span><span class="w"> </span><span class="n">body</span><span class="p">.</span><span class="na">password</span><span class="p">());</span><span class="w"> </span><span class="c1">// constant-time on both paths</span>
+<span class="w">    </span><span class="k">if</span><span class="w"> </span><span class="p">(</span><span class="n">customer</span><span class="p">.</span><span class="na">isEmpty</span><span class="p">())</span>
+<span class="w">    </span><span class="p">{</span>
+<span class="w">        </span><span class="n">attempts</span><span class="p">.</span><span class="na">recordFailure</span><span class="p">(</span><span class="n">body</span><span class="p">.</span><span class="na">email</span><span class="p">());</span><span class="w"> </span><span class="c1">// per account, not per IP</span>
+<span class="w">        </span><span class="k">return</span><span class="w"> </span><span class="n">ResponseEntity</span><span class="p">.</span><span class="na">status</span><span class="p">(</span><span class="n">HttpStatus</span><span class="p">.</span><span class="na">UNAUTHORIZED</span><span class="p">).</span><span class="na">build</span><span class="p">();</span><span class="w"> </span><span class="c1">// same response for every failure</span>
+<span class="w">    </span><span class="p">}</span>
+<span class="w">    </span><span class="n">HttpSession</span><span class="w"> </span><span class="n">old</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">request</span><span class="p">.</span><span class="na">getSession</span><span class="p">(</span><span class="kc">false</span><span class="p">);</span>
+<span class="w">    </span><span class="k">if</span><span class="w"> </span><span class="p">(</span><span class="n">old</span><span class="w"> </span><span class="o">!=</span><span class="w"> </span><span class="kc">null</span><span class="p">)</span>
+<span class="w">    </span><span class="p">{</span>
+<span class="w">        </span><span class="n">old</span><span class="p">.</span><span class="na">invalidate</span><span class="p">();</span><span class="w"> </span><span class="c1">// defeat fixation: never carry a pre-login ID into the logged-in session</span>
+<span class="w">    </span><span class="p">}</span>
+<span class="w">    </span><span class="n">HttpSession</span><span class="w"> </span><span class="n">session</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">request</span><span class="p">.</span><span class="na">getSession</span><span class="p">(</span><span class="kc">true</span><span class="p">);</span>
+<span class="w">    </span><span class="n">session</span><span class="p">.</span><span class="na">setAttribute</span><span class="p">(</span><span class="s">"customerId"</span><span class="p">,</span><span class="w"> </span><span class="n">customer</span><span class="p">.</span><span class="na">get</span><span class="p">().</span><span class="na">id</span><span class="p">());</span>
+<span class="w">    </span><span class="n">session</span><span class="p">.</span><span class="na">setAttribute</span><span class="p">(</span><span class="s">"authLevel"</span><span class="p">,</span><span class="w"> </span><span class="n">customer</span><span class="p">.</span><span class="na">get</span><span class="p">().</span><span class="na">hasPasskey</span><span class="p">()</span><span class="w"> </span><span class="o">?</span><span class="w"> </span><span class="s">"aal2-passkey"</span><span class="w"> </span><span class="p">:</span><span class="w"> </span><span class="s">"aal1"</span><span class="p">);</span>
+<span class="w">    </span><span class="k">return</span><span class="w"> </span><span class="n">ResponseEntity</span><span class="p">.</span><span class="na">noContent</span><span class="p">().</span><span class="na">build</span><span class="p">();</span>
+<span class="p">}</span>
+</code></pre>
+<p><code>authenticator.verify</code> must take about the same time whether or not the email exists. A common way is to run the password hash against a dummy hash when there is no such user (unverified: this technique is not described in the digests; the requirement for constant time is).</p>
+<p>Cookie attributes and timeouts belong in configuration, not code. Set the name to <code>__Host-id</code>, with <code>Secure</code>, <code>HttpOnly</code>, <code>SameSite=Strict</code>, no <code>Domain</code>, and server-side idle and absolute timeouts chosen and documented per ASVS V7 (the exact Spring Boot property names are not in the digests (unverified): take them from the Spring Boot reference).</p>
+<p>What the fix costs:</p>
+<ul>
+<li><strong>UX.</strong> Generic errors are less helpful; Hoffman and the OWASP sheet both accept that trade for login. Short timeouts force more logins.</li>
+<li><strong>Support.</strong> Lockouts and lost MFA devices create recovery requests, and recovery is itself an attack surface (ASVS 6.5.6 requires that lost factors can be revoked).</li>
+<li><strong>Passkey rollout.</strong> Customers need supported devices, and you still need a recovery path that is not weaker than the passkey.</li>
+</ul>
+<h2 id="reviewing-for-it">Reviewing for it</h2>
+<ul>
+<li>Do login, password reset and sign-up give the same response, status code and timing for known and unknown users?</li>
+<li>Are failed attempts counted per account? What stops lockout being used against real customers?</li>
+<li>Is MFA required? Which factors are allowed, and is SMS or email among them?</li>
+<li>What is the session cookie called, and does it have <code>Secure</code>, <code>HttpOnly</code>, <code>SameSite</code> and the <code>__Host-</code> prefix?</li>
+<li>Is the session ID renewed at login and every privilege change? Are unknown IDs rejected?</li>
+<li>Where are idle and absolute timeouts enforced, and are they documented?</li>
+<li>Does logout invalidate the session on the server?</li>
+<li>Which actions require re-authentication?</li>
+</ul>
+<h2 id="try-it">Try it</h2>
+<ol>
+<li>Against an application you own, log in with an unknown email and then a known email with a wrong password. Compare the response bodies, status codes and timings.</li>
+<li>Note your session cookie before and after login in the browser's developer tools. Does it change?</li>
+<li>Run <code>document.cookie</code> in the console of your own app. If the session ID appears, it is not <code>HttpOnly</code>.</li>
+<li>Register a passkey on a site that supports it, then inspect the WebAuthn requests in the network tab and find the origin and challenge.</li>
+</ol>
+<h2 id="sources">Sources</h2>
+<ul>
+<li>OWASP Authentication Cheat Sheet: generic errors and enumeration, automated attacks, lockout, CAPTCHA, re-authentication, FIDO, WebAuthn and passkeys. Digest: <a href="/book-digest/owasp-cheat-sheets/ocs-04-authentication/">OWASP Cheat Sheets 4: Authentication</a>. <a href="https://cheatsheetseries.owasp.org/cheatsheets/Authentication_Cheat_Sheet.html" target="_blank" rel="noopener noreferrer">https://cheatsheetseries.owasp.org/cheatsheets/Authentication_Cheat_Sheet.html</a></li>
+<li>OWASP Session Management Cheat Sheet: session ID properties, cookies only, cookie attributes, web storage, renewal, strictness, timeouts and NIST AAL bounds, logout. Digest: <a href="/book-digest/owasp-cheat-sheets/ocs-05-session-management/">OWASP Cheat Sheets 5: Session Management</a>. <a href="https://cheatsheetseries.owasp.org/cheatsheets/Session_Management_Cheat_Sheet.html" target="_blank" rel="noopener noreferrer">https://cheatsheetseries.owasp.org/cheatsheets/Session_Management_Cheat_Sheet.html</a></li>
+<li>OWASP, <em>ASVS 5.0.0</em>, V6 Authentication (6.3.3, 6.3.6, 6.3.8, 6.5.x, 6.6.x). Digest: <a href="/book-digest/owasp-asvs/asvs-06-authentication/">ASVS 5.0 V6: Authentication</a>. <a href="https://github.com/OWASP/ASVS/blob/v5.0.0_release/5.0/en/0x15-V6-Authentication.md" target="_blank" rel="noopener noreferrer">https://github.com/OWASP/ASVS/blob/v5.0.0_release/5.0/en/0x15-V6-Authentication.md</a></li>
+<li>OWASP, <em>ASVS 5.0.0</em>, V7 Session Management. Digest: <a href="/book-digest/owasp-asvs/asvs-07-session-management/">ASVS 5.0 V7: Session Management</a>. <a href="https://github.com/OWASP/ASVS/blob/v5.0.0_release/5.0/en/0x16-V7-Session-Management.md" target="_blank" rel="noopener noreferrer">https://github.com/OWASP/ASVS/blob/v5.0.0_release/5.0/en/0x16-V7-Session-Management.md</a></li>
+<li>Andrew Hoffman, <em>Web Application Security</em>, 2nd ed. (O'Reilly, 2024), chapter 21 &quot;Secure Application Architecture&quot; (MFA) and chapter 23 &quot;Secure User Experience&quot; (enumeration). Digests: <a href="/book-digest/web-application-security/was-21-secure-application-architecture/">Web Application Security 21: Secure Application Architecture</a>, <a href="/book-digest/web-application-security/was-23-secure-user-experience/">Web Application Security 23: Secure User Experience</a>. <a href="https://learning.oreilly.com/library/view/web-application-security/9781098143923/" target="_blank" rel="noopener noreferrer">https://learning.oreilly.com/library/view/web-application-security/9781098143923/</a></li>
+<li>OWASP Top 10 Proactive Controls 2024, C7 &quot;Secure Digital Identities&quot; (AAL levels, WebAuthn and passkeys at AAL3). Digest: <a href="/book-digest/owasp-proactive-controls/opc-07-secure-digital-identities/">Proactive Controls 7: Secure Digital Identities</a>. <a href="https://top10proactive.owasp.org/" target="_blank" rel="noopener noreferrer">https://top10proactive.owasp.org/</a></li>
+<li>NIST SP 800-63-4: <a href="https://pages.nist.gov/800-63-4/" target="_blank" rel="noopener noreferrer">https://pages.nist.gov/800-63-4/</a></li>
+</ul>
+<nav class="pager"><a href="/book-digest/cybersecurity-engineered/ce-08-keys-in-production/">&larr; Chapter 8: Keys in Production: KMS, Envelope Encryption, Rotation</a><a href="/book-digest/cybersecurity-engineered/">Contents</a><a href="/book-digest/cybersecurity-engineered/ce-10-oauth2-oidc-and-jwt-pitfalls/">Chapter 10: OAuth 2 and OpenID Connect in Practice, and JWT Pitfalls &rarr;</a></nav></main>
+<style>
+main img{cursor:zoom-in}
+#zb{position:fixed;inset:0;background:rgba(0,0,0,.92);z-index:9999;display:none;touch-action:none;overflow:hidden}
+#zb img{position:absolute;left:0;top:0;transform-origin:0 0;max-width:none;background:#fff;border-radius:6px;user-select:none;-webkit-user-drag:none;cursor:grab}
+#zx{position:fixed;top:10px;right:12px;z-index:10000;display:none;font:600 15px system-ui;color:#fff;background:rgba(255,255,255,.18);border:0;border-radius:20px;padding:8px 14px}
+</style>
+<div id="zb"></div><button id="zx" aria-label="Close">Close</button>
+<script>
+(function(){
+var zb=document.getElementById('zb'),zx=document.getElementById('zx'),im=null,s=1,x=0,y=0,mn=1,P={},d0=0,s0=1,last=0,moved=false;
+function ap(){im.style.transform='translate('+x+'px,'+y+'px) scale('+s+')';}
+function fit(){var W=zb.clientWidth,H=zb.clientHeight,w=im.naturalWidth||W,h=im.naturalHeight||H;mn=Math.min(W/w,H/h,1);im.style.width=w+'px';im.style.height=h+'px';s=mn;x=(W-w*s)/2;y=(H-h*s)/2;ap();}
+function clamp(){var W=zb.clientWidth,H=zb.clientHeight,w=im.naturalWidth*s,h=im.naturalHeight*s;x=w<=W?(W-w)/2:Math.min(0,Math.max(W-w,x));y=h<=H?(H-h)/2:Math.min(0,Math.max(H-h,y));}
+function zoomAt(cx,cy,ns){ns=Math.max(mn,Math.min(ns,mn*8));x=cx-(cx-x)*ns/s;y=cy-(cy-y)*ns/s;s=ns;clamp();ap();}
+function open(src,alt){im=new Image();im.alt=alt||'';im.draggable=false;zb.innerHTML='';zb.appendChild(im);zb.style.display='block';zx.style.display='block';document.body.style.overflow='hidden';im.onload=fit;im.src=src;if(im.complete&&im.naturalWidth)fit();}
+function close(){zb.style.display='none';zx.style.display='none';zb.innerHTML='';document.body.style.overflow='';P={};}
+document.addEventListener('click',function(e){var t=e.target;if(t.tagName==='IMG'&&t.closest('main')&&zb.style.display!=='block'){e.preventDefault();open(t.currentSrc||t.src,t.alt);}});
+zx.addEventListener('click',close);
+document.addEventListener('keydown',function(e){if(e.key==='Escape')close();});
+zb.addEventListener('wheel',function(e){e.preventDefault();zoomAt(e.clientX,e.clientY,s*(e.deltaY<0?1.15:1/1.15));},{passive:false});
+zb.addEventListener('pointerdown',function(e){zb.setPointerCapture(e.pointerId);P[e.pointerId]={x:e.clientX,y:e.clientY};moved=false;var k=Object.keys(P);if(k.length===2){var a=P[k[0]],b=P[k[1]];d0=Math.hypot(a.x-b.x,a.y-b.y);s0=s;}});
+zb.addEventListener('pointermove',function(e){if(!P[e.pointerId])return;var k=Object.keys(P),o=P[e.pointerId];if(k.length===1){x+=e.clientX-o.x;y+=e.clientY-o.y;if(Math.abs(e.clientX-o.x)+Math.abs(e.clientY-o.y)>2)moved=true;P[e.pointerId]={x:e.clientX,y:e.clientY};clamp();ap();}else if(k.length===2){P[e.pointerId]={x:e.clientX,y:e.clientY};var a=P[k[0]],b=P[k[1]];moved=true;zoomAt((a.x+b.x)/2,(a.y+b.y)/2,s0*Math.hypot(a.x-b.x,a.y-b.y)/d0);}});
+function up(e){if(!P[e.pointerId])return;var wasOne=Object.keys(P).length===1;delete P[e.pointerId];if(wasOne&&!moved){var n=Date.now();if(n-last<300){zoomAt(e.clientX,e.clientY,s>mn*1.5?mn:mn*3);last=0;}else last=n;}}
+zb.addEventListener('pointerup',up);zb.addEventListener('pointercancel',function(e){delete P[e.pointerId];});
+})();
+</script>
+<script>
+(function(){var d=document.documentElement,b=document.getElementById('th');if(!b)return;
+var mq=window.matchMedia?matchMedia('(prefers-color-scheme: dark)'):null;
+function cur(){return d.getAttribute('data-theme')||(mq&&mq.matches?'dark':'light');}
+function lab(){b.textContent=cur()==='dark'?'Light':'Dark';}
+b.addEventListener('click',function(){var n=cur()==='dark'?'light':'dark';d.setAttribute('data-theme',n);try{localStorage.setItem('theme',n);}catch(e){}lab();});
+if(mq&&mq.addEventListener)mq.addEventListener('change',lab);lab();})();
+</script>
+<script>
+(function(){
+var h=document.documentElement;
+if(!/(^|\s)k(\s|$)/.test(h.className))return;
+try{
+var main=document.querySelector('main');if(!main)return;
+var G=32,W=0,PH=0,pg=0,np=1,fs=1.25,KEY='kpg:'+location.pathname,tm=null;
+function ls(k,v){try{if(v===undefined)return localStorage.getItem(k);localStorage.setItem(k,v);}catch(e){}return null;}
+var s0=parseFloat(ls('kfs'));if(s0>0.8&&s0<2.6)fs=s0;
+var kpn=main.querySelector('#kpn'),dP=kpn?kpn.getAttribute('data-prev'):'',dN=kpn?kpn.getAttribute('data-next'):'',lP=kpn?kpn.getAttribute('data-pl'):'',lN=kpn?kpn.getAttribute('data-nl'):'';
+var kp=document.createElement('div');kp.id='kp';
+while(main.firstChild)kp.appendChild(main.firstChild);
+main.appendChild(kp);
+var f=document.createElement('div');f.id='kf';
+// One bar at the top, so the whole screen below it is for reading: the site's own links (Index, Contents) first, then the page controls
+var nav='',tl=document.querySelectorAll('.top a.btn');
+for(var t=0;t<tl.length;t++){if(tl[t].id==='kt'||tl[t].getAttribute('aria-label'))continue;nav+='<a href="'+tl[t].getAttribute('href')+'">'+(tl[t].textContent||'').replace(/^\s*\u2630\s*/,'')+'</a>';}
+f.innerHTML=nav+'<button id="kfm" type="button">A&minus;</button><button id="kfp" type="button">A+</button><button id="kpv" type="button">&lsaquo; Back</button><span id="kn">1 / 1</span><button id="knx" type="button">Next &rsaquo;</button><a href="?kindle=0">Exit</a>';
+main.parentNode.insertBefore(f,main);
+h.className+=' kp';
+var kn=document.getElementById('kn'),bp=document.getElementById('kpv'),bn=document.getElementById('knx');
+function lay(keep){
+  var fr=np>1?pg/(np-1):0;
+  document.body.style.height=window.innerHeight+'px';
+  document.body.style.fontSize=fs+'em';
+  var cs=getComputedStyle(main);
+  W=Math.floor(main.clientWidth-parseFloat(cs.paddingLeft)-parseFloat(cs.paddingRight));
+  PH=Math.floor(main.clientHeight-parseFloat(cs.paddingTop)-parseFloat(cs.paddingBottom));
+  if(W<100||PH<100)return;
+  kp.style.width=W+'px';kp.style.height=PH+'px';
+  kp.style.webkitColumnWidth=W+'px';kp.style.columnWidth=W+'px';
+  kp.style.webkitColumnGap=G+'px';kp.style.columnGap=G+'px';
+  var im=kp.getElementsByTagName('img');
+  for(var i=0;i<im.length;i++)im[i].style.maxHeight=(PH-12)+'px';
+  var r0=kp.getBoundingClientRect().left,le=kp.lastElementChild,rt=le?le.getBoundingClientRect().right-r0:0;
+  var w=Math.max(kp.scrollWidth,rt);
+  np=Math.max(1,Math.ceil((w+G-4)/(W+G)));
+  pg=keep===false?pg:Math.round(fr*(np-1));
+  pg=Math.max(0,Math.min(np-1,pg));
+}
+function show(){
+  var tx='translateX('+(-pg*(W+G))+'px)';
+  kp.style.webkitTransform=tx;kp.style.transform=tx;
+  kn.textContent=(pg+1)+' / '+np;
+  bp.disabled=pg<=0&&!dP;bn.disabled=pg>=np-1&&!dN;
+  bp.innerHTML=(pg<=0&&dP)?'&lsaquo; Previous '+lP:'&lsaquo; Back';
+  bn.innerHTML=(pg>=np-1&&dN)?'Next '+lN+' &rsaquo;':'Next &rsaquo;';
+  main.scrollLeft=0;main.scrollTop=0;window.scrollTo(0,0);
+  ls(KEY,np>1?String(pg/(np-1)):'0');
+}
+function go(n){pg=Math.max(0,Math.min(np-1,n));show();}
+// At the last page Next goes on to the next chapter (or the next book); at the first page Back goes to the end of the previous one
+function leave(href,toEnd){try{var u=document.createElement('a');u.href=href;ls('kpg:'+u.pathname,toEnd?'1':'0');}catch(e){}location.href=href;}
+function nextP(){if(pg<np-1)go(pg+1);else if(dN)leave(dN,false);}
+function prevP(){if(pg>0)go(pg-1);else if(dP)leave(dP,true);}
+function sched(){clearTimeout(tm);tm=setTimeout(function(){lay(true);show();},60);}
+function toId(id){
+  var el=id&&document.getElementById(id);if(!el)return false;
+  var d=el.getBoundingClientRect().left-kp.getBoundingClientRect().left;
+  go(Math.floor((d+2)/(W+G)));return true;
+}
+function closest(n,sel){
+  var m=Element.prototype.matches||Element.prototype.webkitMatchesSelector||Element.prototype.msMatchesSelector;
+  while(n&&n.nodeType===1){if(m.call(n,sel))return n;n=n.parentNode;}
+  return null;
+}
+lay(false);
+var hid=location.hash?decodeURIComponent(location.hash.slice(1)):'';
+if(!(hid&&toId(hid))){
+  var sv=parseFloat(ls(KEY));
+  if(sv>=0&&sv<=1)pg=Math.round(sv*(np-1));
+  show();
+}
+document.addEventListener('click',function(e){
+  var n=e.target,a=closest(n,'a[href^="#"]');
+  if(a&&closest(a,'#kp')){e.preventDefault();toId(decodeURIComponent(a.getAttribute('href').slice(1)));return;}
+  if(closest(n,'a,button,summary,input,#kf,#zb,#zx,.top')||n.tagName==='IMG')return;
+  if(e.clientX/window.innerWidth<0.3)prevP();else nextP();
+});
+bp.addEventListener('click',prevP);
+bn.addEventListener('click',nextP);
+document.getElementById('kfm').addEventListener('click',function(){fs=Math.max(0.9,Math.round((fs-0.1)*10)/10);ls('kfs',String(fs));lay(true);show();});
+document.getElementById('kfp').addEventListener('click',function(){fs=Math.min(2.4,Math.round((fs+0.1)*10)/10);ls('kfs',String(fs));lay(true);show();});
+document.addEventListener('keydown',function(e){
+  var k=e.key;
+  if(k==='ArrowRight'||k==='PageDown'||k===' ')nextP();
+  else if(k==='ArrowLeft'||k==='PageUp')prevP();
+});
+main.addEventListener('scroll',function(){main.scrollLeft=0;main.scrollTop=0;});
+window.addEventListener('resize',sched);window.addEventListener('orientationchange',sched);window.addEventListener('load',sched);
+document.addEventListener('toggle',sched,true);
+kp.addEventListener('load',function(e){if(e.target&&e.target.tagName==='IMG')sched();},true);
+}catch(err){h.className=h.className.replace(/(^|\s)kp(\s|$)/,' ');}
+})();
+</script></body></html>

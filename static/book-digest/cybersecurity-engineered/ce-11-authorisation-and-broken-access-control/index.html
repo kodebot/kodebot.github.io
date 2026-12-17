@@ -1,0 +1,307 @@
+<!doctype html>
+<html lang="en-GB"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex,nofollow,noarchive,nosnippet">
+<meta name="referrer" content="no-referrer">
+<title>Chapter 11: Authorisation and Broken Access Control (IDOR and BOLA)</title>
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/book-digest/style.css">
+<script>
+(function(){var d=document.documentElement,q=location.search,m=null;
+try{var th=localStorage.getItem('theme');if(th=='dark'||th=='light')d.setAttribute('data-theme',th);}catch(e){}
+try{if(/[?&]kindle=1/.test(q)){localStorage.setItem('kmode','1');document.cookie='kmode=1;path=/book-digest;max-age=31536000';}
+else if(/[?&]kindle=0/.test(q)){localStorage.setItem('kmode','0');document.cookie='kmode=0;path=/book-digest;max-age=31536000';}}catch(e){}
+try{m=localStorage.getItem('kmode');}catch(e){}
+if(m===null){var c=document.cookie.match(/(?:^|; )kmode=(\d)/);if(c)m=c[1];}
+if(/[?&]kindle=1/.test(q))m='1';else if(/[?&]kindle=0/.test(q))m='0';
+if(m==='1'||(m!=='0'&&/Kindle|Silk|KF[A-Z]{2,}|Kobo/i.test(navigator.userAgent))){d.className+=' k';d.setAttribute('data-theme','light');}})();
+</script></head><body>
+<div class="top"><a class="btn" href="/book-digest/">&#9776; Index</a><a class="btn" href="/book-digest/cybersecurity-engineered/">Contents</a><span class="ttl">Cybersecurity, Engineered (working title, draft)</span><span class="sp"></span><a class="btn" href="/book-digest/cybersecurity-engineered/ce-10-oauth2-oidc-and-jwt-pitfalls/" aria-label="Previous">&lsaquo; Prev</a><a class="btn" href="/book-digest/cybersecurity-engineered/ce-12-inside-spring-security-the-filter-chain/" aria-label="Next">Next &rsaquo;</a><button class="btn" id="th" type="button" title="Switch between light and dark theme">Dark</button><a class="btn" id="kt" href="?kindle=1" title="Page-turning view for e-readers">Kindle</a></div>
+<main>
+<div id="kpn" hidden data-prev="/book-digest/cybersecurity-engineered/ce-10-oauth2-oidc-and-jwt-pitfalls/" data-pl="chapter" data-next="/book-digest/cybersecurity-engineered/ce-12-inside-spring-security-the-filter-chain/" data-nl="chapter"></div><h1 id="chapter-11-authorisation-and-broken-access-control-idor-and-bola">Chapter 11: Authorisation and Broken Access Control (IDOR and BOLA)</h1>
+<blockquote>
+<p><strong>In this chapter</strong></p>
+<ul>
+<li>Authorisation answers a different question from authentication: not &quot;who are you?&quot; but &quot;may you do this, to this object?&quot;.</li>
+<li>Vertical, horizontal and context-dependent access control, and how each breaks.</li>
+<li>IDOR and BOLA: changing an id in a request to reach someone else's data, and why random ids do not fix it.</li>
+<li>Enforcing access in Spring: deny by default, one central mechanism, and an ownership check on every object.</li>
+</ul>
+</blockquote>
+<h2 id="the-incident">The incident</h2>
+<p><em>(Illustrative.)</em> Chapter 30 opened with a researcher's report: the statement-download endpoint let one customer fetch another's statement by changing a number in the URL. Reproducing it in staging, the team finds two more problems of the same family:</p>
+<ol>
+<li><code>GET /statements/{id}</code> loads the statement by id and returns it to any logged-in customer.</li>
+<li><code>PATCH /customers/me</code> binds the request body straight onto the <code>Customer</code> entity, which has an <code>overdraftLimit</code> field.</li>
+<li><code>/internal/fees/waive</code> is not linked from the customer app and has no role check, because &quot;customers can't see it&quot;.</li>
+</ol>
+<p>All three users were authenticated. Authentication worked; nothing checked what they were allowed to do.</p>
+<h2 id="how-it-works">How it works</h2>
+<h3 id="authorisation-is-a-separate-question">Authorisation is a separate question</h3>
+<p>The OWASP Authorization Cheat Sheet defines authorisation, after NIST, as deciding whether an action is approved for an entity, separate from authentication. A logged-in user is not allowed everything, and an anonymous user may be allowed some things, such as viewing the login page (<a href="/book-digest/owasp-cheat-sheets/ocs-06-authorization/">OWASP Cheat Sheets 6: Authorization</a>). PortSwigger orders the three layers: <strong>authentication</strong> confirms identity, <strong>session management</strong> ties later requests to that user, and <strong>access control</strong> decides whether each action is permitted (<a href="/book-digest/portswigger-web-security-academy/psw-01-access-control/">PortSwigger 01: Access Control and Privilege Escalation</a>).</p>
+<p>Broken access control is number one in the OWASP Top 10:2025, and OWASP reports that every application it tested had some form of it (<a href="/book-digest/owasp-top-10-2025/ot10-01-overview-and-a01-to-a03/">OWASP Top 10:2025 1: Overview and A01 to A03</a>). PortSwigger's explanation for why it is so common: the rules encode business, organisational and legal constraints that humans implement by hand, endpoint by endpoint.</p>
+<h3 id="three-kinds-of-rule-three-ways-to-break-them">Three kinds of rule, three ways to break them</h3>
+<table>
+<thead>
+<tr>
+<th>Model</th>
+<th>Rule</th>
+<th>Example in the savings platform</th>
+<th>Typical break</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><strong>Vertical</strong></td>
+<td>user types get different functions</td>
+<td>only staff may waive fees</td>
+<td>admin function reachable by a customer</td>
+</tr>
+<tr>
+<td><strong>Horizontal</strong></td>
+<td>users get only their own objects</td>
+<td>a customer sees only their own statements</td>
+<td>change the id in the request (IDOR)</td>
+</tr>
+<tr>
+<td><strong>Context-dependent</strong></td>
+<td>access depends on state</td>
+<td>no edits to a transfer once it is sent</td>
+<td>call a later step directly</td>
+</tr>
+</tbody>
+</table>
+<p>(PortSwigger's three models, applied to the running example.)</p>
+<p><img src="/book-digest/cybersecurity-engineered/img/ch11-models.svg" alt="Three models and their typical breaks" loading="lazy" /></p>
+<h3 id="idor-and-bola">IDOR and BOLA</h3>
+<p>An <strong>insecure direct object reference</strong> (IDOR) is a request that names an object (<code>/statements/123</code>) and gets it without the server checking whether the caller may have it. Change <code>123</code> to <code>124</code> and you get someone else's statement. The OWASP sheet's example is a bank URL with <code>acct_id=901</code> changed to <code>523</code>, which it classifies as CWE-639.</p>
+<p>In APIs the same flaw is <strong>broken object level authorization</strong> (BOLA), number one in the OWASP API Security Top 10 2023 (<a href="/book-digest/owasp-api-security-top-10/owasp-api-top-10/">OWASP API Security Top 10 (2023)</a>). Its example is <code>GET /api/orders/124</code> instead of your own <code>123</code>. Its fix is an ownership or authorisation check in <strong>every</strong> function that loads a record by id, never trusting the id alone.</p>
+<p><img src="/book-digest/cybersecurity-engineered/img/ch11-idor.svg" alt="IDOR: the id is checked for existence, not for ownership" loading="lazy" /></p>
+<p><strong>Random ids are not the fix.</strong> PortSwigger notes that unpredictable GUIDs help only if they never leak elsewhere, for example in messages or reviews; the OWASP sheet calls random ids helpful but insufficient on their own. The sheet's useful diagnostic: when a request is refused, ask whether the refusal came from an access check or merely from &quot;not found&quot;.</p>
+<h3 id="two-neighbouring-flaws">Two neighbouring flaws</h3>
+<p>The API Top 10 places two more risks beside BOLA (owasp-api-top-10):</p>
+<ul>
+<li><strong>API3, broken object property level authorization</strong>: returning fields the caller should not see, or accepting fields the caller should not set (<strong>mass assignment</strong>). Finding 2 is mass assignment: the customer can set their own overdraft limit. Hoffman's fix is to allowlist the fields a client may set, or route input through a <strong>data transfer object</strong> (<em>Web Application Security</em>, 2nd ed., ch. 33; <a href="/book-digest/web-application-security/was-33-defending-data-and-objects/">Web Application Security 33: Defending Data and Objects</a>).</li>
+<li><strong>API5, broken function level authorization</strong>: a regular user reaching admin functions. Finding 3 is this. PortSwigger calls hiding the URL security by obscurity: hidden admin URLs leak through JavaScript that builds the admin link, through <code>robots.txt</code>, or through wordlist guessing.</li>
+</ul>
+<h3 id="the-principles">The principles</h3>
+<p>From the OWASP cheat sheet and PortSwigger:</p>
+<ol>
+<li><strong>Deny by default.</strong> Every grant needs a reason. Configure the deny explicitly even where the framework already denies, because library defaults can change (ocs-06).</li>
+<li><strong>Check every request</strong>, through one application-wide mechanism, not hand-placed checks; one missed check is enough for an attacker.</li>
+<li><strong>Check the specific object.</strong> Access to one invoice is not access to every invoice.</li>
+<li><strong>Enforce on the server.</strong> Client-side checks are user experience only.</li>
+<li><strong>Least privilege</strong>, horizontally and vertically, reviewed over time for privilege creep.</li>
+<li><strong>Fail safely and log</strong> refusals, so attacks are visible.</li>
+<li><strong>Test the rules</strong> in unit and integration tests, including that the default is deny.</li>
+</ol>
+<p>The sheet also argues for attribute-based (ABAC) or relationship-based (ReBAC) rules over plain roles for fine-grained, multi-tenant systems, because roles cannot express &quot;only the owner of this statement&quot;. Madden's account of RBAC and ABAC is in <em>API Security in Action</em>, ch. 8 (<a href="/book-digest/api-security-in-action/asia-08-identity-based-access-control/">API Security in Action 8: Identity-based access control</a>).</p>
+<h2 id="the-attack">The attack</h2>
+<p><em>(Illustrative, concept level.)</em></p>
+<ol>
+<li><strong>Horizontal.</strong> A customer downloads their own statement, notes its id, and requests nearby ids. Each request returns another customer's statement. A script makes it thousands.</li>
+<li><strong>Mass assignment.</strong> The same customer adds <code>&quot;overdraftLimit&quot;: 50000</code> to a profile update. The server binds it onto the entity and saves it.</li>
+<li><strong>Vertical.</strong> Reading the web app's JavaScript bundle, they find the path <code>/internal/fees/waive</code> in code the staff console shares with it, call it with their own customer token, and it runs.</li>
+</ol>
+<p>None of this needs any technical skill beyond editing a request.</p>
+<h2 id="the-fix">The fix</h2>
+<p><strong>Bind every object to its owner in the query itself.</strong> Load the statement by id <strong>and</strong> owner, with the owner taken from the authenticated principal, never from the request <em>(illustrative)</em>:</p>
+<pre class="hl"><code><span class="c1">// StatementRepository.java</span>
+<span class="kd">public</span><span class="w"> </span><span class="kd">interface</span> <span class="nc">StatementRepository</span><span class="w"> </span><span class="kd">extends</span><span class="w"> </span><span class="n">MongoRepository</span><span class="o">&lt;</span><span class="n">Statement</span><span class="p">,</span><span class="w"> </span><span class="n">String</span><span class="o">&gt;</span>
+<span class="p">{</span>
+<span class="w">    </span><span class="n">Optional</span><span class="o">&lt;</span><span class="n">Statement</span><span class="o">&gt;</span><span class="w"> </span><span class="nf">findByIdAndCustomerId</span><span class="p">(</span><span class="n">String</span><span class="w"> </span><span class="n">id</span><span class="p">,</span><span class="w"> </span><span class="n">String</span><span class="w"> </span><span class="n">customerId</span><span class="p">);</span>
+<span class="p">}</span>
+</code></pre>
+<pre class="hl"><code><span class="c1">// StatementController.java</span>
+<span class="nd">@GetMapping</span><span class="p">(</span><span class="s">"/statements/{id}"</span><span class="p">)</span>
+<span class="kd">public</span><span class="w"> </span><span class="n">ResponseEntity</span><span class="o">&lt;</span><span class="n">StatementView</span><span class="o">&gt;</span><span class="w"> </span><span class="nf">statement</span><span class="p">(</span><span class="nd">@PathVariable</span><span class="w"> </span><span class="n">String</span><span class="w"> </span><span class="n">id</span><span class="p">,</span><span class="w"> </span><span class="nd">@AuthenticationPrincipal</span><span class="w"> </span><span class="n">Jwt</span><span class="w"> </span><span class="n">jwt</span><span class="p">)</span>
+<span class="p">{</span>
+<span class="w">    </span><span class="n">String</span><span class="w"> </span><span class="n">customerId</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">jwt</span><span class="p">.</span><span class="na">getSubject</span><span class="p">();</span><span class="w"> </span><span class="c1">// the owner comes from the token, not the URL</span>
+<span class="w">    </span><span class="k">return</span><span class="w"> </span><span class="n">statements</span><span class="p">.</span><span class="na">findByIdAndCustomerId</span><span class="p">(</span><span class="n">id</span><span class="p">,</span><span class="w"> </span><span class="n">customerId</span><span class="p">)</span>
+<span class="w">        </span><span class="p">.</span><span class="na">map</span><span class="p">(</span><span class="n">StatementView</span><span class="p">::</span><span class="n">from</span><span class="p">)</span>
+<span class="w">        </span><span class="p">.</span><span class="na">map</span><span class="p">(</span><span class="n">ResponseEntity</span><span class="p">::</span><span class="n">ok</span><span class="p">)</span>
+<span class="w">        </span><span class="p">.</span><span class="na">orElseGet</span><span class="p">(()</span><span class="w"> </span><span class="o">-&gt;</span><span class="w"> </span><span class="n">ResponseEntity</span><span class="p">.</span><span class="na">notFound</span><span class="p">().</span><span class="na">build</span><span class="p">());</span><span class="w"> </span><span class="c1">// same answer for "not yours" and "does not exist"</span>
+<span class="p">}</span>
+</code></pre>
+<p>Putting the owner in the query means there is no code path that loads someone else's statement and then forgets to check. Returning 404 for both &quot;not yours&quot; and &quot;missing&quot; avoids confirming which ids exist. Chapter 30's regression test pins the fix down.</p>
+<p>For rules that need more than ownership, Spring's <strong>method security</strong> applies rules on service methods, in any layer. It is off by default and enabled with <code>@EnableMethodSecurity</code>; <code>@PreAuthorize</code> checks a rule before the call, and complex rules belong in a <code>PermissionEvaluator</code> rather than long expressions (<em>Spring Security in Action</em>, 2nd ed., ch. 11; <a href="/book-digest/spring-security-in-action/ssia-11-implementing-authorization-at-the-method-level/">Spring Security in Action 11: Implementing authorization at the method level</a>). Spilcă warns that <code>@PostAuthorize</code> runs the method first, so side effects have already happened.</p>
+<p><strong>Bind writes to a DTO</strong> that contains only the fields a customer may change <em>(illustrative)</em>:</p>
+<pre class="hl"><code><span class="c1">// ProfileUpdate.java</span>
+<span class="kd">public</span><span class="w"> </span><span class="kd">record</span> <span class="nc">ProfileUpdate</span><span class="p">(</span><span class="n">String</span><span class="w"> </span><span class="n">displayName</span><span class="p">,</span><span class="w"> </span><span class="n">String</span><span class="w"> </span><span class="n">phoneNumber</span><span class="p">)</span>
+<span class="p">{</span>
+<span class="p">}</span>
+</code></pre>
+<p><code>overdraftLimit</code> is not in the record, so it cannot be set through this endpoint, whatever the request body contains.</p>
+<p><strong>Protect functions with roles, and deny everything else</strong> <em>(illustrative)</em>:</p>
+<pre class="hl"><code><span class="c1">// FeeService.java</span>
+<span class="nd">@PreAuthorize</span><span class="p">(</span><span class="s">"hasAuthority('SCOPE_fees:waive') and hasRole('STAFF')"</span><span class="p">)</span>
+<span class="kd">public</span><span class="w"> </span><span class="kt">void</span><span class="w"> </span><span class="nf">waiveFee</span><span class="p">(</span><span class="n">FeeId</span><span class="w"> </span><span class="n">fee</span><span class="p">,</span><span class="w"> </span><span class="n">StaffId</span><span class="w"> </span><span class="n">approver</span><span class="p">)</span>
+<span class="p">{</span>
+<span class="w">    </span><span class="c1">// ...</span>
+<span class="p">}</span>
+</code></pre>
+<p>Pair this with the <code>denyAll()</code> final rule from chapter 10, so a route nobody wrote a rule for fails closed.</p>
+<p>What these fixes cost:</p>
+<ul>
+<li><strong>Every repository method needs an owner parameter</strong>, which is more code and some awkward queries for shared objects. Relationship-based rules, such as joint accounts, need a real authorisation model rather than an <code>ownerId</code> field.</li>
+<li><strong>Method security relies on proxies.</strong> A method called from inside the same class bypasses the aspect (unverified: a known Spring AOP behaviour, not stated in the digests; test it).</li>
+<li><strong>404 instead of 403</strong> makes legitimate debugging slightly harder; log the real reason server-side.</li>
+</ul>
+<h2 id="reviewing-for-it">Reviewing for it</h2>
+<ul>
+<li>For every endpoint that takes an id: where is the ownership or permission check, and is it on the object or only on the endpoint?</li>
+<li>Does any query load an object by id alone and check access afterwards, or never?</li>
+<li>Do write endpoints bind request bodies to entities? Which fields could a caller set?</li>
+<li>Do responses return whole entities, including fields the caller should not see?</li>
+<li>Is there a final deny-all rule? Which routes have no explicit rule?</li>
+<li>Is any admin or internal function protected only by not being linked?</li>
+<li>Are refusals logged, and would a run of sequential ids trigger an alert?</li>
+<li>Are there tests showing customer A cannot read, change or delete customer B's objects?</li>
+</ul>
+<h2 id="try-it">Try it</h2>
+<ol>
+<li>In your own application, log in as two test users. Request user B's resource with user A's session and record the response.</li>
+<li>Add an extra field (such as a role or limit) to a profile update you control and check whether it is stored.</li>
+<li>Write a test that calls every endpoint without a role mapping and asserts 403 or 401.</li>
+<li>Search your controllers for <code>findById(</code> and list where the result is returned without an owner check.</li>
+</ol>
+<h2 id="sources">Sources</h2>
+<ul>
+<li>OWASP Authorization Cheat Sheet: definition, least privilege, deny by default, check every request, CWE-639 example, ABAC and ReBAC, enforce server-side, tests. Digest: <a href="/book-digest/owasp-cheat-sheets/ocs-06-authorization/">OWASP Cheat Sheets 6: Authorization</a>. <a href="https://cheatsheetseries.owasp.org/cheatsheets/Authorization_Cheat_Sheet.html" target="_blank" rel="noopener noreferrer">https://cheatsheetseries.owasp.org/cheatsheets/Authorization_Cheat_Sheet.html</a></li>
+<li>PortSwigger Web Security Academy, &quot;Access control vulnerabilities and privilege escalation&quot;: the three layers and three models, IDOR, obscurity, prevention principles. Digest: <a href="/book-digest/portswigger-web-security-academy/psw-01-access-control/">PortSwigger 01: Access Control and Privilege Escalation</a>. <a href="https://portswigger.net/web-security/access-control" target="_blank" rel="noopener noreferrer">https://portswigger.net/web-security/access-control</a></li>
+<li>OWASP API Security Top 10 2023: API1 BOLA, API3 object property level, API5 function level. Digest: <a href="/book-digest/owasp-api-security-top-10/owasp-api-top-10/">OWASP API Security Top 10 (2023)</a>. <a href="https://api-security.owasp.org/editions/2023/en/0x11-t10/" target="_blank" rel="noopener noreferrer">https://api-security.owasp.org/editions/2023/en/0x11-t10/</a></li>
+<li>OWASP Top 10:2025, A01 Broken Access Control. Digest: <a href="/book-digest/owasp-top-10-2025/ot10-01-overview-and-a01-to-a03/">OWASP Top 10:2025 1: Overview and A01 to A03</a>. <a href="https://owasp.org/Top10/2025/" target="_blank" rel="noopener noreferrer">https://owasp.org/Top10/2025/</a></li>
+<li>Andrew Hoffman, <em>Web Application Security</em>, 2nd ed. (O'Reilly, 2024), chapter 33 &quot;Defending Data and Objects&quot;: mass assignment and DTOs, IDOR. Digest: <a href="/book-digest/web-application-security/was-33-defending-data-and-objects/">Web Application Security 33: Defending Data and Objects</a>. <a href="https://learning.oreilly.com/library/view/web-application-security/9781098143923/" target="_blank" rel="noopener noreferrer">https://learning.oreilly.com/library/view/web-application-security/9781098143923/</a></li>
+<li>Laurențiu Spilcă, <em>Spring Security in Action</em>, 2nd ed. (Manning, 2024), chapter 11 &quot;Implementing authorization at the method level&quot;. Digest: <a href="/book-digest/spring-security-in-action/ssia-11-implementing-authorization-at-the-method-level/">Spring Security in Action 11: Implementing authorization at the method level</a>. Spring reference: <a href="https://docs.spring.io/spring-security/reference/servlet/authorization/method-security.html" target="_blank" rel="noopener noreferrer">https://docs.spring.io/spring-security/reference/servlet/authorization/method-security.html</a></li>
+<li>Neil Madden, <em>API Security in Action</em> (Manning, 2021), chapter 8 &quot;Identity-based access control&quot;. Digest: <a href="/book-digest/api-security-in-action/asia-08-identity-based-access-control/">API Security in Action 8: Identity-based access control</a>.</li>
+</ul>
+<nav class="pager"><a href="/book-digest/cybersecurity-engineered/ce-10-oauth2-oidc-and-jwt-pitfalls/">&larr; Chapter 10: OAuth 2 and OpenID Connect in Practice, and JWT Pitfalls</a><a href="/book-digest/cybersecurity-engineered/">Contents</a><a href="/book-digest/cybersecurity-engineered/ce-12-inside-spring-security-the-filter-chain/">Chapter 12: Inside Spring Security: the Filter Chain &rarr;</a></nav></main>
+<style>
+main img{cursor:zoom-in}
+#zb{position:fixed;inset:0;background:rgba(0,0,0,.92);z-index:9999;display:none;touch-action:none;overflow:hidden}
+#zb img{position:absolute;left:0;top:0;transform-origin:0 0;max-width:none;background:#fff;border-radius:6px;user-select:none;-webkit-user-drag:none;cursor:grab}
+#zx{position:fixed;top:10px;right:12px;z-index:10000;display:none;font:600 15px system-ui;color:#fff;background:rgba(255,255,255,.18);border:0;border-radius:20px;padding:8px 14px}
+</style>
+<div id="zb"></div><button id="zx" aria-label="Close">Close</button>
+<script>
+(function(){
+var zb=document.getElementById('zb'),zx=document.getElementById('zx'),im=null,s=1,x=0,y=0,mn=1,P={},d0=0,s0=1,last=0,moved=false;
+function ap(){im.style.transform='translate('+x+'px,'+y+'px) scale('+s+')';}
+function fit(){var W=zb.clientWidth,H=zb.clientHeight,w=im.naturalWidth||W,h=im.naturalHeight||H;mn=Math.min(W/w,H/h,1);im.style.width=w+'px';im.style.height=h+'px';s=mn;x=(W-w*s)/2;y=(H-h*s)/2;ap();}
+function clamp(){var W=zb.clientWidth,H=zb.clientHeight,w=im.naturalWidth*s,h=im.naturalHeight*s;x=w<=W?(W-w)/2:Math.min(0,Math.max(W-w,x));y=h<=H?(H-h)/2:Math.min(0,Math.max(H-h,y));}
+function zoomAt(cx,cy,ns){ns=Math.max(mn,Math.min(ns,mn*8));x=cx-(cx-x)*ns/s;y=cy-(cy-y)*ns/s;s=ns;clamp();ap();}
+function open(src,alt){im=new Image();im.alt=alt||'';im.draggable=false;zb.innerHTML='';zb.appendChild(im);zb.style.display='block';zx.style.display='block';document.body.style.overflow='hidden';im.onload=fit;im.src=src;if(im.complete&&im.naturalWidth)fit();}
+function close(){zb.style.display='none';zx.style.display='none';zb.innerHTML='';document.body.style.overflow='';P={};}
+document.addEventListener('click',function(e){var t=e.target;if(t.tagName==='IMG'&&t.closest('main')&&zb.style.display!=='block'){e.preventDefault();open(t.currentSrc||t.src,t.alt);}});
+zx.addEventListener('click',close);
+document.addEventListener('keydown',function(e){if(e.key==='Escape')close();});
+zb.addEventListener('wheel',function(e){e.preventDefault();zoomAt(e.clientX,e.clientY,s*(e.deltaY<0?1.15:1/1.15));},{passive:false});
+zb.addEventListener('pointerdown',function(e){zb.setPointerCapture(e.pointerId);P[e.pointerId]={x:e.clientX,y:e.clientY};moved=false;var k=Object.keys(P);if(k.length===2){var a=P[k[0]],b=P[k[1]];d0=Math.hypot(a.x-b.x,a.y-b.y);s0=s;}});
+zb.addEventListener('pointermove',function(e){if(!P[e.pointerId])return;var k=Object.keys(P),o=P[e.pointerId];if(k.length===1){x+=e.clientX-o.x;y+=e.clientY-o.y;if(Math.abs(e.clientX-o.x)+Math.abs(e.clientY-o.y)>2)moved=true;P[e.pointerId]={x:e.clientX,y:e.clientY};clamp();ap();}else if(k.length===2){P[e.pointerId]={x:e.clientX,y:e.clientY};var a=P[k[0]],b=P[k[1]];moved=true;zoomAt((a.x+b.x)/2,(a.y+b.y)/2,s0*Math.hypot(a.x-b.x,a.y-b.y)/d0);}});
+function up(e){if(!P[e.pointerId])return;var wasOne=Object.keys(P).length===1;delete P[e.pointerId];if(wasOne&&!moved){var n=Date.now();if(n-last<300){zoomAt(e.clientX,e.clientY,s>mn*1.5?mn:mn*3);last=0;}else last=n;}}
+zb.addEventListener('pointerup',up);zb.addEventListener('pointercancel',function(e){delete P[e.pointerId];});
+})();
+</script>
+<script>
+(function(){var d=document.documentElement,b=document.getElementById('th');if(!b)return;
+var mq=window.matchMedia?matchMedia('(prefers-color-scheme: dark)'):null;
+function cur(){return d.getAttribute('data-theme')||(mq&&mq.matches?'dark':'light');}
+function lab(){b.textContent=cur()==='dark'?'Light':'Dark';}
+b.addEventListener('click',function(){var n=cur()==='dark'?'light':'dark';d.setAttribute('data-theme',n);try{localStorage.setItem('theme',n);}catch(e){}lab();});
+if(mq&&mq.addEventListener)mq.addEventListener('change',lab);lab();})();
+</script>
+<script>
+(function(){
+var h=document.documentElement;
+if(!/(^|\s)k(\s|$)/.test(h.className))return;
+try{
+var main=document.querySelector('main');if(!main)return;
+var G=32,W=0,PH=0,pg=0,np=1,fs=1.25,KEY='kpg:'+location.pathname,tm=null;
+function ls(k,v){try{if(v===undefined)return localStorage.getItem(k);localStorage.setItem(k,v);}catch(e){}return null;}
+var s0=parseFloat(ls('kfs'));if(s0>0.8&&s0<2.6)fs=s0;
+var kpn=main.querySelector('#kpn'),dP=kpn?kpn.getAttribute('data-prev'):'',dN=kpn?kpn.getAttribute('data-next'):'',lP=kpn?kpn.getAttribute('data-pl'):'',lN=kpn?kpn.getAttribute('data-nl'):'';
+var kp=document.createElement('div');kp.id='kp';
+while(main.firstChild)kp.appendChild(main.firstChild);
+main.appendChild(kp);
+var f=document.createElement('div');f.id='kf';
+// One bar at the top, so the whole screen below it is for reading: the site's own links (Index, Contents) first, then the page controls
+var nav='',tl=document.querySelectorAll('.top a.btn');
+for(var t=0;t<tl.length;t++){if(tl[t].id==='kt'||tl[t].getAttribute('aria-label'))continue;nav+='<a href="'+tl[t].getAttribute('href')+'">'+(tl[t].textContent||'').replace(/^\s*\u2630\s*/,'')+'</a>';}
+f.innerHTML=nav+'<button id="kfm" type="button">A&minus;</button><button id="kfp" type="button">A+</button><button id="kpv" type="button">&lsaquo; Back</button><span id="kn">1 / 1</span><button id="knx" type="button">Next &rsaquo;</button><a href="?kindle=0">Exit</a>';
+main.parentNode.insertBefore(f,main);
+h.className+=' kp';
+var kn=document.getElementById('kn'),bp=document.getElementById('kpv'),bn=document.getElementById('knx');
+function lay(keep){
+  var fr=np>1?pg/(np-1):0;
+  document.body.style.height=window.innerHeight+'px';
+  document.body.style.fontSize=fs+'em';
+  var cs=getComputedStyle(main);
+  W=Math.floor(main.clientWidth-parseFloat(cs.paddingLeft)-parseFloat(cs.paddingRight));
+  PH=Math.floor(main.clientHeight-parseFloat(cs.paddingTop)-parseFloat(cs.paddingBottom));
+  if(W<100||PH<100)return;
+  kp.style.width=W+'px';kp.style.height=PH+'px';
+  kp.style.webkitColumnWidth=W+'px';kp.style.columnWidth=W+'px';
+  kp.style.webkitColumnGap=G+'px';kp.style.columnGap=G+'px';
+  var im=kp.getElementsByTagName('img');
+  for(var i=0;i<im.length;i++)im[i].style.maxHeight=(PH-12)+'px';
+  var r0=kp.getBoundingClientRect().left,le=kp.lastElementChild,rt=le?le.getBoundingClientRect().right-r0:0;
+  var w=Math.max(kp.scrollWidth,rt);
+  np=Math.max(1,Math.ceil((w+G-4)/(W+G)));
+  pg=keep===false?pg:Math.round(fr*(np-1));
+  pg=Math.max(0,Math.min(np-1,pg));
+}
+function show(){
+  var tx='translateX('+(-pg*(W+G))+'px)';
+  kp.style.webkitTransform=tx;kp.style.transform=tx;
+  kn.textContent=(pg+1)+' / '+np;
+  bp.disabled=pg<=0&&!dP;bn.disabled=pg>=np-1&&!dN;
+  bp.innerHTML=(pg<=0&&dP)?'&lsaquo; Previous '+lP:'&lsaquo; Back';
+  bn.innerHTML=(pg>=np-1&&dN)?'Next '+lN+' &rsaquo;':'Next &rsaquo;';
+  main.scrollLeft=0;main.scrollTop=0;window.scrollTo(0,0);
+  ls(KEY,np>1?String(pg/(np-1)):'0');
+}
+function go(n){pg=Math.max(0,Math.min(np-1,n));show();}
+// At the last page Next goes on to the next chapter (or the next book); at the first page Back goes to the end of the previous one
+function leave(href,toEnd){try{var u=document.createElement('a');u.href=href;ls('kpg:'+u.pathname,toEnd?'1':'0');}catch(e){}location.href=href;}
+function nextP(){if(pg<np-1)go(pg+1);else if(dN)leave(dN,false);}
+function prevP(){if(pg>0)go(pg-1);else if(dP)leave(dP,true);}
+function sched(){clearTimeout(tm);tm=setTimeout(function(){lay(true);show();},60);}
+function toId(id){
+  var el=id&&document.getElementById(id);if(!el)return false;
+  var d=el.getBoundingClientRect().left-kp.getBoundingClientRect().left;
+  go(Math.floor((d+2)/(W+G)));return true;
+}
+function closest(n,sel){
+  var m=Element.prototype.matches||Element.prototype.webkitMatchesSelector||Element.prototype.msMatchesSelector;
+  while(n&&n.nodeType===1){if(m.call(n,sel))return n;n=n.parentNode;}
+  return null;
+}
+lay(false);
+var hid=location.hash?decodeURIComponent(location.hash.slice(1)):'';
+if(!(hid&&toId(hid))){
+  var sv=parseFloat(ls(KEY));
+  if(sv>=0&&sv<=1)pg=Math.round(sv*(np-1));
+  show();
+}
+document.addEventListener('click',function(e){
+  var n=e.target,a=closest(n,'a[href^="#"]');
+  if(a&&closest(a,'#kp')){e.preventDefault();toId(decodeURIComponent(a.getAttribute('href').slice(1)));return;}
+  if(closest(n,'a,button,summary,input,#kf,#zb,#zx,.top')||n.tagName==='IMG')return;
+  if(e.clientX/window.innerWidth<0.3)prevP();else nextP();
+});
+bp.addEventListener('click',prevP);
+bn.addEventListener('click',nextP);
+document.getElementById('kfm').addEventListener('click',function(){fs=Math.max(0.9,Math.round((fs-0.1)*10)/10);ls('kfs',String(fs));lay(true);show();});
+document.getElementById('kfp').addEventListener('click',function(){fs=Math.min(2.4,Math.round((fs+0.1)*10)/10);ls('kfs',String(fs));lay(true);show();});
+document.addEventListener('keydown',function(e){
+  var k=e.key;
+  if(k==='ArrowRight'||k==='PageDown'||k===' ')nextP();
+  else if(k==='ArrowLeft'||k==='PageUp')prevP();
+});
+main.addEventListener('scroll',function(){main.scrollLeft=0;main.scrollTop=0;});
+window.addEventListener('resize',sched);window.addEventListener('orientationchange',sched);window.addEventListener('load',sched);
+document.addEventListener('toggle',sched,true);
+kp.addEventListener('load',function(e){if(e.target&&e.target.tagName==='IMG')sched();},true);
+}catch(err){h.className=h.className.replace(/(^|\s)kp(\s|$)/,' ');}
+})();
+</script></body></html>

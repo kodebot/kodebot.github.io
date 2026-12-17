@@ -1,0 +1,277 @@
+<!doctype html>
+<html lang="en-GB"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex,nofollow,noarchive,nosnippet">
+<meta name="referrer" content="no-referrer">
+<title>Chapter 28: Attacking and Defending Kubernetes</title>
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/book-digest/style.css">
+<script>
+(function(){var d=document.documentElement,q=location.search,m=null;
+try{var th=localStorage.getItem('theme');if(th=='dark'||th=='light')d.setAttribute('data-theme',th);}catch(e){}
+try{if(/[?&]kindle=1/.test(q)){localStorage.setItem('kmode','1');document.cookie='kmode=1;path=/book-digest;max-age=31536000';}
+else if(/[?&]kindle=0/.test(q)){localStorage.setItem('kmode','0');document.cookie='kmode=0;path=/book-digest;max-age=31536000';}}catch(e){}
+try{m=localStorage.getItem('kmode');}catch(e){}
+if(m===null){var c=document.cookie.match(/(?:^|; )kmode=(\d)/);if(c)m=c[1];}
+if(/[?&]kindle=1/.test(q))m='1';else if(/[?&]kindle=0/.test(q))m='0';
+if(m==='1'||(m!=='0'&&/Kindle|Silk|KF[A-Z]{2,}|Kobo/i.test(navigator.userAgent))){d.className+=' k';d.setAttribute('data-theme','light');}})();
+</script></head><body>
+<div class="top"><a class="btn" href="/book-digest/">&#9776; Index</a><a class="btn" href="/book-digest/cybersecurity-engineered/">Contents</a><span class="ttl">Cybersecurity, Engineered (working title, draft)</span><span class="sp"></span><a class="btn" href="/book-digest/cybersecurity-engineered/ce-27-containers/" aria-label="Previous">&lsaquo; Prev</a><a class="btn" href="/book-digest/cybersecurity-engineered/ce-29-the-software-supply-chain/" aria-label="Next">Next &rsaquo;</a><button class="btn" id="th" type="button" title="Switch between light and dark theme">Dark</button><a class="btn" id="kt" href="?kindle=1" title="Page-turning view for e-readers">Kindle</a></div>
+<main>
+<div id="kpn" hidden data-prev="/book-digest/cybersecurity-engineered/ce-27-containers/" data-pl="chapter" data-next="/book-digest/cybersecurity-engineered/ce-29-the-software-supply-chain/" data-nl="chapter"></div><h1 id="chapter-28-attacking-and-defending-kubernetes">Chapter 28: Attacking and Defending Kubernetes</h1>
+<blockquote>
+<p><strong>In this chapter</strong></p>
+<ul>
+<li>How every request to the Kubernetes API is checked: authentication, authorisation, admission.</li>
+<li>Service accounts and RBAC: the identities pods carry, and how over-broad roles turn one bug into a cluster.</li>
+<li>Why &quot;can create pods&quot; can mean &quot;can reach every node&quot;, and how admission control closes that.</li>
+<li>Namespaces versus network policy, Secrets versus the node, and detection at run time.</li>
+</ul>
+</blockquote>
+<h2 id="the-incident">The incident</h2>
+<p><em>(Illustrative.)</em> A penetration test of the savings platform's EKS cluster starts from one assumption: an attacker already has code running in the reporting pod (chapters 17 and 21 show how). From there, the testers find:</p>
+<ol>
+<li><strong>The reporting pod's service account can list every Secret</strong> in its namespace, which also holds the transfer service's database credentials, because its Role was written with a wildcard &quot;to get the migration done&quot;.</li>
+<li><strong>Developers hold the <code>edit</code> role in production</strong>, so a developer's stolen laptop credentials can create pods.</li>
+<li><strong>No namespace enforces a Pod Security Standard</strong>, so a created pod can be privileged with the host's file system mounted.</li>
+<li><strong>There are no network policies</strong>; the <code>reporting</code> and <code>ledger</code> namespaces are separate in name only.</li>
+</ol>
+<h2 id="how-it-works">How it works</h2>
+<h3 id="the-api-server-s-three-questions">The API server's three questions</h3>
+<p>Every request to the Kubernetes API passes three stages in order (<em>Hacking Kubernetes</em>, ch. 8; <a href="/book-digest/hacking-kubernetes/hk-08-policy/">Hacking Kubernetes 8: Policy</a>):</p>
+<ol>
+<li><strong>Authentication</strong>: who is calling? Failure returns <strong>401</strong>.</li>
+<li><strong>Authorisation</strong>: may they do this? Usually <strong>RBAC</strong>; failure returns <strong>403</strong>.</li>
+<li><strong>Admission</strong>: is the object acceptable? Admission controllers can reject or modify it.</li>
+</ol>
+<p>Kubernetes has no objects for human users; organisations map people from a directory through SSO. Workloads have <strong>service accounts</strong>, and every pod gets one (hk-08).</p>
+<h3 id="service-accounts-and-their-tokens">Service accounts and their tokens</h3>
+<p>A pod's service-account token sits at a well-known path inside the container. Kubernetes Goat's RBAC scenario shows why that matters: a token meant only to read one webhook key could <strong>list all Secrets</strong> in the namespace, and using it against the API server returned another application's key (Kubernetes Goat, scenario 16; <a href="/book-digest/kubernetes-goat/kgoat-02-breakout-and-lateral-movement/">Kubernetes Goat 02: Breakout and Lateral Movement</a>). Finding 1 is the same mistake.</p>
+<p>Two more facts from Martin and Hausenblas raise the stakes. Legacy service-account tokens <strong>never expire</strong>; current <strong>bound tokens</strong> carry an expiry and audience (<em>Hacking Kubernetes</em>, ch. 6; <a href="/book-digest/hacking-kubernetes/hk-06-storage/">Hacking Kubernetes 6: Storage</a>). And the Kubernetes application checklist's advice follows: do not use the <code>default</code> service account, give each workload its own, and set <code>automountServiceAccountToken: false</code> unless the pod calls the API (Kubernetes documentation, &quot;Application Security Checklist&quot;; <a href="/book-digest/kubernetes-security-checklists/ksc-01-kubernetes-security-checklists/">Kubernetes Security Checklists 1: Cluster Operator and Application Developer Checklists</a>).</p>
+<h3 id="rbac-least-privilege-and-its-sharp-edges">RBAC: least privilege, and its sharp edges</h3>
+<p>RBAC binds identities to roles that allow verbs on resources. Its built-in <strong>escalation prevention</strong> means you can create or update a role only if you already hold all its permissions; Martin and Hausenblas advise reviewing default roles such as <code>edit</code> before writing your own, and generating least-privilege RBAC from audit logs with tools such as <code>audit2rbac</code> (hk-08).</p>
+<p>The checklists name the rights that are more dangerous than they look (ksc-01):</p>
+<ul>
+<li><strong>Creating or updating workloads.</strong> RBAC cannot restrict what is <strong>inside</strong> a pod spec, so without admission control the right to create pods can give unrestricted access to any schedulable node. Finding 2 plus finding 3 is this path.</li>
+<li><strong>Creating or updating roles</strong>, which leads to privilege escalation.</li>
+<li><strong>Bindings to <code>system:unauthenticated</code></strong>.</li>
+<li><strong><code>system:masters</code></strong>, which the operator checklist says to keep as a break-glass mechanism after bootstrapping, not an admin group.</li>
+</ul>
+<p>Goat's Tiller scenario is the end state of loose RBAC: a reachable legacy component let any pod bind the default service account to <code>cluster-admin</code> and read <code>kube-system</code> Secrets (kgoat-02).</p>
+<p><img src="/book-digest/cybersecurity-engineered/img/ch28-api-gates.svg" alt="Three gates on every API request" loading="lazy" /></p>
+<h3 id="admission-what-may-run">Admission: what may run</h3>
+<p>Because RBAC cannot see inside a pod spec, <strong>admission control</strong> is where chapter 27's settings become mandatory. The operator checklist says to apply and enforce the <strong>Pod Security Standards</strong> (<code>privileged</code>, <code>baseline</code>, <code>restricted</code>) in each namespace through Pod Security admission, which has <code>warn</code>, <code>audit</code> and <code>enforce</code> modes so you can tighten gradually; it replaced the removed PodSecurityPolicy (ksc-01). For rules beyond pod security, Martin and Hausenblas name OPA/Gatekeeper and Kyverno, and Goat uses Kyverno, whose policies are written as Kubernetes YAML (hk-08; Kubernetes Goat, <a href="/book-digest/kubernetes-goat/kgoat-03-audit-and-defence/">Kubernetes Goat 03: Audit and Defence</a>). The checklist also recommends <strong>NodeRestriction</strong>, which limits a kubelet to its own pods and node (ksc-01).</p>
+<h3 id="namespaces-are-not-network-boundaries">Namespaces are not network boundaries</h3>
+<p>Kubernetes Goat's namespace scenario corrects a common misconception: namespaces group API objects, but the pod network is <strong>flat</strong>, so pods reach other namespaces' services unless a NetworkPolicy says otherwise (kgoat-02). Martin and Hausenblas list the defaults as permissive across the board: flat network, no <code>securityContext</code>, cloud metadata reachable, no workload identity, no encryption on the wire. Their starting point is a <strong>default-deny NetworkPolicy</strong>, enforced by a CNI that supports it, and dropping <code>CAP_NET_RAW</code> against ARP and DNS spoofing (ch. 5; <a href="/book-digest/hacking-kubernetes/hk-05-networking/">Hacking Kubernetes 5: Networking</a>). Chapter 20 showed a policy; the checklist asks for default deny in <strong>every</strong> namespace so no workload is missed (ksc-01).</p>
+<h3 id="secrets-and-the-node">Secrets and the node</h3>
+<p>Kubernetes Secrets reach pods as files the kubelet mounts, so <strong>root on a node can read every Secret of every pod on it</strong> (hk-06). A node is therefore as powerful as all its workloads' identities combined, which is why Martin and Hausenblas separate risk with node pools, taints and NodeRestriction, so a breakout on one node cannot reach the sensitive pods on another (ch. 7; <a href="/book-digest/hacking-kubernetes/hk-07-hard-multitenancy/">Hacking Kubernetes 7: Hard Multitenancy</a>). The checklist adds: no confidential data in ConfigMaps, encryption at rest for the Secret API (ideally through KMS, per hk-07), and consider injecting secrets from an external store (ksc-01).</p>
+<p>The control plane itself must not be exposed: the checklist says not to expose the API server, kubelet API or etcd publicly, and notes many managed clusters expose the API server by default (ksc-01).</p>
+<h3 id="watching-at-run-time">Watching at run time</h3>
+<p>No configuration is perfect, so the last layer is detection. Martin and Hausenblas describe an intrusion-detection system as a motion sensor for an attacker already inside, and note that containers make it sharper: a single-purpose container has a small, well-defined normal behaviour. <strong>Falco</strong> is the open-source reference; they also advise shipping <strong>audit logs</strong> off the API server and adding honeypots and canary tokens (ch. 9; <a href="/book-digest/hacking-kubernetes/hk-09-intrusion-detection/">Hacking Kubernetes 9: Intrusion Detection</a>). Goat's audit scenarios practise kube-bench and kubeaudit for configuration and Falco or Tetragon at run time (kgoat-03).</p>
+<h2 id="the-attack">The attack</h2>
+<p><em>(Illustrative, concept level.)</em></p>
+<ol>
+<li>From the reporting pod, the attacker reads the mounted service-account token and lists Secrets in the namespace, collecting the transfer service's database credentials.</li>
+<li>Separately, with a developer's stolen credentials, they create a privileged pod with the node's root file system mounted; nothing in admission stops it.</li>
+<li>From the node they read every mounted Secret on it, including the ledger's.</li>
+<li>Because there are no network policies, they also connect directly from the reporting namespace to the ledger's service.</li>
+</ol>
+<p><img src="/book-digest/cybersecurity-engineered/img/ch28-path.svg" alt="From one pod to the cluster, and what stops each step" loading="lazy" /></p>
+<h2 id="the-fix">The fix</h2>
+<p><strong>A role per workload, naming exactly what it needs</strong> <em>(illustrative)</em>:</p>
+<pre class="hl"><code><span class="c1"># reporting-role.yaml</span>
+<span class="nt">apiVersion</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">rbac.authorization.k8s.io/v1</span>
+<span class="nt">kind</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">Role</span>
+<span class="nt">metadata</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">reporting</span>
+<span class="w">  </span><span class="nt">namespace</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">reporting</span>
+<span class="nt">rules</span><span class="p">:</span>
+<span class="w">  </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">apiGroups</span><span class="p">:</span><span class="w"> </span><span class="p p-Indicator">[</span><span class="s">""</span><span class="p p-Indicator">]</span>
+<span class="w">    </span><span class="nt">resources</span><span class="p">:</span><span class="w"> </span><span class="p p-Indicator">[</span><span class="s">"configmaps"</span><span class="p p-Indicator">]</span>
+<span class="w">    </span><span class="nt">resourceNames</span><span class="p">:</span><span class="w"> </span><span class="p p-Indicator">[</span><span class="s">"reporting-schedule"</span><span class="p p-Indicator">]</span>
+<span class="w">    </span><span class="nt">verbs</span><span class="p">:</span><span class="w"> </span><span class="p p-Indicator">[</span><span class="s">"get"</span><span class="p p-Indicator">]</span>
+</code></pre>
+<p>And, since the reporting job never needs the API at all, no token: <code>automountServiceAccountToken: false</code> (ksc-01). Move each application's Secrets into its own namespace.</p>
+<p><strong>Enforce the restricted Pod Security Standard</strong> on every application namespace, starting in <code>warn</code> and <code>audit</code> mode <em>(illustrative; the label names are not given in the digests (unverified))</em>:</p>
+<pre class="hl"><code><span class="c1"># namespace-ledger.yaml</span>
+<span class="nt">apiVersion</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">v1</span>
+<span class="nt">kind</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">Namespace</span>
+<span class="nt">metadata</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">ledger</span>
+<span class="w">  </span><span class="nt">labels</span><span class="p">:</span>
+<span class="w">    </span><span class="nt">pod-security.kubernetes.io/enforce</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">restricted</span>
+<span class="w">    </span><span class="nt">pod-security.kubernetes.io/warn</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">restricted</span>
+</code></pre>
+<p><strong>Default-deny network policy in every namespace</strong>, then the specific allows of chapter 20 <em>(illustrative)</em>:</p>
+<pre class="hl"><code><span class="c1"># default-deny.yaml</span>
+<span class="nt">apiVersion</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">networking.k8s.io/v1</span>
+<span class="nt">kind</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">NetworkPolicy</span>
+<span class="nt">metadata</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">default-deny</span>
+<span class="w">  </span><span class="nt">namespace</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">ledger</span>
+<span class="nt">spec</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">podSelector</span><span class="p">:</span><span class="w"> </span><span class="p p-Indicator">{}</span>
+<span class="w">  </span><span class="nt">policyTypes</span><span class="p">:</span>
+<span class="w">    </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">Ingress</span>
+<span class="w">    </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">Egress</span>
+</code></pre>
+<p><strong>Narrow human access.</strong> Developers get read access in production; changes go through the deployment pipeline. Map people through SSO with short-lived credentials (hk-10; <a href="/book-digest/hacking-kubernetes/hk-10-organizations/">Hacking Kubernetes 10: Organizations</a>).</p>
+<p><strong>Separate node pools by sensitivity</strong>, keep the API server private, encrypt Secrets with KMS, and ship audit logs and Falco alerts to the platform's central logging (chapter 32).</p>
+<p>What these choices cost:</p>
+<ul>
+<li><strong>Restricted pod security breaks images</strong> that expect root or extra capabilities; <code>warn</code> and <code>audit</code> modes show what would break before <code>enforce</code> does.</li>
+<li><strong>Default-deny network policy</strong> requires an inventory of every legitimate flow, including DNS.</li>
+<li><strong>Read-only production access</strong> slows down incident fixing unless a break-glass path exists and is tested.</li>
+</ul>
+<h2 id="reviewing-for-it">Reviewing for it</h2>
+<ul>
+<li>For each service account: what can it do (<code>kubectl auth can-i --list</code>), and does its pod mount the token?</li>
+<li>Who can create pods, roles or bindings in production namespaces?</li>
+<li>Which namespaces enforce a Pod Security Standard, and at which level?</li>
+<li>Does every namespace have a default-deny NetworkPolicy, and does the CNI enforce it?</li>
+<li>Is the API server endpoint public? Are audit logs shipped off the cluster?</li>
+<li>Which Secrets share a namespace, and which sensitive workloads share nodes?</li>
+</ul>
+<h2 id="try-it">Try it</h2>
+<ol>
+<li>Run Kubernetes Goat in a throwaway local cluster and work through scenarios 11 and 16 (<a href="https://madhuakula.com/kubernetes-goat/docs/" target="_blank" rel="noopener noreferrer">https://madhuakula.com/kubernetes-goat/docs/</a>).</li>
+<li>Run <code>kubectl auth can-i --list --as=system:serviceaccount:&lt;namespace&gt;:&lt;name&gt;</code> for one of your service accounts.</li>
+<li>Label a test namespace with Pod Security <code>warn: restricted</code> and deploy your usual manifests to see the warnings.</li>
+<li>Run kube-bench against a test cluster (kgoat-03).</li>
+</ol>
+<h2 id="sources">Sources</h2>
+<ul>
+<li>Andrew Martin and Michael Hausenblas, <em>Hacking Kubernetes</em> (O'Reilly, 2021): chapter 5 (permissive defaults, default-deny NetworkPolicy, <code>CAP_NET_RAW</code>), chapter 6 (Secrets on the node, token expiry), chapter 7 (node pools, KMS), chapter 8 (authentication, authorisation, admission, RBAC escalation prevention, audit2rbac, OPA, Kyverno), chapter 9 (intrusion detection, Falco, audit logs) and chapter 10 (people and credentials). Digests: <a href="/book-digest/hacking-kubernetes/hk-05-networking/">Hacking Kubernetes 5: Networking</a>, <a href="/book-digest/hacking-kubernetes/hk-06-storage/">Hacking Kubernetes 6: Storage</a>, <a href="/book-digest/hacking-kubernetes/hk-07-hard-multitenancy/">Hacking Kubernetes 7: Hard Multitenancy</a>, <a href="/book-digest/hacking-kubernetes/hk-08-policy/">Hacking Kubernetes 8: Policy</a>, <a href="/book-digest/hacking-kubernetes/hk-09-intrusion-detection/">Hacking Kubernetes 9: Intrusion Detection</a>, <a href="/book-digest/hacking-kubernetes/hk-10-organizations/">Hacking Kubernetes 10: Organizations</a>. <a href="https://learning.oreilly.com/library/view/hacking-kubernetes/9781492081722/" target="_blank" rel="noopener noreferrer">https://learning.oreilly.com/library/view/hacking-kubernetes/9781492081722/</a></li>
+<li>Kubernetes documentation, &quot;Security Checklist&quot; and &quot;Application Security Checklist&quot; (CC BY 4.0). Digest: <a href="/book-digest/kubernetes-security-checklists/ksc-01-kubernetes-security-checklists/">Kubernetes Security Checklists 1: Cluster Operator and Application Developer Checklists</a>. <a href="https://kubernetes.io/docs/concepts/security/security-checklist/" target="_blank" rel="noopener noreferrer">https://kubernetes.io/docs/concepts/security/security-checklist/</a> ; <a href="https://kubernetes.io/docs/concepts/security/application-security-checklist/" target="_blank" rel="noopener noreferrer">https://kubernetes.io/docs/concepts/security/application-security-checklist/</a></li>
+<li>Madhu Akula, Kubernetes Goat: scenarios 9 (Tiller), 11 (namespaces), 16 (RBAC), and the audit and defence scenarios. Digests: <a href="/book-digest/kubernetes-goat/kgoat-02-breakout-and-lateral-movement/">Kubernetes Goat 02: Breakout and Lateral Movement</a>, <a href="/book-digest/kubernetes-goat/kgoat-03-audit-and-defence/">Kubernetes Goat 03: Audit and Defence</a>. <a href="https://madhuakula.com/kubernetes-goat/docs/" target="_blank" rel="noopener noreferrer">https://madhuakula.com/kubernetes-goat/docs/</a></li>
+</ul>
+<nav class="pager"><a href="/book-digest/cybersecurity-engineered/ce-27-containers/">&larr; Chapter 27: Containers: Namespaces, Capabilities and Images</a><a href="/book-digest/cybersecurity-engineered/">Contents</a><a href="/book-digest/cybersecurity-engineered/ce-29-the-software-supply-chain/">Chapter 29: The Software Supply Chain: Dependencies, SBOMs, Builds and Signing &rarr;</a></nav></main>
+<style>
+main img{cursor:zoom-in}
+#zb{position:fixed;inset:0;background:rgba(0,0,0,.92);z-index:9999;display:none;touch-action:none;overflow:hidden}
+#zb img{position:absolute;left:0;top:0;transform-origin:0 0;max-width:none;background:#fff;border-radius:6px;user-select:none;-webkit-user-drag:none;cursor:grab}
+#zx{position:fixed;top:10px;right:12px;z-index:10000;display:none;font:600 15px system-ui;color:#fff;background:rgba(255,255,255,.18);border:0;border-radius:20px;padding:8px 14px}
+</style>
+<div id="zb"></div><button id="zx" aria-label="Close">Close</button>
+<script>
+(function(){
+var zb=document.getElementById('zb'),zx=document.getElementById('zx'),im=null,s=1,x=0,y=0,mn=1,P={},d0=0,s0=1,last=0,moved=false;
+function ap(){im.style.transform='translate('+x+'px,'+y+'px) scale('+s+')';}
+function fit(){var W=zb.clientWidth,H=zb.clientHeight,w=im.naturalWidth||W,h=im.naturalHeight||H;mn=Math.min(W/w,H/h,1);im.style.width=w+'px';im.style.height=h+'px';s=mn;x=(W-w*s)/2;y=(H-h*s)/2;ap();}
+function clamp(){var W=zb.clientWidth,H=zb.clientHeight,w=im.naturalWidth*s,h=im.naturalHeight*s;x=w<=W?(W-w)/2:Math.min(0,Math.max(W-w,x));y=h<=H?(H-h)/2:Math.min(0,Math.max(H-h,y));}
+function zoomAt(cx,cy,ns){ns=Math.max(mn,Math.min(ns,mn*8));x=cx-(cx-x)*ns/s;y=cy-(cy-y)*ns/s;s=ns;clamp();ap();}
+function open(src,alt){im=new Image();im.alt=alt||'';im.draggable=false;zb.innerHTML='';zb.appendChild(im);zb.style.display='block';zx.style.display='block';document.body.style.overflow='hidden';im.onload=fit;im.src=src;if(im.complete&&im.naturalWidth)fit();}
+function close(){zb.style.display='none';zx.style.display='none';zb.innerHTML='';document.body.style.overflow='';P={};}
+document.addEventListener('click',function(e){var t=e.target;if(t.tagName==='IMG'&&t.closest('main')&&zb.style.display!=='block'){e.preventDefault();open(t.currentSrc||t.src,t.alt);}});
+zx.addEventListener('click',close);
+document.addEventListener('keydown',function(e){if(e.key==='Escape')close();});
+zb.addEventListener('wheel',function(e){e.preventDefault();zoomAt(e.clientX,e.clientY,s*(e.deltaY<0?1.15:1/1.15));},{passive:false});
+zb.addEventListener('pointerdown',function(e){zb.setPointerCapture(e.pointerId);P[e.pointerId]={x:e.clientX,y:e.clientY};moved=false;var k=Object.keys(P);if(k.length===2){var a=P[k[0]],b=P[k[1]];d0=Math.hypot(a.x-b.x,a.y-b.y);s0=s;}});
+zb.addEventListener('pointermove',function(e){if(!P[e.pointerId])return;var k=Object.keys(P),o=P[e.pointerId];if(k.length===1){x+=e.clientX-o.x;y+=e.clientY-o.y;if(Math.abs(e.clientX-o.x)+Math.abs(e.clientY-o.y)>2)moved=true;P[e.pointerId]={x:e.clientX,y:e.clientY};clamp();ap();}else if(k.length===2){P[e.pointerId]={x:e.clientX,y:e.clientY};var a=P[k[0]],b=P[k[1]];moved=true;zoomAt((a.x+b.x)/2,(a.y+b.y)/2,s0*Math.hypot(a.x-b.x,a.y-b.y)/d0);}});
+function up(e){if(!P[e.pointerId])return;var wasOne=Object.keys(P).length===1;delete P[e.pointerId];if(wasOne&&!moved){var n=Date.now();if(n-last<300){zoomAt(e.clientX,e.clientY,s>mn*1.5?mn:mn*3);last=0;}else last=n;}}
+zb.addEventListener('pointerup',up);zb.addEventListener('pointercancel',function(e){delete P[e.pointerId];});
+})();
+</script>
+<script>
+(function(){var d=document.documentElement,b=document.getElementById('th');if(!b)return;
+var mq=window.matchMedia?matchMedia('(prefers-color-scheme: dark)'):null;
+function cur(){return d.getAttribute('data-theme')||(mq&&mq.matches?'dark':'light');}
+function lab(){b.textContent=cur()==='dark'?'Light':'Dark';}
+b.addEventListener('click',function(){var n=cur()==='dark'?'light':'dark';d.setAttribute('data-theme',n);try{localStorage.setItem('theme',n);}catch(e){}lab();});
+if(mq&&mq.addEventListener)mq.addEventListener('change',lab);lab();})();
+</script>
+<script>
+(function(){
+var h=document.documentElement;
+if(!/(^|\s)k(\s|$)/.test(h.className))return;
+try{
+var main=document.querySelector('main');if(!main)return;
+var G=32,W=0,PH=0,pg=0,np=1,fs=1.25,KEY='kpg:'+location.pathname,tm=null;
+function ls(k,v){try{if(v===undefined)return localStorage.getItem(k);localStorage.setItem(k,v);}catch(e){}return null;}
+var s0=parseFloat(ls('kfs'));if(s0>0.8&&s0<2.6)fs=s0;
+var kpn=main.querySelector('#kpn'),dP=kpn?kpn.getAttribute('data-prev'):'',dN=kpn?kpn.getAttribute('data-next'):'',lP=kpn?kpn.getAttribute('data-pl'):'',lN=kpn?kpn.getAttribute('data-nl'):'';
+var kp=document.createElement('div');kp.id='kp';
+while(main.firstChild)kp.appendChild(main.firstChild);
+main.appendChild(kp);
+var f=document.createElement('div');f.id='kf';
+// One bar at the top, so the whole screen below it is for reading: the site's own links (Index, Contents) first, then the page controls
+var nav='',tl=document.querySelectorAll('.top a.btn');
+for(var t=0;t<tl.length;t++){if(tl[t].id==='kt'||tl[t].getAttribute('aria-label'))continue;nav+='<a href="'+tl[t].getAttribute('href')+'">'+(tl[t].textContent||'').replace(/^\s*\u2630\s*/,'')+'</a>';}
+f.innerHTML=nav+'<button id="kfm" type="button">A&minus;</button><button id="kfp" type="button">A+</button><button id="kpv" type="button">&lsaquo; Back</button><span id="kn">1 / 1</span><button id="knx" type="button">Next &rsaquo;</button><a href="?kindle=0">Exit</a>';
+main.parentNode.insertBefore(f,main);
+h.className+=' kp';
+var kn=document.getElementById('kn'),bp=document.getElementById('kpv'),bn=document.getElementById('knx');
+function lay(keep){
+  var fr=np>1?pg/(np-1):0;
+  document.body.style.height=window.innerHeight+'px';
+  document.body.style.fontSize=fs+'em';
+  var cs=getComputedStyle(main);
+  W=Math.floor(main.clientWidth-parseFloat(cs.paddingLeft)-parseFloat(cs.paddingRight));
+  PH=Math.floor(main.clientHeight-parseFloat(cs.paddingTop)-parseFloat(cs.paddingBottom));
+  if(W<100||PH<100)return;
+  kp.style.width=W+'px';kp.style.height=PH+'px';
+  kp.style.webkitColumnWidth=W+'px';kp.style.columnWidth=W+'px';
+  kp.style.webkitColumnGap=G+'px';kp.style.columnGap=G+'px';
+  var im=kp.getElementsByTagName('img');
+  for(var i=0;i<im.length;i++)im[i].style.maxHeight=(PH-12)+'px';
+  var r0=kp.getBoundingClientRect().left,le=kp.lastElementChild,rt=le?le.getBoundingClientRect().right-r0:0;
+  var w=Math.max(kp.scrollWidth,rt);
+  np=Math.max(1,Math.ceil((w+G-4)/(W+G)));
+  pg=keep===false?pg:Math.round(fr*(np-1));
+  pg=Math.max(0,Math.min(np-1,pg));
+}
+function show(){
+  var tx='translateX('+(-pg*(W+G))+'px)';
+  kp.style.webkitTransform=tx;kp.style.transform=tx;
+  kn.textContent=(pg+1)+' / '+np;
+  bp.disabled=pg<=0&&!dP;bn.disabled=pg>=np-1&&!dN;
+  bp.innerHTML=(pg<=0&&dP)?'&lsaquo; Previous '+lP:'&lsaquo; Back';
+  bn.innerHTML=(pg>=np-1&&dN)?'Next '+lN+' &rsaquo;':'Next &rsaquo;';
+  main.scrollLeft=0;main.scrollTop=0;window.scrollTo(0,0);
+  ls(KEY,np>1?String(pg/(np-1)):'0');
+}
+function go(n){pg=Math.max(0,Math.min(np-1,n));show();}
+// At the last page Next goes on to the next chapter (or the next book); at the first page Back goes to the end of the previous one
+function leave(href,toEnd){try{var u=document.createElement('a');u.href=href;ls('kpg:'+u.pathname,toEnd?'1':'0');}catch(e){}location.href=href;}
+function nextP(){if(pg<np-1)go(pg+1);else if(dN)leave(dN,false);}
+function prevP(){if(pg>0)go(pg-1);else if(dP)leave(dP,true);}
+function sched(){clearTimeout(tm);tm=setTimeout(function(){lay(true);show();},60);}
+function toId(id){
+  var el=id&&document.getElementById(id);if(!el)return false;
+  var d=el.getBoundingClientRect().left-kp.getBoundingClientRect().left;
+  go(Math.floor((d+2)/(W+G)));return true;
+}
+function closest(n,sel){
+  var m=Element.prototype.matches||Element.prototype.webkitMatchesSelector||Element.prototype.msMatchesSelector;
+  while(n&&n.nodeType===1){if(m.call(n,sel))return n;n=n.parentNode;}
+  return null;
+}
+lay(false);
+var hid=location.hash?decodeURIComponent(location.hash.slice(1)):'';
+if(!(hid&&toId(hid))){
+  var sv=parseFloat(ls(KEY));
+  if(sv>=0&&sv<=1)pg=Math.round(sv*(np-1));
+  show();
+}
+document.addEventListener('click',function(e){
+  var n=e.target,a=closest(n,'a[href^="#"]');
+  if(a&&closest(a,'#kp')){e.preventDefault();toId(decodeURIComponent(a.getAttribute('href').slice(1)));return;}
+  if(closest(n,'a,button,summary,input,#kf,#zb,#zx,.top')||n.tagName==='IMG')return;
+  if(e.clientX/window.innerWidth<0.3)prevP();else nextP();
+});
+bp.addEventListener('click',prevP);
+bn.addEventListener('click',nextP);
+document.getElementById('kfm').addEventListener('click',function(){fs=Math.max(0.9,Math.round((fs-0.1)*10)/10);ls('kfs',String(fs));lay(true);show();});
+document.getElementById('kfp').addEventListener('click',function(){fs=Math.min(2.4,Math.round((fs+0.1)*10)/10);ls('kfs',String(fs));lay(true);show();});
+document.addEventListener('keydown',function(e){
+  var k=e.key;
+  if(k==='ArrowRight'||k==='PageDown'||k===' ')nextP();
+  else if(k==='ArrowLeft'||k==='PageUp')prevP();
+});
+main.addEventListener('scroll',function(){main.scrollLeft=0;main.scrollTop=0;});
+window.addEventListener('resize',sched);window.addEventListener('orientationchange',sched);window.addEventListener('load',sched);
+document.addEventListener('toggle',sched,true);
+kp.addEventListener('load',function(e){if(e.target&&e.target.tagName==='IMG')sched();},true);
+}catch(err){h.className=h.className.replace(/(^|\s)kp(\s|$)/,' ');}
+})();
+</script></body></html>

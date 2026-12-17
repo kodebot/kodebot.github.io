@@ -1,0 +1,362 @@
+<!doctype html>
+<html lang="en-GB"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex,nofollow,noarchive,nosnippet">
+<meta name="referrer" content="no-referrer">
+<title>Chapter 4: Hashes, MACs and Storing Passwords</title>
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/book-digest/style.css">
+<script>
+(function(){var d=document.documentElement,q=location.search,m=null;
+try{var th=localStorage.getItem('theme');if(th=='dark'||th=='light')d.setAttribute('data-theme',th);}catch(e){}
+try{if(/[?&]kindle=1/.test(q)){localStorage.setItem('kmode','1');document.cookie='kmode=1;path=/book-digest;max-age=31536000';}
+else if(/[?&]kindle=0/.test(q)){localStorage.setItem('kmode','0');document.cookie='kmode=0;path=/book-digest;max-age=31536000';}}catch(e){}
+try{m=localStorage.getItem('kmode');}catch(e){}
+if(m===null){var c=document.cookie.match(/(?:^|; )kmode=(\d)/);if(c)m=c[1];}
+if(/[?&]kindle=1/.test(q))m='1';else if(/[?&]kindle=0/.test(q))m='0';
+if(m==='1'||(m!=='0'&&/Kindle|Silk|KF[A-Z]{2,}|Kobo/i.test(navigator.userAgent))){d.className+=' k';d.setAttribute('data-theme','light');}})();
+</script></head><body>
+<div class="top"><a class="btn" href="/book-digest/">&#9776; Index</a><a class="btn" href="/book-digest/cybersecurity-engineered/">Contents</a><span class="ttl">Cybersecurity, Engineered (working title, draft)</span><span class="sp"></span><a class="btn" href="/book-digest/cybersecurity-engineered/ce-03-threat-modelling-a-real-service/" aria-label="Previous">&lsaquo; Prev</a><a class="btn" href="/book-digest/cybersecurity-engineered/ce-05-symmetric-encryption-and-aead/" aria-label="Next">Next &rsaquo;</a><button class="btn" id="th" type="button" title="Switch between light and dark theme">Dark</button><a class="btn" id="kt" href="?kindle=1" title="Page-turning view for e-readers">Kindle</a></div>
+<main>
+<div id="kpn" hidden data-prev="/book-digest/cybersecurity-engineered/ce-03-threat-modelling-a-real-service/" data-pl="chapter" data-next="/book-digest/cybersecurity-engineered/ce-05-symmetric-encryption-and-aead/" data-nl="chapter"></div><h1 id="chapter-4-hashes-macs-and-storing-passwords">Chapter 4: Hashes, MACs and Storing Passwords</h1>
+<blockquote>
+<p><strong>In this chapter</strong></p>
+<ul>
+<li>What a cryptographic hash guarantees, and the three ways it can fail.</li>
+<li>Why &quot;hash the secret together with the message&quot; is not a MAC, and what HMAC does instead.</li>
+<li>Why passwords need a slow, salted, tunable hash, and how Spring Security lets you change algorithm without resetting every user.</li>
+</ul>
+</blockquote>
+<h2 id="the-incident">The incident</h2>
+<p><em>(Illustrative.)</em> Two findings land in the same security review of the savings platform.</p>
+<ol>
+<li>Partner callbacks are &quot;signed&quot; by sending <code>SHA-256(sharedSecret || body)</code> in a header. The receiving code recomputes it and compares with <code>String.equals</code>.</li>
+<li>An old staff admin tool, still running, stores passwords as unsalted SHA-256 hex strings. Two staff accounts have the same stored value.</li>
+</ol>
+<p>Both use a strong, unbroken hash function. Both are still wrong. This chapter explains why, starting from what a hash actually promises.</p>
+<h2 id="how-it-works">How it works</h2>
+<h3 id="what-a-hash-promises">What a hash promises</h3>
+<p>Jean-Philippe Aumasson's <em>Serious Cryptography</em> (2nd ed., ch. 6; <a href="/book-digest/serious-cryptography/sc-06-hash-functions/">Serious Cryptography 6: Hash Functions</a>) describes a hash as a function that maps any input to a short, unpredictable <strong>digest</strong>. Hashes protect <strong>integrity</strong>: change one bit of the input and the digest is unrelated to the old one. Security rests on three properties:</p>
+<table>
+<thead>
+<tr>
+<th>Property</th>
+<th>The attacker cannot...</th>
+<th>Generic cost for an n-bit hash</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Preimage resistance</td>
+<td>find any message with a given digest</td>
+<td>about 2^n tries</td>
+</tr>
+<tr>
+<td>Second-preimage resistance</td>
+<td>find a different message with the same digest as a given one</td>
+<td>about 2^n</td>
+</tr>
+<tr>
+<td>Collision resistance</td>
+<td>find any two messages with the same digest</td>
+<td>about 2^(n/2), the birthday attack</td>
+</tr>
+</tbody>
+</table>
+<p>The birthday bound is why collision resistance is the weakest of the three: among only 23 people, the chance that two share a birthday is close to one half. A 256-bit hash therefore gives about 128-bit collision security.</p>
+<p><img src="/book-digest/cybersecurity-engineered/img/ch04-hash-properties.svg" alt="The three hash properties, and why collisions are cheapest" loading="lazy" /></p>
+<p>Aumasson's verdict on algorithms is short: <strong>MD5 and SHA-1 are broken</strong>; use SHA-2, SHA-3, BLAKE2 or BLAKE3. MD5 collisions now take seconds, and the first real SHA-1 collision (two colliding PDFs, the SHAttered result) came years after the attacks were first estimated. The ASVS agrees: approved hashes only, no MD5 (ASVS 5.0, V11; <a href="/book-digest/owasp-asvs/asvs-11-cryptography/">ASVS 5.0 V11: Cryptography</a>).</p>
+<p>One more property matters for finding 1. MD5, SHA-1 and SHA-2 are built with the <strong>Merkle-Damgård</strong> construction, which chains a compression function over the message blocks. That structure allows <strong>length extension</strong>: given the hash of some message, anyone can compute the hash of that message with more data appended, without knowing the message (ch. 6).</p>
+<h3 id="a-mac-is-a-keyed-hash-built-properly">A MAC is a keyed hash, built properly</h3>
+<p>A <strong>message authentication code</strong> computes a tag <code>T = MAC(K, M)</code> with a shared key. The receiver recomputes the tag; a match proves the message is unchanged (integrity) and came from someone holding the key (authenticity). Security means <strong>unforgeability</strong>: nobody without the key can produce a valid tag, even after seeing tags for messages they chose (<em>Serious Cryptography</em>, ch. 7; <a href="/book-digest/serious-cryptography/sc-07-keyed-hashing/">Serious Cryptography 7: Keyed Hashing</a>).</p>
+<p>Aumasson shows why the obvious constructions fail:</p>
+<ul>
+<li><strong><code>Hash(K || M)</code></strong>, the secret prefix, falls to length extension with SHA-256 or SHA-512: an attacker who sees one valid tag can compute a valid tag for the message with extra data appended. That is finding 1.</li>
+<li><strong><code>Hash(M || K)</code></strong>, the secret suffix, resists length extension but not collisions: if two messages collide, their tags match for any key.</li>
+</ul>
+<p><img src="/book-digest/cybersecurity-engineered/img/ch04-hmac.svg" alt="Why the secret prefix fails and HMAC does not" loading="lazy" /></p>
+<p>Use <strong>HMAC</strong> (RFC 2104, FIPS 198-1), CMAC, or a hash's own keyed mode (BLAKE2, SHA-3). HMAC wraps the hash twice with derived inner and outer keys, and is a secure pseudorandom function if the hash is collision resistant. When someone says &quot;use HMAC&quot;, Aumasson suggests asking &quot;which hash?&quot;: HMAC-SHA-256, for example.</p>
+<p>Two more pitfalls from the same chapter:</p>
+<ul>
+<li><strong>Replay.</strong> A captured message and tag stay valid forever. Put an incrementing message number or a timestamp <strong>inside</strong> the MACed data and reject repeats.</li>
+<li><strong>Timing.</strong> An early-exit comparison returns at the first wrong byte, so response time reveals how many leading bytes of a guessed tag are right. In the book's measurement, 100,000 comparisons took about 67 ms for identical 16-byte strings and 26 ms when the third byte differed. Compare tags in <strong>constant time</strong>.</li>
+</ul>
+<p><code>String.equals</code> in finding 1 is an early-exit comparison.</p>
+<h3 id="passwords-are-different">Passwords are different</h3>
+<p>Spilcă's <em>Spring Security in Action</em> (2nd ed., ch. 4; <a href="/book-digest/spring-security-in-action/ssia-04-managing-passwords/">Spring Security in Action 4: Managing passwords</a>) separates three words that people blur:</p>
+<ul>
+<li><strong>Encoding</strong> is any transformation, such as reversing <code>ABCD</code> into <code>DCBA</code>.</li>
+<li><strong>Encryption</strong> is reversible with a key.</li>
+<li><strong>Hashing</strong> is one-way, plus a function that checks whether an input matches, optionally with a random <strong>salt</strong>.</li>
+</ul>
+<p>Passwords should be hashed, not encrypted: the server never needs the password back, only to check a guess. But a general-purpose hash is the wrong tool, because it is designed to be <strong>fast</strong>. Spilcă shows a SHA-512 encoder only as a teaching example, and notes its weaknesses: a single, <strong>unsalted, fast</strong> hash. Spring Security's own SHA-256 encoder is <strong>deprecated</strong> for this reason.</p>
+<p>What passwords need instead:</p>
+<table>
+<thead>
+<tr>
+<th>Need</th>
+<th>Why</th>
+<th>Mechanism</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>A random <strong>salt</strong> per password</td>
+<td>identical passwords must not give identical hashes, and precomputed tables must not work</td>
+<td>the encoder generates and stores it with the hash</td>
+</tr>
+<tr>
+<td>Deliberate <strong>slowness</strong></td>
+<td>each guess must cost an attacker real time and resources</td>
+<td>many iterations (PBKDF2, bcrypt) or memory cost too (scrypt)</td>
+</tr>
+<tr>
+<td><strong>Tunable</strong> cost</td>
+<td>hardware gets faster, so the cost must rise over time</td>
+<td>iteration count, log rounds, memory parameters</td>
+</tr>
+</tbody>
+</table>
+<p>ASVS requirement 11.4.2 says it directly: store passwords with an approved, computationally intensive key derivation function, a &quot;password hashing function&quot;, tuned per current guidance. The OWASP Password Storage Cheat Sheet holds that guidance and names Argon2id, scrypt, bcrypt and PBKDF2 (<a href="/book-digest/owasp-asvs/asvs-11-cryptography/">ASVS 5.0 V11: Cryptography</a>).</p>
+<p>Finding 2 had neither salt nor slowness. Two staff members with the same password had the same stored value, which told anyone with the table that cracking one cracks both.</p>
+<h2 id="the-attack">The attack</h2>
+<p><em>(Illustrative, concept level.)</em></p>
+<p><strong>Forging the callback.</strong> The attacker captures one genuine callback and its &quot;signature&quot;. Because the signature is <code>SHA-256(secret || body)</code>, length extension lets them compute a valid signature for <code>body || padding || extra</code> without the secret. If the parser accepts the extended body (for example, a JSON parser that takes the last duplicate key), they can append a field that changes the payment status. The early-exit comparison offers a second route: measure response times to recover a tag byte by byte.</p>
+<p><strong>Cracking the staff passwords.</strong> The attacker who copies the admin tool's table does not attack SHA-256 itself. They hash candidate passwords (common passwords, leaked lists, variations) and look for matches. A fast hash lets them try enormous numbers of guesses cheaply, and the missing salt means one computation is checked against every row at once. Every match is a working staff login.</p>
+<h2 id="the-fix">The fix</h2>
+<h3 id="verify-callbacks-with-hmac-in-constant-time">Verify callbacks with HMAC, in constant time</h3>
+<pre class="hl"><code><span class="c1">// CallbackVerifier.java</span>
+<span class="kn">import</span><span class="w"> </span><span class="nn">java.nio.charset.StandardCharsets</span><span class="p">;</span>
+<span class="kn">import</span><span class="w"> </span><span class="nn">java.security.MessageDigest</span><span class="p">;</span>
+<span class="kn">import</span><span class="w"> </span><span class="nn">java.util.HexFormat</span><span class="p">;</span>
+<span class="kn">import</span><span class="w"> </span><span class="nn">javax.crypto.Mac</span><span class="p">;</span>
+<span class="kn">import</span><span class="w"> </span><span class="nn">javax.crypto.spec.SecretKeySpec</span><span class="p">;</span>
+
+<span class="kd">public</span><span class="w"> </span><span class="kd">final</span><span class="w"> </span><span class="kd">class</span> <span class="nc">CallbackVerifier</span>
+<span class="p">{</span>
+<span class="w">    </span><span class="kd">private</span><span class="w"> </span><span class="kd">final</span><span class="w"> </span><span class="n">SecretKeySpec</span><span class="w"> </span><span class="n">key</span><span class="p">;</span>
+
+<span class="w">    </span><span class="kd">public</span><span class="w"> </span><span class="nf">CallbackVerifier</span><span class="p">(</span><span class="kt">byte</span><span class="o">[]</span><span class="w"> </span><span class="n">sharedKey</span><span class="p">)</span>
+<span class="w">    </span><span class="p">{</span>
+<span class="w">        </span><span class="k">this</span><span class="p">.</span><span class="na">key</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="k">new</span><span class="w"> </span><span class="n">SecretKeySpec</span><span class="p">(</span><span class="n">sharedKey</span><span class="p">,</span><span class="w"> </span><span class="s">"HmacSHA256"</span><span class="p">);</span>
+<span class="w">    </span><span class="p">}</span>
+
+<span class="w">    </span><span class="kd">public</span><span class="w"> </span><span class="kt">boolean</span><span class="w"> </span><span class="nf">isAuthentic</span><span class="p">(</span><span class="kt">byte</span><span class="o">[]</span><span class="w"> </span><span class="n">body</span><span class="p">,</span><span class="w"> </span><span class="n">String</span><span class="w"> </span><span class="n">timestamp</span><span class="p">,</span><span class="w"> </span><span class="n">String</span><span class="w"> </span><span class="n">hexTag</span><span class="p">)</span><span class="w"> </span><span class="kd">throws</span><span class="w"> </span><span class="n">Exception</span>
+<span class="w">    </span><span class="p">{</span>
+<span class="w">        </span><span class="n">Mac</span><span class="w"> </span><span class="n">mac</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">Mac</span><span class="p">.</span><span class="na">getInstance</span><span class="p">(</span><span class="s">"HmacSHA256"</span><span class="p">);</span>
+<span class="w">        </span><span class="n">mac</span><span class="p">.</span><span class="na">init</span><span class="p">(</span><span class="n">key</span><span class="p">);</span>
+<span class="w">        </span><span class="c1">// the timestamp is inside the MACed data, so a replayed body with a new timestamp fails</span>
+<span class="w">        </span><span class="n">mac</span><span class="p">.</span><span class="na">update</span><span class="p">(</span><span class="n">timestamp</span><span class="p">.</span><span class="na">getBytes</span><span class="p">(</span><span class="n">StandardCharsets</span><span class="p">.</span><span class="na">UTF_8</span><span class="p">));</span>
+<span class="w">        </span><span class="n">mac</span><span class="p">.</span><span class="na">update</span><span class="p">((</span><span class="kt">byte</span><span class="p">)</span><span class="w"> </span><span class="sc">'.'</span><span class="p">);</span>
+<span class="w">        </span><span class="kt">byte</span><span class="o">[]</span><span class="w"> </span><span class="n">expected</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">mac</span><span class="p">.</span><span class="na">doFinal</span><span class="p">(</span><span class="n">body</span><span class="p">);</span>
+<span class="w">        </span><span class="kt">byte</span><span class="o">[]</span><span class="w"> </span><span class="n">presented</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">HexFormat</span><span class="p">.</span><span class="na">of</span><span class="p">().</span><span class="na">parseHex</span><span class="p">(</span><span class="n">hexTag</span><span class="p">);</span>
+<span class="w">        </span><span class="k">return</span><span class="w"> </span><span class="n">MessageDigest</span><span class="p">.</span><span class="na">isEqual</span><span class="p">(</span><span class="n">expected</span><span class="p">,</span><span class="w"> </span><span class="n">presented</span><span class="p">);</span>
+<span class="w">    </span><span class="p">}</span>
+<span class="p">}</span>
+</code></pre>
+<p><code>MessageDigest.isEqual</code> is the JDK method the <em>Serious Cryptography</em> digest points to for constant-time comparison. The caller must still reject timestamps outside a short window and remember recently seen ones; without that, replay protection is incomplete. Both sides also need a way to rotate the shared key (chapter 8).</p>
+<h3 id="store-passwords-with-a-password-hashing-function">Store passwords with a password hashing function</h3>
+<p>Spring Security's <code>PasswordEncoder</code> has two linked jobs, <code>encode()</code> and <code>matches()</code>, and ships Pbkdf2, BCrypt and SCrypt encoders (ch. 4). The ASVS digest gives an Argon2 example. A bean <em>(illustrative)</em>:</p>
+<pre class="hl"><code><span class="c1">// PasswordConfig.java</span>
+<span class="nd">@Configuration</span>
+<span class="kd">public</span><span class="w"> </span><span class="kd">class</span> <span class="nc">PasswordConfig</span>
+<span class="p">{</span>
+<span class="w">    </span><span class="nd">@Bean</span>
+<span class="w">    </span><span class="kd">public</span><span class="w"> </span><span class="n">PasswordEncoder</span><span class="w"> </span><span class="nf">passwordEncoder</span><span class="p">()</span>
+<span class="w">    </span><span class="p">{</span>
+<span class="w">        </span><span class="k">return</span><span class="w"> </span><span class="n">PasswordEncoderFactories</span><span class="p">.</span><span class="na">createDelegatingPasswordEncoder</span><span class="p">();</span>
+<span class="w">    </span><span class="p">}</span>
+<span class="p">}</span>
+</code></pre>
+<p><code>createDelegatingPasswordEncoder()</code> returns a <strong>DelegatingPasswordEncoder</strong> mapped to Spring's standard encoders, with <strong>bcrypt</strong> as the default for new hashes (ch. 4). Stored values carry a prefix such as <code>{bcrypt}</code>, and the delegating encoder reads it to pick the right algorithm for <code>matches()</code>. That solves the migration problem Spilcă describes: when an algorithm is weakened, new users get the new one while existing hashes keep working.</p>
+<h3 id="migrate-the-old-table">Migrate the old table</h3>
+<p>The admin tool's unsalted SHA-256 values cannot be converted without the passwords. A common approach <em>(illustrative)</em>:</p>
+<ol>
+<li>Prefix every legacy value so the delegating encoder can route it to a matcher for the old format, kept for this purpose only.</li>
+<li>On each successful login, re-encode the submitted password with the default encoder and store the result.</li>
+<li>After a deadline, expire any legacy hashes still left and force a reset.</li>
+</ol>
+<pre class="hl"><code><span class="c1">// LoginService.java</span>
+<span class="kd">public</span><span class="w"> </span><span class="kt">boolean</span><span class="w"> </span><span class="nf">login</span><span class="p">(</span><span class="n">Username</span><span class="w"> </span><span class="n">username</span><span class="p">,</span><span class="w"> </span><span class="kt">char</span><span class="o">[]</span><span class="w"> </span><span class="n">rawPassword</span><span class="p">)</span>
+<span class="p">{</span>
+<span class="w">    </span><span class="n">StaffUser</span><span class="w"> </span><span class="n">user</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">users</span><span class="p">.</span><span class="na">find</span><span class="p">(</span><span class="n">username</span><span class="p">);</span>
+<span class="w">    </span><span class="n">String</span><span class="w"> </span><span class="n">raw</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="k">new</span><span class="w"> </span><span class="n">String</span><span class="p">(</span><span class="n">rawPassword</span><span class="p">);</span>
+<span class="w">    </span><span class="k">if</span><span class="w"> </span><span class="p">(</span><span class="o">!</span><span class="n">encoder</span><span class="p">.</span><span class="na">matches</span><span class="p">(</span><span class="n">raw</span><span class="p">,</span><span class="w"> </span><span class="n">user</span><span class="p">.</span><span class="na">passwordHash</span><span class="p">()))</span>
+<span class="w">    </span><span class="p">{</span>
+<span class="w">        </span><span class="k">return</span><span class="w"> </span><span class="kc">false</span><span class="p">;</span>
+<span class="w">    </span><span class="p">}</span>
+<span class="w">    </span><span class="c1">// re-hash with the current default when the stored hash uses an older scheme</span>
+<span class="w">    </span><span class="k">if</span><span class="w"> </span><span class="p">(</span><span class="n">encoder</span><span class="p">.</span><span class="na">upgradeEncoding</span><span class="p">(</span><span class="n">user</span><span class="p">.</span><span class="na">passwordHash</span><span class="p">()))</span>
+<span class="w">    </span><span class="p">{</span>
+<span class="w">        </span><span class="n">users</span><span class="p">.</span><span class="na">updatePasswordHash</span><span class="p">(</span><span class="n">username</span><span class="p">,</span><span class="w"> </span><span class="n">encoder</span><span class="p">.</span><span class="na">encode</span><span class="p">(</span><span class="n">raw</span><span class="p">));</span>
+<span class="w">    </span><span class="p">}</span>
+<span class="w">    </span><span class="k">return</span><span class="w"> </span><span class="kc">true</span><span class="p">;</span>
+<span class="p">}</span>
+</code></pre>
+<p><code>upgradeEncoding()</code> is the contract method whose <code>true</code> means &quot;re-encode this stored value&quot; (ch. 4). Whether <code>DelegatingPasswordEncoder</code> returns <code>true</code> for every non-default prefix is not covered by the digests (unverified): test it against your Spring Security version.</p>
+<p>The cost of all this is CPU. Spilcă is explicit that more iterations make the hash stronger but cost more resources on <strong>every login</strong>. Size the login service for it, and rate-limit login attempts (chapter 9) so attackers cannot turn your slow hash into a denial of service.</p>
+<h3 id="policy-that-helps-the-hash">Policy that helps the hash</h3>
+<p>A slow hash buys time; weak passwords still fall first. ASVS V6 sets the floor (<a href="/book-digest/owasp-asvs/asvs-06-authentication/">ASVS 5.0 V6: Authentication</a>):</p>
+<ul>
+<li>at least 8 characters, 15 strongly recommended, and at least 64 allowed;</li>
+<li>new passwords checked against at least the top 3,000 passwords, and from level 2 against breached-password sets;</li>
+<li>paste and password managers allowed;</li>
+<li>verified exactly as typed, with no truncation and no case folding.</li>
+</ul>
+<h2 id="reviewing-for-it">Reviewing for it</h2>
+<ul>
+<li>Where is any hash used for security? Is it SHA-2, SHA-3, BLAKE2 or BLAKE3, never MD5 or SHA-1?</li>
+<li>Is any &quot;signature&quot; built as <code>Hash(key || message)</code> or <code>Hash(message || key)</code> instead of HMAC or a real signature?</li>
+<li>Are tags compared in constant time? Is a counter or timestamp inside the MACed data?</li>
+<li>Which <code>PasswordEncoder</code> is in use, and with what cost parameters? When were they last reviewed?</li>
+<li>Can the password store hold more than one algorithm, so you can migrate without a mass reset?</li>
+<li>Do any two stored password hashes match? If so, there is no salt.</li>
+</ul>
+<h2 id="try-it">Try it</h2>
+<p>On your own machine:</p>
+<ol>
+<li>Hash the same password twice with <code>new BCryptPasswordEncoder()</code> and print both. Confirm they differ (salt) and that <code>matches()</code> accepts both.</li>
+<li>Time <code>encode()</code> with bcrypt strengths 10, 12 and 14. Decide what your login service can afford.</li>
+<li>Write a test that verifies a valid HMAC tag, rejects a tag with one changed byte, and rejects a replayed timestamp.</li>
+<li>Read the OWASP Password Storage Cheat Sheet's current parameters and compare them with your configuration.</li>
+</ol>
+<h2 id="sources">Sources</h2>
+<ul>
+<li>Jean-Philippe Aumasson, <em>Serious Cryptography</em>, 2nd ed. (No Starch Press, 2024), chapter 6 &quot;Hash Functions&quot;: properties, birthday attack, Merkle-Damgård, length extension, broken MD5 and SHA-1. Digest: <a href="/book-digest/serious-cryptography/sc-06-hash-functions/">Serious Cryptography 6: Hash Functions</a>. <a href="https://learning.oreilly.com/library/view/serious-cryptography-2nd/9781098182472/" target="_blank" rel="noopener noreferrer">https://learning.oreilly.com/library/view/serious-cryptography-2nd/9781098182472/</a></li>
+<li>Aumasson, <em>Serious Cryptography</em>, 2nd ed., chapter 7 &quot;Keyed Hashing&quot;: MACs, secret-prefix and secret-suffix failures, HMAC, replay, timing attacks and constant-time comparison. Digest: <a href="/book-digest/serious-cryptography/sc-07-keyed-hashing/">Serious Cryptography 7: Keyed Hashing</a>. RFC 2104: <a href="https://www.rfc-editor.org/rfc/rfc2104" target="_blank" rel="noopener noreferrer">https://www.rfc-editor.org/rfc/rfc2104</a></li>
+<li>Laurențiu Spilcă, <em>Spring Security in Action</em>, 2nd ed. (Manning, 2024), chapter 4 &quot;Managing passwords&quot;: encoding, encryption and hashing; the provided encoders; DelegatingPasswordEncoder; <code>upgradeEncoding</code>; resource cost. Digest: <a href="/book-digest/spring-security-in-action/ssia-04-managing-passwords/">Spring Security in Action 4: Managing passwords</a>. <a href="https://learning.oreilly.com/library/view/spring-security-in/9781633437975/" target="_blank" rel="noopener noreferrer">https://learning.oreilly.com/library/view/spring-security-in/9781633437975/</a></li>
+<li>OWASP, <em>ASVS 5.0.0</em>, V11 Cryptography: approved hashes, requirement 11.4.2 on password hashing, pointer to the Password Storage Cheat Sheet. Digest: <a href="/book-digest/owasp-asvs/asvs-11-cryptography/">ASVS 5.0 V11: Cryptography</a>. <a href="https://github.com/OWASP/ASVS/blob/v5.0.0_release/5.0/en/0x20-V11-Cryptography.md" target="_blank" rel="noopener noreferrer">https://github.com/OWASP/ASVS/blob/v5.0.0_release/5.0/en/0x20-V11-Cryptography.md</a></li>
+<li>OWASP, <em>ASVS 5.0.0</em>, V6 Authentication, section V6.2 Password security. Digest: <a href="/book-digest/owasp-asvs/asvs-06-authentication/">ASVS 5.0 V6: Authentication</a>. <a href="https://github.com/OWASP/ASVS/blob/v5.0.0_release/5.0/en/0x15-V6-Authentication.md" target="_blank" rel="noopener noreferrer">https://github.com/OWASP/ASVS/blob/v5.0.0_release/5.0/en/0x15-V6-Authentication.md</a></li>
+<li>OWASP Password Storage Cheat Sheet: <a href="https://cheatsheetseries.owasp.org/cheatsheets/Password_Storage_Cheat_Sheet.html" target="_blank" rel="noopener noreferrer">https://cheatsheetseries.owasp.org/cheatsheets/Password_Storage_Cheat_Sheet.html</a></li>
+<li>Java <code>MessageDigest.isEqual</code>: <a href="https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/security/MessageDigest.html" target="_blank" rel="noopener noreferrer">https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/security/MessageDigest.html</a></li>
+</ul>
+<nav class="pager"><a href="/book-digest/cybersecurity-engineered/ce-03-threat-modelling-a-real-service/">&larr; Chapter 3: Threat Modelling a Real Service</a><a href="/book-digest/cybersecurity-engineered/">Contents</a><a href="/book-digest/cybersecurity-engineered/ce-05-symmetric-encryption-and-aead/">Chapter 5: Symmetric Encryption and AEAD &rarr;</a></nav></main>
+<style>
+main img{cursor:zoom-in}
+#zb{position:fixed;inset:0;background:rgba(0,0,0,.92);z-index:9999;display:none;touch-action:none;overflow:hidden}
+#zb img{position:absolute;left:0;top:0;transform-origin:0 0;max-width:none;background:#fff;border-radius:6px;user-select:none;-webkit-user-drag:none;cursor:grab}
+#zx{position:fixed;top:10px;right:12px;z-index:10000;display:none;font:600 15px system-ui;color:#fff;background:rgba(255,255,255,.18);border:0;border-radius:20px;padding:8px 14px}
+</style>
+<div id="zb"></div><button id="zx" aria-label="Close">Close</button>
+<script>
+(function(){
+var zb=document.getElementById('zb'),zx=document.getElementById('zx'),im=null,s=1,x=0,y=0,mn=1,P={},d0=0,s0=1,last=0,moved=false;
+function ap(){im.style.transform='translate('+x+'px,'+y+'px) scale('+s+')';}
+function fit(){var W=zb.clientWidth,H=zb.clientHeight,w=im.naturalWidth||W,h=im.naturalHeight||H;mn=Math.min(W/w,H/h,1);im.style.width=w+'px';im.style.height=h+'px';s=mn;x=(W-w*s)/2;y=(H-h*s)/2;ap();}
+function clamp(){var W=zb.clientWidth,H=zb.clientHeight,w=im.naturalWidth*s,h=im.naturalHeight*s;x=w<=W?(W-w)/2:Math.min(0,Math.max(W-w,x));y=h<=H?(H-h)/2:Math.min(0,Math.max(H-h,y));}
+function zoomAt(cx,cy,ns){ns=Math.max(mn,Math.min(ns,mn*8));x=cx-(cx-x)*ns/s;y=cy-(cy-y)*ns/s;s=ns;clamp();ap();}
+function open(src,alt){im=new Image();im.alt=alt||'';im.draggable=false;zb.innerHTML='';zb.appendChild(im);zb.style.display='block';zx.style.display='block';document.body.style.overflow='hidden';im.onload=fit;im.src=src;if(im.complete&&im.naturalWidth)fit();}
+function close(){zb.style.display='none';zx.style.display='none';zb.innerHTML='';document.body.style.overflow='';P={};}
+document.addEventListener('click',function(e){var t=e.target;if(t.tagName==='IMG'&&t.closest('main')&&zb.style.display!=='block'){e.preventDefault();open(t.currentSrc||t.src,t.alt);}});
+zx.addEventListener('click',close);
+document.addEventListener('keydown',function(e){if(e.key==='Escape')close();});
+zb.addEventListener('wheel',function(e){e.preventDefault();zoomAt(e.clientX,e.clientY,s*(e.deltaY<0?1.15:1/1.15));},{passive:false});
+zb.addEventListener('pointerdown',function(e){zb.setPointerCapture(e.pointerId);P[e.pointerId]={x:e.clientX,y:e.clientY};moved=false;var k=Object.keys(P);if(k.length===2){var a=P[k[0]],b=P[k[1]];d0=Math.hypot(a.x-b.x,a.y-b.y);s0=s;}});
+zb.addEventListener('pointermove',function(e){if(!P[e.pointerId])return;var k=Object.keys(P),o=P[e.pointerId];if(k.length===1){x+=e.clientX-o.x;y+=e.clientY-o.y;if(Math.abs(e.clientX-o.x)+Math.abs(e.clientY-o.y)>2)moved=true;P[e.pointerId]={x:e.clientX,y:e.clientY};clamp();ap();}else if(k.length===2){P[e.pointerId]={x:e.clientX,y:e.clientY};var a=P[k[0]],b=P[k[1]];moved=true;zoomAt((a.x+b.x)/2,(a.y+b.y)/2,s0*Math.hypot(a.x-b.x,a.y-b.y)/d0);}});
+function up(e){if(!P[e.pointerId])return;var wasOne=Object.keys(P).length===1;delete P[e.pointerId];if(wasOne&&!moved){var n=Date.now();if(n-last<300){zoomAt(e.clientX,e.clientY,s>mn*1.5?mn:mn*3);last=0;}else last=n;}}
+zb.addEventListener('pointerup',up);zb.addEventListener('pointercancel',function(e){delete P[e.pointerId];});
+})();
+</script>
+<script>
+(function(){var d=document.documentElement,b=document.getElementById('th');if(!b)return;
+var mq=window.matchMedia?matchMedia('(prefers-color-scheme: dark)'):null;
+function cur(){return d.getAttribute('data-theme')||(mq&&mq.matches?'dark':'light');}
+function lab(){b.textContent=cur()==='dark'?'Light':'Dark';}
+b.addEventListener('click',function(){var n=cur()==='dark'?'light':'dark';d.setAttribute('data-theme',n);try{localStorage.setItem('theme',n);}catch(e){}lab();});
+if(mq&&mq.addEventListener)mq.addEventListener('change',lab);lab();})();
+</script>
+<script>
+(function(){
+var h=document.documentElement;
+if(!/(^|\s)k(\s|$)/.test(h.className))return;
+try{
+var main=document.querySelector('main');if(!main)return;
+var G=32,W=0,PH=0,pg=0,np=1,fs=1.25,KEY='kpg:'+location.pathname,tm=null;
+function ls(k,v){try{if(v===undefined)return localStorage.getItem(k);localStorage.setItem(k,v);}catch(e){}return null;}
+var s0=parseFloat(ls('kfs'));if(s0>0.8&&s0<2.6)fs=s0;
+var kpn=main.querySelector('#kpn'),dP=kpn?kpn.getAttribute('data-prev'):'',dN=kpn?kpn.getAttribute('data-next'):'',lP=kpn?kpn.getAttribute('data-pl'):'',lN=kpn?kpn.getAttribute('data-nl'):'';
+var kp=document.createElement('div');kp.id='kp';
+while(main.firstChild)kp.appendChild(main.firstChild);
+main.appendChild(kp);
+var f=document.createElement('div');f.id='kf';
+// One bar at the top, so the whole screen below it is for reading: the site's own links (Index, Contents) first, then the page controls
+var nav='',tl=document.querySelectorAll('.top a.btn');
+for(var t=0;t<tl.length;t++){if(tl[t].id==='kt'||tl[t].getAttribute('aria-label'))continue;nav+='<a href="'+tl[t].getAttribute('href')+'">'+(tl[t].textContent||'').replace(/^\s*\u2630\s*/,'')+'</a>';}
+f.innerHTML=nav+'<button id="kfm" type="button">A&minus;</button><button id="kfp" type="button">A+</button><button id="kpv" type="button">&lsaquo; Back</button><span id="kn">1 / 1</span><button id="knx" type="button">Next &rsaquo;</button><a href="?kindle=0">Exit</a>';
+main.parentNode.insertBefore(f,main);
+h.className+=' kp';
+var kn=document.getElementById('kn'),bp=document.getElementById('kpv'),bn=document.getElementById('knx');
+function lay(keep){
+  var fr=np>1?pg/(np-1):0;
+  document.body.style.height=window.innerHeight+'px';
+  document.body.style.fontSize=fs+'em';
+  var cs=getComputedStyle(main);
+  W=Math.floor(main.clientWidth-parseFloat(cs.paddingLeft)-parseFloat(cs.paddingRight));
+  PH=Math.floor(main.clientHeight-parseFloat(cs.paddingTop)-parseFloat(cs.paddingBottom));
+  if(W<100||PH<100)return;
+  kp.style.width=W+'px';kp.style.height=PH+'px';
+  kp.style.webkitColumnWidth=W+'px';kp.style.columnWidth=W+'px';
+  kp.style.webkitColumnGap=G+'px';kp.style.columnGap=G+'px';
+  var im=kp.getElementsByTagName('img');
+  for(var i=0;i<im.length;i++)im[i].style.maxHeight=(PH-12)+'px';
+  var r0=kp.getBoundingClientRect().left,le=kp.lastElementChild,rt=le?le.getBoundingClientRect().right-r0:0;
+  var w=Math.max(kp.scrollWidth,rt);
+  np=Math.max(1,Math.ceil((w+G-4)/(W+G)));
+  pg=keep===false?pg:Math.round(fr*(np-1));
+  pg=Math.max(0,Math.min(np-1,pg));
+}
+function show(){
+  var tx='translateX('+(-pg*(W+G))+'px)';
+  kp.style.webkitTransform=tx;kp.style.transform=tx;
+  kn.textContent=(pg+1)+' / '+np;
+  bp.disabled=pg<=0&&!dP;bn.disabled=pg>=np-1&&!dN;
+  bp.innerHTML=(pg<=0&&dP)?'&lsaquo; Previous '+lP:'&lsaquo; Back';
+  bn.innerHTML=(pg>=np-1&&dN)?'Next '+lN+' &rsaquo;':'Next &rsaquo;';
+  main.scrollLeft=0;main.scrollTop=0;window.scrollTo(0,0);
+  ls(KEY,np>1?String(pg/(np-1)):'0');
+}
+function go(n){pg=Math.max(0,Math.min(np-1,n));show();}
+// At the last page Next goes on to the next chapter (or the next book); at the first page Back goes to the end of the previous one
+function leave(href,toEnd){try{var u=document.createElement('a');u.href=href;ls('kpg:'+u.pathname,toEnd?'1':'0');}catch(e){}location.href=href;}
+function nextP(){if(pg<np-1)go(pg+1);else if(dN)leave(dN,false);}
+function prevP(){if(pg>0)go(pg-1);else if(dP)leave(dP,true);}
+function sched(){clearTimeout(tm);tm=setTimeout(function(){lay(true);show();},60);}
+function toId(id){
+  var el=id&&document.getElementById(id);if(!el)return false;
+  var d=el.getBoundingClientRect().left-kp.getBoundingClientRect().left;
+  go(Math.floor((d+2)/(W+G)));return true;
+}
+function closest(n,sel){
+  var m=Element.prototype.matches||Element.prototype.webkitMatchesSelector||Element.prototype.msMatchesSelector;
+  while(n&&n.nodeType===1){if(m.call(n,sel))return n;n=n.parentNode;}
+  return null;
+}
+lay(false);
+var hid=location.hash?decodeURIComponent(location.hash.slice(1)):'';
+if(!(hid&&toId(hid))){
+  var sv=parseFloat(ls(KEY));
+  if(sv>=0&&sv<=1)pg=Math.round(sv*(np-1));
+  show();
+}
+document.addEventListener('click',function(e){
+  var n=e.target,a=closest(n,'a[href^="#"]');
+  if(a&&closest(a,'#kp')){e.preventDefault();toId(decodeURIComponent(a.getAttribute('href').slice(1)));return;}
+  if(closest(n,'a,button,summary,input,#kf,#zb,#zx,.top')||n.tagName==='IMG')return;
+  if(e.clientX/window.innerWidth<0.3)prevP();else nextP();
+});
+bp.addEventListener('click',prevP);
+bn.addEventListener('click',nextP);
+document.getElementById('kfm').addEventListener('click',function(){fs=Math.max(0.9,Math.round((fs-0.1)*10)/10);ls('kfs',String(fs));lay(true);show();});
+document.getElementById('kfp').addEventListener('click',function(){fs=Math.min(2.4,Math.round((fs+0.1)*10)/10);ls('kfs',String(fs));lay(true);show();});
+document.addEventListener('keydown',function(e){
+  var k=e.key;
+  if(k==='ArrowRight'||k==='PageDown'||k===' ')nextP();
+  else if(k==='ArrowLeft'||k==='PageUp')prevP();
+});
+main.addEventListener('scroll',function(){main.scrollLeft=0;main.scrollTop=0;});
+window.addEventListener('resize',sched);window.addEventListener('orientationchange',sched);window.addEventListener('load',sched);
+document.addEventListener('toggle',sched,true);
+kp.addEventListener('load',function(e){if(e.target&&e.target.tagName==='IMG')sched();},true);
+}catch(err){h.className=h.className.replace(/(^|\s)kp(\s|$)/,' ');}
+})();
+</script></body></html>

@@ -1,0 +1,295 @@
+<!doctype html>
+<html lang="en-GB"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex,nofollow,noarchive,nosnippet">
+<meta name="referrer" content="no-referrer">
+<title>Chapter 16: CSRF, Clickjacking and SameSite</title>
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/book-digest/style.css">
+<script>
+(function(){var d=document.documentElement,q=location.search,m=null;
+try{var th=localStorage.getItem('theme');if(th=='dark'||th=='light')d.setAttribute('data-theme',th);}catch(e){}
+try{if(/[?&]kindle=1/.test(q)){localStorage.setItem('kmode','1');document.cookie='kmode=1;path=/book-digest;max-age=31536000';}
+else if(/[?&]kindle=0/.test(q)){localStorage.setItem('kmode','0');document.cookie='kmode=0;path=/book-digest;max-age=31536000';}}catch(e){}
+try{m=localStorage.getItem('kmode');}catch(e){}
+if(m===null){var c=document.cookie.match(/(?:^|; )kmode=(\d)/);if(c)m=c[1];}
+if(/[?&]kindle=1/.test(q))m='1';else if(/[?&]kindle=0/.test(q))m='0';
+if(m==='1'||(m!=='0'&&/Kindle|Silk|KF[A-Z]{2,}|Kobo/i.test(navigator.userAgent))){d.className+=' k';d.setAttribute('data-theme','light');}})();
+</script></head><body>
+<div class="top"><a class="btn" href="/book-digest/">&#9776; Index</a><a class="btn" href="/book-digest/cybersecurity-engineered/">Contents</a><span class="ttl">Cybersecurity, Engineered (working title, draft)</span><span class="sp"></span><a class="btn" href="/book-digest/cybersecurity-engineered/ce-15-xss-and-content-security-policy/" aria-label="Previous">&lsaquo; Prev</a><a class="btn" href="/book-digest/cybersecurity-engineered/ce-17-ssrf-xxe-and-insecure-deserialisation/" aria-label="Next">Next &rsaquo;</a><button class="btn" id="th" type="button" title="Switch between light and dark theme">Dark</button><a class="btn" id="kt" href="?kindle=1" title="Page-turning view for e-readers">Kindle</a></div>
+<main>
+<div id="kpn" hidden data-prev="/book-digest/cybersecurity-engineered/ce-15-xss-and-content-security-policy/" data-pl="chapter" data-next="/book-digest/cybersecurity-engineered/ce-17-ssrf-xxe-and-insecure-deserialisation/" data-nl="chapter"></div><h1 id="chapter-16-csrf-clickjacking-and-samesite">Chapter 16: CSRF, Clickjacking and SameSite</h1>
+<blockquote>
+<p><strong>In this chapter</strong></p>
+<ul>
+<li>Why a browser that attaches cookies automatically can be made to act for the user without their knowledge.</li>
+<li>The CSRF defences in order: framework tokens, signed double-submit cookies, Fetch Metadata, custom headers.</li>
+<li>What SameSite does, and the conditions under which it is enough on its own (rarely).</li>
+<li>Clickjacking, its cousin: the user does click, but on a page they cannot see.</li>
+</ul>
+</blockquote>
+<h2 id="the-incident">The incident</h2>
+<p><em>(Illustrative.)</em> When the savings platform's web app moved to a JSON API behind a backend-for-frontend (chapter 10), the browser kept a session cookie, and someone added <code>csrf.disable()</code> to the security configuration &quot;because APIs don't need CSRF protection&quot;. Two older shortcuts remained:</p>
+<ol>
+<li>Transfer confirmation emails contain a link to <code>GET /transfers/{id}/confirm</code>, which confirms the transfer when visited.</li>
+<li><code>POST /payees</code> accepts form-encoded bodies as well as JSON, for an old mobile client.</li>
+</ol>
+<p>A third finding concerns the &quot;Confirm transfer&quot; page itself: it sends no framing policy, so any site can load it in an invisible frame.</p>
+<h2 id="how-it-works">How it works</h2>
+<h3 id="the-confused-browser">The confused browser</h3>
+<p><strong>Cross-site request forgery</strong> (CSRF) makes a logged-in user's browser send a state-changing request the user never intended. It works because the browser attaches the user's cookies automatically, so the server cannot tell a forged request from a real one (OWASP CSRF Prevention Cheat Sheet; <a href="/book-digest/owasp-cheat-sheets/ocs-03-cross-site-request-forgery-prevention/">OWASP Cheat Sheets 3: Cross-Site Request Forgery Prevention</a>). Hoffman's two marks of CSRF are <strong>privilege escalation</strong>, since the request runs with the victim's rights, and <strong>stealth</strong>, since the victim usually never notices (<em>Web Application Security</em>, 2nd ed., ch. 11; <a href="/book-digest/web-application-security/was-11-cross-site-request-forgery/">Web Application Security 11: Cross-Site Request Forgery</a>).</p>
+<p>Chapter 13 explained why this is possible: the same-origin policy stops another site <strong>reading</strong> your responses, not <strong>sending</strong> you requests. Spilcă showed the endpoint runs even when the browser blocks the response (<em>Spring Security in Action</em>, 2nd ed., ch. 10).</p>
+<p>Two request shapes are easy to forge (was-11):</p>
+<ul>
+<li><strong>State-changing GET.</strong> Links, images, video sources and iframes all fire GETs, some with no click at all. Finding 1 is this.</li>
+<li><strong>Simple POST.</strong> A form on another site can submit <code>application/x-www-form-urlencoded</code>, <code>multipart/form-data</code> or <code>text/plain</code> without a CORS preflight. Finding 2 accepts one of these.</li>
+</ul>
+<p>The cheat sheet adds a hard limit on everything below: <strong>XSS defeats every CSRF defence</strong>, because script running in your origin can read tokens and send same-origin requests.</p>
+<h3 id="defences-in-order">Defences, in order</h3>
+<p>The cheat sheet's first rule is to use the <strong>framework's built-in protection</strong>. Spring Security's <code>CsrfFilter</code> is on by default: GET, HEAD, TRACE and OPTIONS pass, every other method needs a token the application handed to its own page, and a missing or wrong token gets 403 (<em>Spring Security in Action</em>, ch. 9; <a href="/book-digest/spring-security-in-action/ssia-09-configuring-csrf-protection/">Spring Security in Action 9: Configuring CSRF protection</a>). Disabling it, as the incident did, removes that.</p>
+<p>When building your own, the cheat sheet's options:</p>
+<table>
+<thead>
+<tr>
+<th>Defence</th>
+<th>Fits</th>
+<th>How it works</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><strong>Synchroniser token</strong></td>
+<td>stateful apps</td>
+<td>random token stored in the session, sent in the page, returned in a form field or <strong>custom header</strong></td>
+</tr>
+<tr>
+<td><strong>Signed double-submit cookie</strong></td>
+<td>stateless apps</td>
+<td>HMAC over a session-bound value plus a random value, in a cookie, also sent in a header; server recomputes and compares in constant time</td>
+</tr>
+<tr>
+<td><strong>Fetch Metadata</strong></td>
+<td>modern browsers</td>
+<td>reject unsafe methods when <code>Sec-Fetch-Site: cross-site</code>; fall back to Origin or Referer checks when the header is missing</td>
+</tr>
+<tr>
+<td><strong>Custom request header</strong></td>
+<td>JSON APIs</td>
+<td>a header such as <code>X-CSRF-Token</code> forces a CORS preflight, so its presence shows the request passed CORS</td>
+</tr>
+</tbody>
+</table>
+<p>The <strong>naive</strong> double-submit cookie, the same random value in a cookie and a field, is discouraged: an attacker who can write cookies (through a vulnerable sibling sub-domain or plain-HTTP cookie injection) can plant a matching pair (ocs-03).</p>
+<p>Two rules underpin all of them: <strong>never change state on GET</strong>, which Spilcă also stresses because GET needs no token (ch. 9), and <strong>reject simple content types</strong> on JSON endpoints, since a <code>text/plain</code> handler is a common hole (ocs-03).</p>
+<p><img src="/book-digest/cybersecurity-engineered/img/ch16-csrf.svg" alt="Forged request: what each defence checks" loading="lazy" /></p>
+<h3 id="samesite-a-layer-not-a-fix">SameSite: a layer, not a fix</h3>
+<p><code>SameSite</code> tells the browser when to attach a cookie: <code>Strict</code> blocks every cross-site send, including inbound links; <code>Lax</code> allows top-level navigations with safe methods; <code>None</code> requires <code>Secure</code> (ocs-03). It helps, but the cheat sheet lists why it is rarely enough alone:</p>
+<ul>
+<li><code>Lax</code> lets GETs through, so any state-changing GET (finding 1) defeats it.</li>
+<li>&quot;Same-site&quot; includes every sub-domain of the registrable domain, so a takeover of any sub-domain is inside the boundary.</li>
+<li>Browser defaults differ: Chromium defaults to <code>Lax</code>, Firefox and Safari do not, and Lax-by-default may allow cross-site POSTs for about two minutes after a cookie is set.</li>
+<li>It does nothing against <strong>client-side CSRF</strong>, where your own JavaScript builds a request from attacker-controlled input such as <code>location.hash</code>.</li>
+</ul>
+<p>The sheet treats SameSite as sufficient alone only if <strong>all</strong> of these hold: no shared registrable domain with hosts you do not control; no state-changing safe-method endpoint; <code>Strict</code>, or <code>Lax</code> with <code>__Host-</code> and a full GET audit; Origin or Referer checks as well; and users whose browsers do not enforce SameSite are an accepted risk.</p>
+<h3 id="login-csrf">Login CSRF</h3>
+<p>An attacker can also log the victim into the <strong>attacker's</strong> account, so the victim's later actions, such as saving a card, land in an account the attacker controls. The mitigation is a pre-session token on the login form, destroyed at login (ocs-03).</p>
+<h3 id="clickjacking">Clickjacking</h3>
+<p>In <strong>clickjacking</strong> the user does click, but on a page they cannot see. Hoffman describes an invisible framed page placed under a decoy, so the user's clicks pass through to the real site; because the frame carries the victim's session cookies, a click can trigger privileged actions such as making a profile public or starting a transaction (ch. 16; <a href="/book-digest/web-application-security/was-16-client-side-attacks/">Web Application Security 16: Client-Side Attacks</a>). His historical example is the 2008 Adobe Flash exploit by Robert Hansen and Jeremiah Grossman, in which a game-like page overlaid the Flash privacy settings in a zero-opacity frame, so each click granted camera and microphone access.</p>
+<p><img src="/book-digest/cybersecurity-engineered/img/ch16-clickjacking.svg" alt="Clickjacking: a click on a page the user cannot see" loading="lazy" /></p>
+<p>The defence is a <strong>framing policy</strong> set by the target site. ASVS 3.4.6 requires CSP <code>frame-ancestors</code> on every response so framing is off by default, and calls <code>X-Frame-Options</code> obsolete (<a href="/book-digest/owasp-asvs/asvs-03-web-frontend-security/">ASVS 5.0 V3: Web Frontend Security</a>); the OWASP HTTP Headers Cheat Sheet agrees (<a href="/book-digest/owasp-cheat-sheets/ocs-08-http-headers/">OWASP Cheat Sheets 8: HTTP Security Response Headers</a>). Finding 3 has neither.</p>
+<h2 id="the-attack">The attack</h2>
+<p><em>(Illustrative, concept level.)</em></p>
+<ul>
+<li><strong>GET confirm.</strong> An attacker who learns or guesses a pending transfer id puts an image tag pointing at its confirm URL on any page the customer visits. The browser fetches it with the customer's cookies; with <code>SameSite=Lax</code>, a top-level link click works too.</li>
+<li><strong>Form POST.</strong> A page on another site auto-submits a hidden form to <code>POST /payees</code> with a form-encoded body adding the attacker's account as a payee. No preflight, no token, and the cookie goes along if SameSite allows it.</li>
+<li><strong>Clickjacking.</strong> A &quot;claim your prize&quot; page frames the transfer confirmation screen invisibly and positions its button under the visible one.</li>
+</ul>
+<h2 id="the-fix">The fix</h2>
+<p><strong>Turn Spring's CSRF protection back on</strong>, with the token in a custom header for the single-page app, and add Fetch Metadata as a second check (ocs-03). A minimal Fetch Metadata filter, following the cheat sheet's policy <em>(illustrative)</em>:</p>
+<pre class="hl"><code><span class="c1">// FetchMetadataFilter.java</span>
+<span class="kd">public</span><span class="w"> </span><span class="kd">class</span> <span class="nc">FetchMetadataFilter</span><span class="w"> </span><span class="kd">extends</span><span class="w"> </span><span class="n">OncePerRequestFilter</span>
+<span class="p">{</span>
+<span class="w">    </span><span class="kd">private</span><span class="w"> </span><span class="kd">static</span><span class="w"> </span><span class="kd">final</span><span class="w"> </span><span class="n">Set</span><span class="o">&lt;</span><span class="n">String</span><span class="o">&gt;</span><span class="w"> </span><span class="n">SAFE_METHODS</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">Set</span><span class="p">.</span><span class="na">of</span><span class="p">(</span><span class="s">"GET"</span><span class="p">,</span><span class="w"> </span><span class="s">"HEAD"</span><span class="p">,</span><span class="w"> </span><span class="s">"OPTIONS"</span><span class="p">);</span>
+
+<span class="w">    </span><span class="nd">@Override</span>
+<span class="w">    </span><span class="kd">protected</span><span class="w"> </span><span class="kt">void</span><span class="w"> </span><span class="nf">doFilterInternal</span><span class="p">(</span><span class="n">HttpServletRequest</span><span class="w"> </span><span class="n">request</span><span class="p">,</span><span class="w"> </span><span class="n">HttpServletResponse</span><span class="w"> </span><span class="n">response</span><span class="p">,</span><span class="w"> </span><span class="n">FilterChain</span><span class="w"> </span><span class="n">chain</span><span class="p">)</span>
+<span class="w">        </span><span class="kd">throws</span><span class="w"> </span><span class="n">ServletException</span><span class="p">,</span><span class="w"> </span><span class="n">IOException</span>
+<span class="w">    </span><span class="p">{</span>
+<span class="w">        </span><span class="n">String</span><span class="w"> </span><span class="n">site</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">request</span><span class="p">.</span><span class="na">getHeader</span><span class="p">(</span><span class="s">"Sec-Fetch-Site"</span><span class="p">);</span>
+<span class="w">        </span><span class="k">if</span><span class="w"> </span><span class="p">(</span><span class="s">"cross-site"</span><span class="p">.</span><span class="na">equals</span><span class="p">(</span><span class="n">site</span><span class="p">)</span><span class="w"> </span><span class="o">&amp;&amp;</span><span class="w"> </span><span class="o">!</span><span class="n">SAFE_METHODS</span><span class="p">.</span><span class="na">contains</span><span class="p">(</span><span class="n">request</span><span class="p">.</span><span class="na">getMethod</span><span class="p">()))</span>
+<span class="w">        </span><span class="p">{</span>
+<span class="w">            </span><span class="n">response</span><span class="p">.</span><span class="na">sendError</span><span class="p">(</span><span class="n">HttpServletResponse</span><span class="p">.</span><span class="na">SC_FORBIDDEN</span><span class="p">);</span>
+<span class="w">            </span><span class="k">return</span><span class="p">;</span>
+<span class="w">        </span><span class="p">}</span>
+<span class="w">        </span><span class="c1">// header absent: Spring's CSRF token check below still applies (the mandatory fallback)</span>
+<span class="w">        </span><span class="n">chain</span><span class="p">.</span><span class="na">doFilter</span><span class="p">(</span><span class="n">request</span><span class="p">,</span><span class="w"> </span><span class="n">response</span><span class="p">);</span>
+<span class="w">    </span><span class="p">}</span>
+<span class="p">}</span>
+</code></pre>
+<p><code>OncePerRequestFilter</code> guarantees one run per request (ch. 5; <a href="/book-digest/spring-security-in-action/ssia-05-a-web-apps-security-begins-with-filters/">Spring Security in Action 5: A web app's security begins with filters</a>). Register it before <code>CsrfFilter</code>.</p>
+<p><strong>Remove state changes from GET.</strong> The email link opens a page that shows the transfer and asks the customer to confirm with a <code>POST</code>, protected by the token.</p>
+<p><strong>Accept only JSON</strong> on API endpoints, and retire the form-encoded path for <code>POST /payees</code>.</p>
+<p><strong>Keep cookies tight</strong>: <code>__Host-</code> prefix and <code>SameSite=Strict</code> or <code>Lax</code> as defence in depth (chapter 9).</p>
+<p><strong>Set a framing policy</strong> on every response: <code>Content-Security-Policy: frame-ancestors 'none'</code> (or a short allowlist if embedding is genuinely needed), as part of chapter 15's CSP.</p>
+<p><strong>Re-authenticate critical actions.</strong> For adding a payee or large transfers, the cheat sheet recommends re-authentication or a one-time token, and notes that CAPTCHA does not help, since it proves a human is present, not that this user intended the action.</p>
+<p>What the fixes cost:</p>
+<ul>
+<li><strong>Tokens need plumbing</strong> in the single-page app: fetching the token and sending it on every unsafe request. Spilcă notes token-based CSRF fits apps where one server renders the front end; separately built clients such as mobile apps usually use bearer tokens instead (ch. 9).</li>
+<li><strong>Fetch Metadata needs a rollout.</strong> The cheat sheet advises starting in log-only mode, because proxies may strip headers and some browser flows send unexpected values.</li>
+<li><strong>Re-authentication adds friction</strong> to legitimate customers.</li>
+</ul>
+<h2 id="reviewing-for-it">Reviewing for it</h2>
+<ul>
+<li>Is CSRF protection disabled anywhere (<code>csrf.disable()</code>, <code>ignoringRequestMatchers</code>)? What authenticates those endpoints instead?</li>
+<li>Does any GET, HEAD or OPTIONS endpoint change state?</li>
+<li>Do JSON endpoints reject form-encoded, multipart and <code>text/plain</code> bodies?</li>
+<li>Are anti-CSRF tokens unpredictable, bound to the session, and never in URLs or logs?</li>
+<li>Do any client-side scripts build request URLs or methods from <code>location</code>, <code>window.name</code> or <code>postMessage</code> data?</li>
+<li>Is the login form protected against login CSRF?</li>
+<li>Does every rendered response send <code>frame-ancestors</code>?</li>
+</ul>
+<h2 id="try-it">Try it</h2>
+<ol>
+<li>In a local app with CSRF protection on, send a <code>POST</code> without the token and confirm the 403. Then send it with the token in a header.</li>
+<li>Look at the <code>Sec-Fetch-Site</code> header in your browser's network tab for a same-origin request, a link from another site, and a typed URL.</li>
+<li>Try to frame one of your own pages from a page on another local port and check whether <code>frame-ancestors</code> blocks it.</li>
+<li>List every endpoint that accepts <code>GET</code> and decide, for each, whether it changes anything.</li>
+</ol>
+<h2 id="sources">Sources</h2>
+<ul>
+<li>OWASP Cross-Site Request Forgery Prevention Cheat Sheet: mechanism, XSS caveat, synchroniser token, signed double-submit, Fetch Metadata policy and rollout, simple requests and custom headers, client-side CSRF, SameSite limits, login CSRF, user interaction. Digest: <a href="/book-digest/owasp-cheat-sheets/ocs-03-cross-site-request-forgery-prevention/">OWASP Cheat Sheets 3: Cross-Site Request Forgery Prevention</a>. <a href="https://cheatsheetseries.owasp.org/cheatsheets/Cross-Site_Request_Forgery_Prevention_Cheat_Sheet.html" target="_blank" rel="noopener noreferrer">https://cheatsheetseries.owasp.org/cheatsheets/Cross-Site_Request_Forgery_Prevention_Cheat_Sheet.html</a></li>
+<li>Andrew Hoffman, <em>Web Application Security</em>, 2nd ed. (O'Reilly, 2024), chapter 11 &quot;Cross-Site Request Forgery&quot; and chapter 16 &quot;Client-Side Attacks&quot; (clickjacking, the 2008 Flash example). Digests: <a href="/book-digest/web-application-security/was-11-cross-site-request-forgery/">Web Application Security 11: Cross-Site Request Forgery</a>, <a href="/book-digest/web-application-security/was-16-client-side-attacks/">Web Application Security 16: Client-Side Attacks</a>. <a href="https://learning.oreilly.com/library/view/web-application-security/9781098143923/" target="_blank" rel="noopener noreferrer">https://learning.oreilly.com/library/view/web-application-security/9781098143923/</a></li>
+<li>Laurențiu Spilcă, <em>Spring Security in Action</em>, 2nd ed. (Manning, 2024), chapter 9 &quot;Configuring CSRF protection&quot; and chapter 5 (<code>OncePerRequestFilter</code>). Digests: <a href="/book-digest/spring-security-in-action/ssia-09-configuring-csrf-protection/">Spring Security in Action 9: Configuring CSRF protection</a>, <a href="/book-digest/spring-security-in-action/ssia-05-a-web-apps-security-begins-with-filters/">Spring Security in Action 5: A web app's security begins with filters</a>.</li>
+<li>OWASP, <em>ASVS 5.0.0</em>, V3 Web Frontend Security, 3.4.6 <code>frame-ancestors</code>. Digest: <a href="/book-digest/owasp-asvs/asvs-03-web-frontend-security/">ASVS 5.0 V3: Web Frontend Security</a>.</li>
+<li>OWASP HTTP Headers Cheat Sheet, <code>X-Frame-Options</code> and <code>frame-ancestors</code>. Digest: <a href="/book-digest/owasp-cheat-sheets/ocs-08-http-headers/">OWASP Cheat Sheets 8: HTTP Security Response Headers</a>.</li>
+</ul>
+<nav class="pager"><a href="/book-digest/cybersecurity-engineered/ce-15-xss-and-content-security-policy/">&larr; Chapter 15: Cross-Site Scripting and Content Security Policy</a><a href="/book-digest/cybersecurity-engineered/">Contents</a><a href="/book-digest/cybersecurity-engineered/ce-17-ssrf-xxe-and-insecure-deserialisation/">Chapter 17: SSRF, XXE and Insecure Deserialisation &rarr;</a></nav></main>
+<style>
+main img{cursor:zoom-in}
+#zb{position:fixed;inset:0;background:rgba(0,0,0,.92);z-index:9999;display:none;touch-action:none;overflow:hidden}
+#zb img{position:absolute;left:0;top:0;transform-origin:0 0;max-width:none;background:#fff;border-radius:6px;user-select:none;-webkit-user-drag:none;cursor:grab}
+#zx{position:fixed;top:10px;right:12px;z-index:10000;display:none;font:600 15px system-ui;color:#fff;background:rgba(255,255,255,.18);border:0;border-radius:20px;padding:8px 14px}
+</style>
+<div id="zb"></div><button id="zx" aria-label="Close">Close</button>
+<script>
+(function(){
+var zb=document.getElementById('zb'),zx=document.getElementById('zx'),im=null,s=1,x=0,y=0,mn=1,P={},d0=0,s0=1,last=0,moved=false;
+function ap(){im.style.transform='translate('+x+'px,'+y+'px) scale('+s+')';}
+function fit(){var W=zb.clientWidth,H=zb.clientHeight,w=im.naturalWidth||W,h=im.naturalHeight||H;mn=Math.min(W/w,H/h,1);im.style.width=w+'px';im.style.height=h+'px';s=mn;x=(W-w*s)/2;y=(H-h*s)/2;ap();}
+function clamp(){var W=zb.clientWidth,H=zb.clientHeight,w=im.naturalWidth*s,h=im.naturalHeight*s;x=w<=W?(W-w)/2:Math.min(0,Math.max(W-w,x));y=h<=H?(H-h)/2:Math.min(0,Math.max(H-h,y));}
+function zoomAt(cx,cy,ns){ns=Math.max(mn,Math.min(ns,mn*8));x=cx-(cx-x)*ns/s;y=cy-(cy-y)*ns/s;s=ns;clamp();ap();}
+function open(src,alt){im=new Image();im.alt=alt||'';im.draggable=false;zb.innerHTML='';zb.appendChild(im);zb.style.display='block';zx.style.display='block';document.body.style.overflow='hidden';im.onload=fit;im.src=src;if(im.complete&&im.naturalWidth)fit();}
+function close(){zb.style.display='none';zx.style.display='none';zb.innerHTML='';document.body.style.overflow='';P={};}
+document.addEventListener('click',function(e){var t=e.target;if(t.tagName==='IMG'&&t.closest('main')&&zb.style.display!=='block'){e.preventDefault();open(t.currentSrc||t.src,t.alt);}});
+zx.addEventListener('click',close);
+document.addEventListener('keydown',function(e){if(e.key==='Escape')close();});
+zb.addEventListener('wheel',function(e){e.preventDefault();zoomAt(e.clientX,e.clientY,s*(e.deltaY<0?1.15:1/1.15));},{passive:false});
+zb.addEventListener('pointerdown',function(e){zb.setPointerCapture(e.pointerId);P[e.pointerId]={x:e.clientX,y:e.clientY};moved=false;var k=Object.keys(P);if(k.length===2){var a=P[k[0]],b=P[k[1]];d0=Math.hypot(a.x-b.x,a.y-b.y);s0=s;}});
+zb.addEventListener('pointermove',function(e){if(!P[e.pointerId])return;var k=Object.keys(P),o=P[e.pointerId];if(k.length===1){x+=e.clientX-o.x;y+=e.clientY-o.y;if(Math.abs(e.clientX-o.x)+Math.abs(e.clientY-o.y)>2)moved=true;P[e.pointerId]={x:e.clientX,y:e.clientY};clamp();ap();}else if(k.length===2){P[e.pointerId]={x:e.clientX,y:e.clientY};var a=P[k[0]],b=P[k[1]];moved=true;zoomAt((a.x+b.x)/2,(a.y+b.y)/2,s0*Math.hypot(a.x-b.x,a.y-b.y)/d0);}});
+function up(e){if(!P[e.pointerId])return;var wasOne=Object.keys(P).length===1;delete P[e.pointerId];if(wasOne&&!moved){var n=Date.now();if(n-last<300){zoomAt(e.clientX,e.clientY,s>mn*1.5?mn:mn*3);last=0;}else last=n;}}
+zb.addEventListener('pointerup',up);zb.addEventListener('pointercancel',function(e){delete P[e.pointerId];});
+})();
+</script>
+<script>
+(function(){var d=document.documentElement,b=document.getElementById('th');if(!b)return;
+var mq=window.matchMedia?matchMedia('(prefers-color-scheme: dark)'):null;
+function cur(){return d.getAttribute('data-theme')||(mq&&mq.matches?'dark':'light');}
+function lab(){b.textContent=cur()==='dark'?'Light':'Dark';}
+b.addEventListener('click',function(){var n=cur()==='dark'?'light':'dark';d.setAttribute('data-theme',n);try{localStorage.setItem('theme',n);}catch(e){}lab();});
+if(mq&&mq.addEventListener)mq.addEventListener('change',lab);lab();})();
+</script>
+<script>
+(function(){
+var h=document.documentElement;
+if(!/(^|\s)k(\s|$)/.test(h.className))return;
+try{
+var main=document.querySelector('main');if(!main)return;
+var G=32,W=0,PH=0,pg=0,np=1,fs=1.25,KEY='kpg:'+location.pathname,tm=null;
+function ls(k,v){try{if(v===undefined)return localStorage.getItem(k);localStorage.setItem(k,v);}catch(e){}return null;}
+var s0=parseFloat(ls('kfs'));if(s0>0.8&&s0<2.6)fs=s0;
+var kpn=main.querySelector('#kpn'),dP=kpn?kpn.getAttribute('data-prev'):'',dN=kpn?kpn.getAttribute('data-next'):'',lP=kpn?kpn.getAttribute('data-pl'):'',lN=kpn?kpn.getAttribute('data-nl'):'';
+var kp=document.createElement('div');kp.id='kp';
+while(main.firstChild)kp.appendChild(main.firstChild);
+main.appendChild(kp);
+var f=document.createElement('div');f.id='kf';
+// One bar at the top, so the whole screen below it is for reading: the site's own links (Index, Contents) first, then the page controls
+var nav='',tl=document.querySelectorAll('.top a.btn');
+for(var t=0;t<tl.length;t++){if(tl[t].id==='kt'||tl[t].getAttribute('aria-label'))continue;nav+='<a href="'+tl[t].getAttribute('href')+'">'+(tl[t].textContent||'').replace(/^\s*\u2630\s*/,'')+'</a>';}
+f.innerHTML=nav+'<button id="kfm" type="button">A&minus;</button><button id="kfp" type="button">A+</button><button id="kpv" type="button">&lsaquo; Back</button><span id="kn">1 / 1</span><button id="knx" type="button">Next &rsaquo;</button><a href="?kindle=0">Exit</a>';
+main.parentNode.insertBefore(f,main);
+h.className+=' kp';
+var kn=document.getElementById('kn'),bp=document.getElementById('kpv'),bn=document.getElementById('knx');
+function lay(keep){
+  var fr=np>1?pg/(np-1):0;
+  document.body.style.height=window.innerHeight+'px';
+  document.body.style.fontSize=fs+'em';
+  var cs=getComputedStyle(main);
+  W=Math.floor(main.clientWidth-parseFloat(cs.paddingLeft)-parseFloat(cs.paddingRight));
+  PH=Math.floor(main.clientHeight-parseFloat(cs.paddingTop)-parseFloat(cs.paddingBottom));
+  if(W<100||PH<100)return;
+  kp.style.width=W+'px';kp.style.height=PH+'px';
+  kp.style.webkitColumnWidth=W+'px';kp.style.columnWidth=W+'px';
+  kp.style.webkitColumnGap=G+'px';kp.style.columnGap=G+'px';
+  var im=kp.getElementsByTagName('img');
+  for(var i=0;i<im.length;i++)im[i].style.maxHeight=(PH-12)+'px';
+  var r0=kp.getBoundingClientRect().left,le=kp.lastElementChild,rt=le?le.getBoundingClientRect().right-r0:0;
+  var w=Math.max(kp.scrollWidth,rt);
+  np=Math.max(1,Math.ceil((w+G-4)/(W+G)));
+  pg=keep===false?pg:Math.round(fr*(np-1));
+  pg=Math.max(0,Math.min(np-1,pg));
+}
+function show(){
+  var tx='translateX('+(-pg*(W+G))+'px)';
+  kp.style.webkitTransform=tx;kp.style.transform=tx;
+  kn.textContent=(pg+1)+' / '+np;
+  bp.disabled=pg<=0&&!dP;bn.disabled=pg>=np-1&&!dN;
+  bp.innerHTML=(pg<=0&&dP)?'&lsaquo; Previous '+lP:'&lsaquo; Back';
+  bn.innerHTML=(pg>=np-1&&dN)?'Next '+lN+' &rsaquo;':'Next &rsaquo;';
+  main.scrollLeft=0;main.scrollTop=0;window.scrollTo(0,0);
+  ls(KEY,np>1?String(pg/(np-1)):'0');
+}
+function go(n){pg=Math.max(0,Math.min(np-1,n));show();}
+// At the last page Next goes on to the next chapter (or the next book); at the first page Back goes to the end of the previous one
+function leave(href,toEnd){try{var u=document.createElement('a');u.href=href;ls('kpg:'+u.pathname,toEnd?'1':'0');}catch(e){}location.href=href;}
+function nextP(){if(pg<np-1)go(pg+1);else if(dN)leave(dN,false);}
+function prevP(){if(pg>0)go(pg-1);else if(dP)leave(dP,true);}
+function sched(){clearTimeout(tm);tm=setTimeout(function(){lay(true);show();},60);}
+function toId(id){
+  var el=id&&document.getElementById(id);if(!el)return false;
+  var d=el.getBoundingClientRect().left-kp.getBoundingClientRect().left;
+  go(Math.floor((d+2)/(W+G)));return true;
+}
+function closest(n,sel){
+  var m=Element.prototype.matches||Element.prototype.webkitMatchesSelector||Element.prototype.msMatchesSelector;
+  while(n&&n.nodeType===1){if(m.call(n,sel))return n;n=n.parentNode;}
+  return null;
+}
+lay(false);
+var hid=location.hash?decodeURIComponent(location.hash.slice(1)):'';
+if(!(hid&&toId(hid))){
+  var sv=parseFloat(ls(KEY));
+  if(sv>=0&&sv<=1)pg=Math.round(sv*(np-1));
+  show();
+}
+document.addEventListener('click',function(e){
+  var n=e.target,a=closest(n,'a[href^="#"]');
+  if(a&&closest(a,'#kp')){e.preventDefault();toId(decodeURIComponent(a.getAttribute('href').slice(1)));return;}
+  if(closest(n,'a,button,summary,input,#kf,#zb,#zx,.top')||n.tagName==='IMG')return;
+  if(e.clientX/window.innerWidth<0.3)prevP();else nextP();
+});
+bp.addEventListener('click',prevP);
+bn.addEventListener('click',nextP);
+document.getElementById('kfm').addEventListener('click',function(){fs=Math.max(0.9,Math.round((fs-0.1)*10)/10);ls('kfs',String(fs));lay(true);show();});
+document.getElementById('kfp').addEventListener('click',function(){fs=Math.min(2.4,Math.round((fs+0.1)*10)/10);ls('kfs',String(fs));lay(true);show();});
+document.addEventListener('keydown',function(e){
+  var k=e.key;
+  if(k==='ArrowRight'||k==='PageDown'||k===' ')nextP();
+  else if(k==='ArrowLeft'||k==='PageUp')prevP();
+});
+main.addEventListener('scroll',function(){main.scrollLeft=0;main.scrollTop=0;});
+window.addEventListener('resize',sched);window.addEventListener('orientationchange',sched);window.addEventListener('load',sched);
+document.addEventListener('toggle',sched,true);
+kp.addEventListener('load',function(e){if(e.target&&e.target.tagName==='IMG')sched();},true);
+}catch(err){h.className=h.className.replace(/(^|\s)kp(\s|$)/,' ');}
+})();
+</script></body></html>

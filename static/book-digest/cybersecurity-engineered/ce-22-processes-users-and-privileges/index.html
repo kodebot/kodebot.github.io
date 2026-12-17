@@ -1,0 +1,271 @@
+<!doctype html>
+<html lang="en-GB"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex,nofollow,noarchive,nosnippet">
+<meta name="referrer" content="no-referrer">
+<title>Chapter 22: Processes, Users and Privileges: the Linux Security Model</title>
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/book-digest/style.css">
+<script>
+(function(){var d=document.documentElement,q=location.search,m=null;
+try{var th=localStorage.getItem('theme');if(th=='dark'||th=='light')d.setAttribute('data-theme',th);}catch(e){}
+try{if(/[?&]kindle=1/.test(q)){localStorage.setItem('kmode','1');document.cookie='kmode=1;path=/book-digest;max-age=31536000';}
+else if(/[?&]kindle=0/.test(q)){localStorage.setItem('kmode','0');document.cookie='kmode=0;path=/book-digest;max-age=31536000';}}catch(e){}
+try{m=localStorage.getItem('kmode');}catch(e){}
+if(m===null){var c=document.cookie.match(/(?:^|; )kmode=(\d)/);if(c)m=c[1];}
+if(/[?&]kindle=1/.test(q))m='1';else if(/[?&]kindle=0/.test(q))m='0';
+if(m==='1'||(m!=='0'&&/Kindle|Silk|KF[A-Z]{2,}|Kobo/i.test(navigator.userAgent))){d.className+=' k';d.setAttribute('data-theme','light');}})();
+</script></head><body>
+<div class="top"><a class="btn" href="/book-digest/">&#9776; Index</a><a class="btn" href="/book-digest/cybersecurity-engineered/">Contents</a><span class="ttl">Cybersecurity, Engineered (working title, draft)</span><span class="sp"></span><a class="btn" href="/book-digest/cybersecurity-engineered/ce-21-memory-corruption/" aria-label="Previous">&lsaquo; Prev</a><a class="btn" href="/book-digest/cybersecurity-engineered/ce-23-packets-and-protocols/" aria-label="Next">Next &rsaquo;</a><button class="btn" id="th" type="button" title="Switch between light and dark theme">Dark</button><a class="btn" id="kt" href="?kindle=1" title="Page-turning view for e-readers">Kindle</a></div>
+<main>
+<div id="kpn" hidden data-prev="/book-digest/cybersecurity-engineered/ce-21-memory-corruption/" data-pl="chapter" data-next="/book-digest/cybersecurity-engineered/ce-23-packets-and-protocols/" data-nl="chapter"></div><h1 id="chapter-22-processes-users-and-privileges-the-linux-security-model">Chapter 22: Processes, Users and Privileges: the Linux Security Model</h1>
+<blockquote>
+<p><strong>In this chapter</strong></p>
+<ul>
+<li>The one boundary every other control depends on: user mode, kernel mode and the system call.</li>
+<li>Users, groups and permission bits: what they protect, and the case where they protect nothing.</li>
+<li>setuid, capabilities and sudo: three ways to give a process more power, and how each goes wrong.</li>
+<li>Mandatory access control and seccomp: rules the process's owner cannot change.</li>
+</ul>
+</blockquote>
+<h2 id="the-incident">The incident</h2>
+<p><em>(Illustrative.)</em> Not everything on the savings platform runs in Kubernetes. A nightly reporting job runs on a plain EC2 instance that a team set up years ago. A review of it finds:</p>
+<ol>
+<li><strong>The JVM runs as root</strong>, because an early version listened on port 443 and &quot;root made it work&quot;.</li>
+<li><strong>The DocumentDB password</strong> sits in <code>/opt/reports/application.properties</code>, owned by root with mode <code>644</code>, so every account on the machine can read it, including the monitoring agent's.</li>
+<li><strong>A vendor backup agent</strong> installed a setuid-root helper binary in <code>/usr/local/bin</code>.</li>
+<li><strong>The engineers share one login</strong>, <code>ec2-user</code>, which is in the <code>wheel</code> group and can use <code>sudo</code> without a password.</li>
+</ol>
+<p>Nothing has been exploited. The review's question is what a bug in the reporting job, or in the monitoring agent, would be worth to an attacker.</p>
+<h2 id="how-it-works">How it works</h2>
+<h3 id="the-boundary-user-mode-and-kernel-mode">The boundary: user mode and kernel mode</h3>
+<p>OSTEP explains how an operating system keeps control while letting programs run at full speed. The CPU has a restricted <strong>user mode</strong> and a privileged <strong>kernel mode</strong>; a program reaches privileged services, such as opening a file or a socket, only through a <strong>system call</strong>, which traps into a handler the kernel registered at boot. User code asks for a service <strong>by number</strong>, never by kernel address, and the kernel must <strong>validate every argument</strong>, because a bad buffer address could otherwise expose all of memory (<em>Operating Systems: Three Easy Pieces</em>, ch. 6; <a href="/book-digest/ostep/ostep-06-limited-direct-execution/">OSTEP 6: Mechanism: Limited Direct Execution</a>).</p>
+<p>The consequence is the frame for the rest of this chapter. The author's earlier book puts it this way: the kernel is the only thing that can say no, and every other control is a note it reads before answering (<em>Cybersecurity: The Keep</em>, ch. 25). A process that wants to read the password file asks the kernel, and the kernel consults identity, permissions and policy before answering.</p>
+<h3 id="identity-users-groups-and-permission-bits">Identity: users, groups and permission bits</h3>
+<p>A <strong>process</strong> is a running program, captured by its memory, registers and open files (ch. 4; <a href="/book-digest/ostep/ostep-04-the-process/">OSTEP 4: The Abstraction: The Process</a>). Each process carries a <strong>user ID</strong> and groups, inherited from its parent; each file carries an owner, a group and nine permission bits (read, write, execute for owner, group and others) (The Keep, ch. 25). OSTEP gives the original reason for users: if anyone could signal anyone's process, usability and security would suffer, so a user controls only their own processes, and the <strong>superuser</strong> (root) can control every process. The book advises working as a regular user and treading carefully as root (ch. 5; <a href="/book-digest/ostep/ostep-05-process-api/">OSTEP 5: Interlude: Process API</a>).</p>
+<p>These checks are <strong>discretionary</strong>: the file's owner sets them and can change them at will. The Keep's central warning about them is that they defend <strong>users from each other</strong>, and offer nothing once the attacker <strong>is</strong> the user (ch. 25). If an attacker gets code running inside the reporting job, they have the job's user ID, and every file that user can read is theirs. When that user is root, which is finding 1, every file is theirs.</p>
+<p>Finding 2 is a discretionary-permission mistake: mode <code>644</code> gives &quot;others&quot; read access, so the monitoring agent's account reads the database password without any exploit at all.</p>
+<h3 id="more-power-setuid-capabilities-and-sudo">More power: setuid, capabilities and sudo</h3>
+<p>Some programs legitimately need more than their caller has. Three mechanisms provide it (The Keep, ch. 25):</p>
+<table>
+<thead>
+<tr>
+<th>Mechanism</th>
+<th>How it grants power</th>
+<th>How it goes wrong</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><strong>setuid</strong></td>
+<td>the program runs as the file's owner, not the caller (how <code>passwd</code> edits a root-owned file)</td>
+<td>privileged code accepting unprivileged input: a bug becomes an escalation</td>
+</tr>
+<tr>
+<td><strong>Capabilities</strong></td>
+<td>root's power split into separate privileges, so binding port 443 needs only <code>CAP_NET_BIND_SERVICE</code></td>
+<td>broad capabilities are nearly root again</td>
+</tr>
+<tr>
+<td><strong>sudo</strong></td>
+<td>per-command elevation, logged and timed out</td>
+<td><code>NOPASSWD</code> for everything is root on request</td>
+</tr>
+</tbody>
+</table>
+<p>Erickson's exploits in chapter 21 show the setuid risk concretely: his vulnerable programs became root compromises only because they were setuid root (<em>Hacking: The Art of Exploitation</em>, 0x330; <a href="/book-digest/hacking-art-of-exploitation/haoe-0330-experimenting-with-bash/">HAoE 0x330: Experimenting with BASH</a>). Martin and Hausenblas list which capabilities are dangerous: <code>DAC_OVERRIDE</code> and <code>DAC_READ_SEARCH</code> bypass file permissions, <code>SETUID</code> and <code>SETGID</code> lead to root, <code>SYS_ADMIN</code> mounts filesystems, <code>SYS_PTRACE</code> debugs any process, and <code>SYS_MODULE</code> loads kernel modules (<em>Hacking Kubernetes</em>, ch. 2; <a href="/book-digest/hacking-kubernetes/hk-02-pod-level-resources/">Hacking Kubernetes 2: Pod-Level Resources</a>).</p>
+<h3 id="rules-the-owner-cannot-change-mac-and-seccomp">Rules the owner cannot change: MAC and seccomp</h3>
+<p><strong>Mandatory access control</strong> (MAC) applies a policy the process's owner cannot override: this program may read these paths and open these sockets, whoever runs it. <strong>SELinux</strong> and <strong>AppArmor</strong> are the Linux implementations. The Keep's example is that MAC stops a compromised web server reading <code>/etc/shadow</code> even when a permission mistake would have allowed it, because the kernel checks MAC <strong>after</strong> the discretionary bits, so it survives a mistake in them (ch. 25). Martin and Hausenblas report SELinux blocking most container breakouts in their book by confining containers to their own files (hk-02).</p>
+<p><strong>seccomp</strong> works one level lower: it filters which <strong>system calls</strong> a process may make at all. Martin and Hausenblas note that containerd's default seccomp profile has blocked some container-runtime zero-days (hk-02).</p>
+<p><img src="/book-digest/cybersecurity-engineered/img/ch22-open-check.svg" alt="One open() call through every check" loading="lazy" /></p>
+<h3 id="a-short-history">A short history</h3>
+<p>The Keep's checked milestones give the dates: the Unix permission model appeared in the First Edition in 1971, with Dennis Ritchie's setuid patent in 1973, placed in the public domain; Saltzer and Schroeder's 1975 paper set out least privilege and complete mediation; and SELinux, from the NSA, merged into Linux 2.6 in 2003 (The Keep, <code>research/milestones.md</code>).</p>
+<h2 id="the-attack">The attack</h2>
+<p><em>(Illustrative, concept level.)</em></p>
+<ol>
+<li>An attacker finds a deserialisation bug (chapter 17) in a library the reporting job uses, and gets code running inside the JVM.</li>
+<li>The JVM is root, so there is nothing further to escalate: they read every file, including SSH keys and the instance's configuration.</li>
+<li>Had the JVM run as a normal user, they would next look for an escalation: the world-readable database password, the vendor's setuid helper, or the shared account's password-less <code>sudo</code>.</li>
+</ol>
+<p>The same review notes that the monitoring agent, a third-party process, already holds everything step 3 lists, without any bug at all.</p>
+<h2 id="the-fix">The fix</h2>
+<p><strong>Run the job as its own unprivileged user</strong>, and stop needing root for the port: listen on 8443 behind the load balancer, or grant only <code>CAP_NET_BIND_SERVICE</code> if 443 is required (The Keep, ch. 25). A systemd unit can express this <em>(illustrative; systemd directives are not covered in the digests (unverified))</em>:</p>
+<pre class="hl"><code><span class="c1"># reports.service</span>
+<span class="k">[Service]</span>
+<span class="na">User</span><span class="o">=</span><span class="s">reports</span>
+<span class="na">Group</span><span class="o">=</span><span class="s">reports</span>
+<span class="na">ExecStart</span><span class="o">=</span><span class="s">/usr/bin/java -jar /opt/reports/reports.jar</span>
+<span class="na">NoNewPrivileges</span><span class="o">=</span><span class="s">true</span>
+<span class="na">CapabilityBoundingSet</span><span class="o">=</span>
+<span class="na">ProtectSystem</span><span class="o">=</span><span class="s">strict</span>
+<span class="na">ReadWritePaths</span><span class="o">=</span><span class="s">/var/lib/reports</span>
+</code></pre>
+<p><strong>Make the secret readable by the job only</strong>, then move it out of the file entirely (chapter 8: fetch it from a secrets manager at start-up) <em>(illustrative)</em>:</p>
+<pre class="hl"><code><span class="gp">$ </span>sudo<span class="w"> </span>chown<span class="w"> </span>reports:reports<span class="w"> </span>/opt/reports/application.properties
+<span class="gp">$ </span>sudo<span class="w"> </span>chmod<span class="w"> </span><span class="m">600</span><span class="w"> </span>/opt/reports/application.properties
+</code></pre>
+<p><strong>Find and question setuid binaries.</strong> The Keep's check lists them; anything outside the distribution's own set needs a reason <em>(illustrative)</em>:</p>
+<pre class="hl"><code><span class="gp">$ </span>find<span class="w"> </span>/<span class="w"> </span>-xdev<span class="w"> </span>-perm<span class="w"> </span>-4000<span class="w"> </span>-type<span class="w"> </span>f<span class="w"> </span><span class="m">2</span>&gt;/dev/null
+</code></pre>
+<p><strong>Give engineers their own identities</strong> and session access through a logged session service rather than a shared key, such as AWS Systems Manager Session Manager, which The Keep lists for elevation with a record (ch. 25), with <code>sudo</code> restricted to named commands.</p>
+<p><strong>Turn MAC on and keep it enforcing.</strong> The Keep's trap is SELinux left in permissive mode since installation: it logs what it would have blocked and blocks nothing (ch. 25).</p>
+<p><img src="/book-digest/cybersecurity-engineered/img/ch22-blast.svg" alt="What a bug in the job is worth, before and after" loading="lazy" /></p>
+<p>What these fixes cost:</p>
+<ul>
+<li><strong>Least privilege breaks things at first.</strong> The job will fail on some path it silently wrote to as root, and someone has to find each one.</li>
+<li><strong>MAC policies take expertise.</strong> The Keep records the debate: defenders call SELinux the only widely available control that survives an application compromise; detractors point to the hours it costs to write and debug policy (ch. 25).</li>
+<li><strong>Per-person access</strong> needs an identity system and off-boarding discipline.</li>
+</ul>
+<h2 id="reviewing-for-it">Reviewing for it</h2>
+<ul>
+<li>Which user does each service run as? Does any run as root, and why?</li>
+<li>Which files hold secrets, and what are their owners and modes?</li>
+<li>Which setuid binaries exist outside the distribution's defaults?</li>
+<li>Which capabilities does each process hold? Any of the dangerous list?</li>
+<li>Is SELinux or AppArmor enforcing, permissive, or off?</li>
+<li>Is there any shared login, or <code>NOPASSWD</code> for all commands?</li>
+</ul>
+<h2 id="try-it">Try it</h2>
+<ol>
+<li>Run <code>id</code> and <code>ls -l</code> on a few files in a Linux VM and predict, before checking, whether your user can read each.</li>
+<li>Run a process as one user and try to signal it from another (OSTEP ch. 5's rule).</li>
+<li>List setuid binaries with the <code>find</code> command above.</li>
+<li>Run <code>getenforce</code> on an SELinux system, or <code>aa-status</code> on an AppArmor one, and read what is confined (unverified: these commands are not described in the digests).</li>
+</ol>
+<h2 id="sources">Sources</h2>
+<ul>
+<li>Remzi H. Arpaci-Dusseau and Andrea C. Arpaci-Dusseau, <em>Operating Systems: Three Easy Pieces</em>, chapters 4 (the process), 5 (process API, users, signals, root) and 6 (limited direct execution, user and kernel mode, system calls). Digests: <a href="/book-digest/ostep/ostep-04-the-process/">OSTEP 4: The Abstraction: The Process</a>, <a href="/book-digest/ostep/ostep-05-process-api/">OSTEP 5: Interlude: Process API</a>, <a href="/book-digest/ostep/ostep-06-limited-direct-execution/">OSTEP 6: Mechanism: Limited Direct Execution</a>. <a href="https://pages.cs.wisc.edu/~remzi/OSTEP/" target="_blank" rel="noopener noreferrer">https://pages.cs.wisc.edu/~remzi/OSTEP/</a></li>
+<li><em>Cybersecurity: The Keep</em> (the author's earlier book), chapter 25 &quot;Rings, Users and the Kernel&quot;: the kernel as the only thing that says no, discretionary permissions and their limit, setuid, capabilities, sudo, MAC check order, permissive-mode trap, the SELinux debate. <code>~/projects/cybersecurity/book/25-rings-users-and-the-kernel.md</code>; dates from its checked <code>research/milestones.md</code>.</li>
+<li>Andrew Martin and Michael Hausenblas, <em>Hacking Kubernetes</em> (O'Reilly, 2021), chapter 2: dangerous capabilities, seccomp, SELinux and AppArmor. Digest: <a href="/book-digest/hacking-kubernetes/hk-02-pod-level-resources/">Hacking Kubernetes 2: Pod-Level Resources</a>.</li>
+<li>Jon Erickson, <em>Hacking: The Art of Exploitation</em>, 2nd ed. (No Starch Press, 2008), section 0x330: setuid root turning a bug into a root shell. Digest: <a href="/book-digest/hacking-art-of-exploitation/haoe-0330-experimenting-with-bash/">HAoE 0x330: Experimenting with BASH</a>.</li>
+</ul>
+<nav class="pager"><a href="/book-digest/cybersecurity-engineered/ce-21-memory-corruption/">&larr; Chapter 21: Memory Corruption: Stack, Heap, ASLR and Canaries</a><a href="/book-digest/cybersecurity-engineered/">Contents</a><a href="/book-digest/cybersecurity-engineered/ce-23-packets-and-protocols/">Chapter 23: Packets and Protocols, Read with Wireshark &rarr;</a></nav></main>
+<style>
+main img{cursor:zoom-in}
+#zb{position:fixed;inset:0;background:rgba(0,0,0,.92);z-index:9999;display:none;touch-action:none;overflow:hidden}
+#zb img{position:absolute;left:0;top:0;transform-origin:0 0;max-width:none;background:#fff;border-radius:6px;user-select:none;-webkit-user-drag:none;cursor:grab}
+#zx{position:fixed;top:10px;right:12px;z-index:10000;display:none;font:600 15px system-ui;color:#fff;background:rgba(255,255,255,.18);border:0;border-radius:20px;padding:8px 14px}
+</style>
+<div id="zb"></div><button id="zx" aria-label="Close">Close</button>
+<script>
+(function(){
+var zb=document.getElementById('zb'),zx=document.getElementById('zx'),im=null,s=1,x=0,y=0,mn=1,P={},d0=0,s0=1,last=0,moved=false;
+function ap(){im.style.transform='translate('+x+'px,'+y+'px) scale('+s+')';}
+function fit(){var W=zb.clientWidth,H=zb.clientHeight,w=im.naturalWidth||W,h=im.naturalHeight||H;mn=Math.min(W/w,H/h,1);im.style.width=w+'px';im.style.height=h+'px';s=mn;x=(W-w*s)/2;y=(H-h*s)/2;ap();}
+function clamp(){var W=zb.clientWidth,H=zb.clientHeight,w=im.naturalWidth*s,h=im.naturalHeight*s;x=w<=W?(W-w)/2:Math.min(0,Math.max(W-w,x));y=h<=H?(H-h)/2:Math.min(0,Math.max(H-h,y));}
+function zoomAt(cx,cy,ns){ns=Math.max(mn,Math.min(ns,mn*8));x=cx-(cx-x)*ns/s;y=cy-(cy-y)*ns/s;s=ns;clamp();ap();}
+function open(src,alt){im=new Image();im.alt=alt||'';im.draggable=false;zb.innerHTML='';zb.appendChild(im);zb.style.display='block';zx.style.display='block';document.body.style.overflow='hidden';im.onload=fit;im.src=src;if(im.complete&&im.naturalWidth)fit();}
+function close(){zb.style.display='none';zx.style.display='none';zb.innerHTML='';document.body.style.overflow='';P={};}
+document.addEventListener('click',function(e){var t=e.target;if(t.tagName==='IMG'&&t.closest('main')&&zb.style.display!=='block'){e.preventDefault();open(t.currentSrc||t.src,t.alt);}});
+zx.addEventListener('click',close);
+document.addEventListener('keydown',function(e){if(e.key==='Escape')close();});
+zb.addEventListener('wheel',function(e){e.preventDefault();zoomAt(e.clientX,e.clientY,s*(e.deltaY<0?1.15:1/1.15));},{passive:false});
+zb.addEventListener('pointerdown',function(e){zb.setPointerCapture(e.pointerId);P[e.pointerId]={x:e.clientX,y:e.clientY};moved=false;var k=Object.keys(P);if(k.length===2){var a=P[k[0]],b=P[k[1]];d0=Math.hypot(a.x-b.x,a.y-b.y);s0=s;}});
+zb.addEventListener('pointermove',function(e){if(!P[e.pointerId])return;var k=Object.keys(P),o=P[e.pointerId];if(k.length===1){x+=e.clientX-o.x;y+=e.clientY-o.y;if(Math.abs(e.clientX-o.x)+Math.abs(e.clientY-o.y)>2)moved=true;P[e.pointerId]={x:e.clientX,y:e.clientY};clamp();ap();}else if(k.length===2){P[e.pointerId]={x:e.clientX,y:e.clientY};var a=P[k[0]],b=P[k[1]];moved=true;zoomAt((a.x+b.x)/2,(a.y+b.y)/2,s0*Math.hypot(a.x-b.x,a.y-b.y)/d0);}});
+function up(e){if(!P[e.pointerId])return;var wasOne=Object.keys(P).length===1;delete P[e.pointerId];if(wasOne&&!moved){var n=Date.now();if(n-last<300){zoomAt(e.clientX,e.clientY,s>mn*1.5?mn:mn*3);last=0;}else last=n;}}
+zb.addEventListener('pointerup',up);zb.addEventListener('pointercancel',function(e){delete P[e.pointerId];});
+})();
+</script>
+<script>
+(function(){var d=document.documentElement,b=document.getElementById('th');if(!b)return;
+var mq=window.matchMedia?matchMedia('(prefers-color-scheme: dark)'):null;
+function cur(){return d.getAttribute('data-theme')||(mq&&mq.matches?'dark':'light');}
+function lab(){b.textContent=cur()==='dark'?'Light':'Dark';}
+b.addEventListener('click',function(){var n=cur()==='dark'?'light':'dark';d.setAttribute('data-theme',n);try{localStorage.setItem('theme',n);}catch(e){}lab();});
+if(mq&&mq.addEventListener)mq.addEventListener('change',lab);lab();})();
+</script>
+<script>
+(function(){
+var h=document.documentElement;
+if(!/(^|\s)k(\s|$)/.test(h.className))return;
+try{
+var main=document.querySelector('main');if(!main)return;
+var G=32,W=0,PH=0,pg=0,np=1,fs=1.25,KEY='kpg:'+location.pathname,tm=null;
+function ls(k,v){try{if(v===undefined)return localStorage.getItem(k);localStorage.setItem(k,v);}catch(e){}return null;}
+var s0=parseFloat(ls('kfs'));if(s0>0.8&&s0<2.6)fs=s0;
+var kpn=main.querySelector('#kpn'),dP=kpn?kpn.getAttribute('data-prev'):'',dN=kpn?kpn.getAttribute('data-next'):'',lP=kpn?kpn.getAttribute('data-pl'):'',lN=kpn?kpn.getAttribute('data-nl'):'';
+var kp=document.createElement('div');kp.id='kp';
+while(main.firstChild)kp.appendChild(main.firstChild);
+main.appendChild(kp);
+var f=document.createElement('div');f.id='kf';
+// One bar at the top, so the whole screen below it is for reading: the site's own links (Index, Contents) first, then the page controls
+var nav='',tl=document.querySelectorAll('.top a.btn');
+for(var t=0;t<tl.length;t++){if(tl[t].id==='kt'||tl[t].getAttribute('aria-label'))continue;nav+='<a href="'+tl[t].getAttribute('href')+'">'+(tl[t].textContent||'').replace(/^\s*\u2630\s*/,'')+'</a>';}
+f.innerHTML=nav+'<button id="kfm" type="button">A&minus;</button><button id="kfp" type="button">A+</button><button id="kpv" type="button">&lsaquo; Back</button><span id="kn">1 / 1</span><button id="knx" type="button">Next &rsaquo;</button><a href="?kindle=0">Exit</a>';
+main.parentNode.insertBefore(f,main);
+h.className+=' kp';
+var kn=document.getElementById('kn'),bp=document.getElementById('kpv'),bn=document.getElementById('knx');
+function lay(keep){
+  var fr=np>1?pg/(np-1):0;
+  document.body.style.height=window.innerHeight+'px';
+  document.body.style.fontSize=fs+'em';
+  var cs=getComputedStyle(main);
+  W=Math.floor(main.clientWidth-parseFloat(cs.paddingLeft)-parseFloat(cs.paddingRight));
+  PH=Math.floor(main.clientHeight-parseFloat(cs.paddingTop)-parseFloat(cs.paddingBottom));
+  if(W<100||PH<100)return;
+  kp.style.width=W+'px';kp.style.height=PH+'px';
+  kp.style.webkitColumnWidth=W+'px';kp.style.columnWidth=W+'px';
+  kp.style.webkitColumnGap=G+'px';kp.style.columnGap=G+'px';
+  var im=kp.getElementsByTagName('img');
+  for(var i=0;i<im.length;i++)im[i].style.maxHeight=(PH-12)+'px';
+  var r0=kp.getBoundingClientRect().left,le=kp.lastElementChild,rt=le?le.getBoundingClientRect().right-r0:0;
+  var w=Math.max(kp.scrollWidth,rt);
+  np=Math.max(1,Math.ceil((w+G-4)/(W+G)));
+  pg=keep===false?pg:Math.round(fr*(np-1));
+  pg=Math.max(0,Math.min(np-1,pg));
+}
+function show(){
+  var tx='translateX('+(-pg*(W+G))+'px)';
+  kp.style.webkitTransform=tx;kp.style.transform=tx;
+  kn.textContent=(pg+1)+' / '+np;
+  bp.disabled=pg<=0&&!dP;bn.disabled=pg>=np-1&&!dN;
+  bp.innerHTML=(pg<=0&&dP)?'&lsaquo; Previous '+lP:'&lsaquo; Back';
+  bn.innerHTML=(pg>=np-1&&dN)?'Next '+lN+' &rsaquo;':'Next &rsaquo;';
+  main.scrollLeft=0;main.scrollTop=0;window.scrollTo(0,0);
+  ls(KEY,np>1?String(pg/(np-1)):'0');
+}
+function go(n){pg=Math.max(0,Math.min(np-1,n));show();}
+// At the last page Next goes on to the next chapter (or the next book); at the first page Back goes to the end of the previous one
+function leave(href,toEnd){try{var u=document.createElement('a');u.href=href;ls('kpg:'+u.pathname,toEnd?'1':'0');}catch(e){}location.href=href;}
+function nextP(){if(pg<np-1)go(pg+1);else if(dN)leave(dN,false);}
+function prevP(){if(pg>0)go(pg-1);else if(dP)leave(dP,true);}
+function sched(){clearTimeout(tm);tm=setTimeout(function(){lay(true);show();},60);}
+function toId(id){
+  var el=id&&document.getElementById(id);if(!el)return false;
+  var d=el.getBoundingClientRect().left-kp.getBoundingClientRect().left;
+  go(Math.floor((d+2)/(W+G)));return true;
+}
+function closest(n,sel){
+  var m=Element.prototype.matches||Element.prototype.webkitMatchesSelector||Element.prototype.msMatchesSelector;
+  while(n&&n.nodeType===1){if(m.call(n,sel))return n;n=n.parentNode;}
+  return null;
+}
+lay(false);
+var hid=location.hash?decodeURIComponent(location.hash.slice(1)):'';
+if(!(hid&&toId(hid))){
+  var sv=parseFloat(ls(KEY));
+  if(sv>=0&&sv<=1)pg=Math.round(sv*(np-1));
+  show();
+}
+document.addEventListener('click',function(e){
+  var n=e.target,a=closest(n,'a[href^="#"]');
+  if(a&&closest(a,'#kp')){e.preventDefault();toId(decodeURIComponent(a.getAttribute('href').slice(1)));return;}
+  if(closest(n,'a,button,summary,input,#kf,#zb,#zx,.top')||n.tagName==='IMG')return;
+  if(e.clientX/window.innerWidth<0.3)prevP();else nextP();
+});
+bp.addEventListener('click',prevP);
+bn.addEventListener('click',nextP);
+document.getElementById('kfm').addEventListener('click',function(){fs=Math.max(0.9,Math.round((fs-0.1)*10)/10);ls('kfs',String(fs));lay(true);show();});
+document.getElementById('kfp').addEventListener('click',function(){fs=Math.min(2.4,Math.round((fs+0.1)*10)/10);ls('kfs',String(fs));lay(true);show();});
+document.addEventListener('keydown',function(e){
+  var k=e.key;
+  if(k==='ArrowRight'||k==='PageDown'||k===' ')nextP();
+  else if(k==='ArrowLeft'||k==='PageUp')prevP();
+});
+main.addEventListener('scroll',function(){main.scrollLeft=0;main.scrollTop=0;});
+window.addEventListener('resize',sched);window.addEventListener('orientationchange',sched);window.addEventListener('load',sched);
+document.addEventListener('toggle',sched,true);
+kp.addEventListener('load',function(e){if(e.target&&e.target.tagName==='IMG')sched();},true);
+}catch(err){h.className=h.className.replace(/(^|\s)kp(\s|$)/,' ');}
+})();
+</script></body></html>

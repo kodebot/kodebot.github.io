@@ -1,0 +1,512 @@
+<!doctype html>
+<html lang="en-GB"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex,nofollow,noarchive,nosnippet">
+<meta name="referrer" content="no-referrer">
+<title>Hacking Kubernetes 8: Policy</title>
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/book-digest/style.css">
+<script>
+(function(){var d=document.documentElement,q=location.search,m=null;
+try{var th=localStorage.getItem('theme');if(th=='dark'||th=='light')d.setAttribute('data-theme',th);}catch(e){}
+try{if(/[?&]kindle=1/.test(q)){localStorage.setItem('kmode','1');document.cookie='kmode=1;path=/book-digest;max-age=31536000';}
+else if(/[?&]kindle=0/.test(q)){localStorage.setItem('kmode','0');document.cookie='kmode=0;path=/book-digest;max-age=31536000';}}catch(e){}
+try{m=localStorage.getItem('kmode');}catch(e){}
+if(m===null){var c=document.cookie.match(/(?:^|; )kmode=(\d)/);if(c)m=c[1];}
+if(/[?&]kindle=1/.test(q))m='1';else if(/[?&]kindle=0/.test(q))m='0';
+if(m==='1'||(m!=='0'&&/Kindle|Silk|KF[A-Z]{2,}|Kobo/i.test(navigator.userAgent))){d.className+=' k';d.setAttribute('data-theme','light');}})();
+</script></head><body>
+<div class="top"><a class="btn" href="/book-digest/">&#9776; Index</a><a class="btn" href="/book-digest/hacking-kubernetes/">Contents</a><span class="ttl">Hacking Kubernetes</span><span class="sp"></span><a class="btn" href="/book-digest/hacking-kubernetes/hk-07-hard-multitenancy/" aria-label="Previous">&lsaquo; Prev</a><a class="btn" href="/book-digest/hacking-kubernetes/hk-09-intrusion-detection/" aria-label="Next">Next &rsaquo;</a><button class="btn" id="th" type="button" title="Switch between light and dark theme">Dark</button><a class="btn" id="kt" href="?kindle=1" title="Page-turning view for e-readers">Kindle</a></div>
+<main>
+<div id="kpn" hidden data-prev="/book-digest/hacking-kubernetes/hk-07-hard-multitenancy/" data-pl="chapter" data-next="/book-digest/hacking-kubernetes/hk-09-intrusion-detection/" data-nl="chapter"></div><h1 id="hacking-kubernetes-8-policy">Hacking Kubernetes 8: Policy</h1>
+<p>Source: Andrew Martin and Michael Hausenblas, <em>Hacking Kubernetes</em> (O'Reilly, 2021), chapter 8. Previous: <a href="/book-digest/hacking-kubernetes/hk-07-hard-multitenancy/">Hacking Kubernetes 7: Hard Multitenancy</a>. Next: <a href="/book-digest/hacking-kubernetes/hk-09-intrusion-detection/">Hacking Kubernetes 9: Intrusion Detection</a>.</p>
+<div class="callout c-abstract"><div class="callout-title">Takeaways</div><div class="callout-body">
+<ul>
+<li>Policies define allowed behaviour (pod security, storage, network, images) and must be <strong>synchronised and enforced</strong> across clusters and cloud, which raises the question of <strong>identity</strong>.</li>
+<li>Little is on by default: add <strong>LimitRanges</strong>, <strong>ResourceQuotas</strong>, <strong>NetworkPolicy</strong>, pod security (PSP, replaced by <strong>Pod Security Standards</strong>), <strong>auditing</strong> and admission control.</li>
+<li>Requests pass <strong>authentication</strong> (401 on failure), <strong>authorisation</strong> (403, usually RBAC), then <strong>admission</strong>.</li>
+<li>Kubernetes has no human user objects; workloads have <strong>service accounts</strong>, and <strong>SPIFFE/SPIRE</strong> gives cryptographically strong identity.</li>
+<li>Generate least-privilege RBAC from audit logs (<strong>audit2rbac</strong>), visualise it, and use <strong>OPA/Gatekeeper</strong> or <strong>Kyverno</strong> for generic policy.</li>
+</ul>
+</div></div>
+<h2 id="types-of-policies">Types of policies</h2>
+<ul>
+<li><strong>Technical</strong>: runtime or network policies; well understood.</li>
+<li><strong>Organisational</strong>: e.g. &quot;developers deploy only to test and dev&quot;; hard to agree.</li>
+<li><strong>Regulatory</strong>: depend on the industry, e.g. PCI DSS requires encrypting cardholder data over open public networks.</li>
+<li>This chapter covers explicitly stated policies; chapter 10 covers people, the weakest link.</li>
+</ul>
+<h2 id="defaults">Defaults</h2>
+<ul>
+<li>Little policy is on by default, and misconfiguration is a common attack vector
+<ul>
+<li>Reuse and extend open source policy rather than writing your own, and test it with tools like <strong>conftest</strong></li>
+<li>Brad Geesaman stresses the danger of running without admission control.</li>
+</ul>
+</li>
+</ul>
+<h3 id="network-traffic">Network traffic</h3>
+<ul>
+<li><strong>NetworkPolicy</strong> plus an enforcing CNI plug-in (see <a href="/book-digest/hacking-kubernetes/hk-05-networking/">Hacking Kubernetes 5: Networking</a>).</li>
+</ul>
+<h3 id="limiting-resource-allocations">Limiting resource allocations</h3>
+<ul>
+<li>Containers are unlimited by default. <strong>LimitRanges</strong> (since 1.10) cap container and pod resources per namespace, enforced at admission (so not on running pods):</li>
+</ul>
+<pre class="hl"><code><span class="c1"># dev-mem-limits.yaml</span>
+<span class="nt">apiVersion</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">v1</span>
+<span class="nt">kind</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">LimitRange</span>
+<span class="nt">metadata</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">dev-mem-limits</span>
+<span class="nt">spec</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">limits</span><span class="p">:</span>
+<span class="w">    </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">type</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">Container</span>
+<span class="w">      </span><span class="nt">max</span><span class="p">:</span>
+<span class="w">        </span><span class="nt">memory</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">2Gi</span>
+</code></pre>
+<ul>
+<li>Apply with <code>kubectl -n dev apply -f dev-mem-limits.yaml</code>; a container asking for more is refused with 403 Forbidden.</li>
+</ul>
+<h3 id="resource-quotas">Resource quotas</h3>
+<ul>
+<li><strong>ResourceQuotas</strong>
+<ul>
+<li>stop one team taking more than its share of CPU and RAM in a shared cluster</li>
+<li>OpenShift projects enforce them out of the box. Since v1.20 you can also cap process IDs per pod on a node.</li>
+</ul>
+</li>
+</ul>
+<h3 id="runtime-policies">Runtime policies</h3>
+<ul>
+<li><strong>PodSecurityPolicy</strong> authorised pod creation and updates in detail, e.g. default seccomp and AppArmor profiles set by annotations (<code>runtime/default</code>).</li>
+<li>PSP was being deprecated as the book was written
+<ul>
+<li>the Kubernetes deprecation guide says it was removed in v1.25. Replacements are <strong>Pod Security Standards</strong> upstream, or generic engines (the OPA Constraints Framework, Kyverno).</li>
+</ul>
+</li>
+</ul>
+<h2 id="threat-model">Threat model</h2>
+<ul>
+<li>Policy-related CVEs from 2016 to 2019 (plus one from 2020):
+<ul>
+<li>CVE-2016-5392: users who knew other project names could read their data via the watch cache;</li>
+<li>CVE-2018-5256: CoreOS Tectonic exposed an unauthenticated API server proxy at <code>/api/kubernetes/</code>;</li>
+<li>CVE-2019-3818: kube-rbac-proxy ignored TLS settings, allowing weak ciphers and TLS 1.0;</li>
+<li>CVE-2019-11245: some kubelets ran containers as UID 0 on restart when <code>runAsUser</code> was not explicit;</li>
+<li>CVE-2019-11247: namespaced roles could reach cluster-scoped custom resources;</li>
+<li>CVE-2020-8554: person-in-the-middle via Service external IPs; unpatched, so the <strong>DenyServiceExternalIPs</strong> admission controller was added.</li>
+</ul>
+</li>
+</ul>
+<h2 id="common-expectations">Common expectations</h2>
+<h3 id="breakglass-scenario">Breakglass scenario</h3>
+<ul>
+<li><strong>Breakglass</strong>
+<ul>
+<li>bypasses normal access control in an emergency (a disaster or an attack): highly privileged, often time-boxed, owners notified and use audited. Kubernetes has none built in</li>
+<li>GKE's Binary Authorization breakglass is an example.</li>
+</ul>
+</li>
+</ul>
+<h3 id="auditing">Auditing</h3>
+<ul>
+<li>Each API request generates an <strong>audit event</strong>, filtered by a policy and written to a log file or webhook
+<ul>
+<li>Levels run from <strong>None</strong> to <strong>RequestResponse</strong> (metadata plus request and response bodies):</li>
+</ul>
+</li>
+</ul>
+<pre class="hl"><code><span class="nt">apiVersion</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">audit.k8s.io/v1</span>
+<span class="nt">kind</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">Policy</span>
+<span class="nt">rules</span><span class="p">:</span>
+<span class="w">  </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">level</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">Request</span>
+<span class="w">    </span><span class="nt">resources</span><span class="p">:</span>
+<span class="w">      </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">group</span><span class="p">:</span><span class="w"> </span><span class="s">""</span>
+<span class="w">        </span><span class="nt">resources</span><span class="p">:</span><span class="w"> </span><span class="p p-Indicator">[</span><span class="s">"configmaps"</span><span class="p p-Indicator">]</span>
+</code></pre>
+<ul>
+<li>Vendors (Sysdig, Datadog, Splunk/Outcold) build on it. Enable auditing and balance verbosity against retention.</li>
+</ul>
+<h2 id="authentication-and-authorisation">Authentication and authorisation</h2>
+<p><img src="/book-digest/hacking-kubernetes/img/hk-08-access.svg" alt="Access" loading="lazy" /></p>
+<ul>
+<li><strong>Authentication</strong>
+<ul>
+<li>verifies the identity (client certs, passwords, JWTs)</li>
+<li>failure gives <strong>401</strong>. <strong>Authorisation</strong> checks the identity, path, resource and verb against modules</li>
+<li>any module allowing it passes, otherwise <strong>403</strong>. RBAC is the common module.</li>
+</ul>
+</li>
+</ul>
+<h3 id="human-users">Human users</h3>
+<ul>
+<li>Kubernetes has no human user resources; only workloads have service accounts. Organisations map users to directories (LDAP, Azure Directory) with SSO.</li>
+<li>Build options: <strong>Dex</strong> (OIDC/OAuth 2.0), <strong>Teleport</strong> (SAML), <strong>Keycloak</strong> (SSO through to policy enforcement), or the cloud provider's integration.</li>
+</ul>
+<h3 id="workload-identity">Workload identity</h3>
+<ul>
+<li>A <strong>service account</strong> is namespaced and named <code>system:serviceaccount:NAMESPACE:NAME</code>. Three controllers automate it:
+<ul>
+<li><strong>ServiceAccount admission controller</strong> (API server): rejects pods naming a missing SA, defaults to <code>default</code>, mounts the token at <code>/var/run/secrets/kubernetes.io/serviceaccount</code>;</li>
+<li><strong>TokenController</strong> (controller manager): creates and deletes JWT tokens (RFC 7519);</li>
+<li><strong>ServiceAccount controller</strong> (controller manager): ensures each namespace has <code>default</code>.</li>
+</ul>
+</li>
+<li>The token Secret (type <code>kubernetes.io/service-account-token</code>) holds <code>ca.crt</code>, <code>namespace</code> and <code>token</code>
+<ul>
+<li>the pod sees them as symlinked files. SAs combine with projected volumes and cloud features such as EKS IAM roles for service accounts.</li>
+</ul>
+</li>
+<li>SAs are not cryptographically strong identities. <strong>SPIFFE</strong> gives each workload a <strong>SPIFFE ID</strong> (<code>spiffe://trust-domain/workload-identifier</code>) and an <strong>SVID</strong> (X.509 certificate or JWT) signed by the trust domain's authority
+<ul>
+<li><strong>SPIRE</strong> implements node and workload attestation.</li>
+</ul>
+</li>
+</ul>
+<h2 id="role-based-access-control">Role-based access control</h2>
+<h3 id="rbac-recap">RBAC recap</h3>
+<ul>
+<li>Terms:
+<ul>
+<li><strong>identity</strong>: a human user or service account;</li>
+<li><strong>resource</strong>: what access is to (namespace, deployment);</li>
+<li><strong>role</strong>: conditions for actions on resources;</li>
+<li><strong>role binding</strong>: attaches a role to an identity.</li>
+</ul>
+</li>
+<li><strong>Verbs</strong>
+<ul>
+<li>are read-only (<code>get</code>, <code>list</code>) or read-write (<code>create</code>, <code>update</code>, <code>patch</code>, <code>delete</code>, <code>deletecollection</code>). Roles and RoleBindings are namespaced</li>
+<li>ClusterRoles and ClusterRoleBindings are cluster-wide.</li>
+</ul>
+</li>
+<li><strong>Escalation prevention</strong>: you can create or update a role only if you already hold all its permissions. Review default roles (such as <code>edit</code>) before writing your own.</li>
+</ul>
+<h3 id="a-simple-rbac-example">A simple RBAC example</h3>
+<p><img src="/book-digest/hacking-kubernetes/img/hk-08-rbac.svg" alt="RBAC" loading="lazy" /></p>
+<ul>
+<li>Let developer <code>joey</code> view deployments in namespace <code>yolo</code>:</li>
+</ul>
+<pre class="hl"><code><span class="gp">$ </span>kubectl<span class="w"> </span>create<span class="w"> </span>clusterrole<span class="w"> </span>view-deploys<span class="w"> </span>--verb<span class="o">=</span>get<span class="w"> </span>--verb<span class="o">=</span>list<span class="w"> </span>--resource<span class="o">=</span>deployments
+<span class="gp">$ </span>kubectl<span class="w"> </span>create<span class="w"> </span>rolebinding<span class="w"> </span>assign-perm-view-deploys<span class="w"> </span>--clusterrole<span class="o">=</span>view-deploys<span class="w"> </span>--user<span class="o">=</span>joey<span class="w"> </span>--namespace<span class="o">=</span>yolo
+</code></pre>
+<ul>
+<li>The book's binding command uses <code>--role=view-deploys</code> and its YAML says <code>kind: Role</code>
+<ul>
+<li>since <code>view-deploys</code> is a ClusterRole, the binding needs <code>--clusterrole</code> and <code>kind: ClusterRole</code> (per the Kubernetes RBAC docs). Real clusters have hundreds of roles, bindings and CRDs, so tooling is needed.</li>
+</ul>
+</li>
+</ul>
+<h3 id="authoring-rbac">Authoring RBAC</h3>
+<ul>
+<li><strong>audit2rbac</strong>
+<ul>
+<li>generates least-privilege roles from audit logs</li>
+<li>On EKS: stream API server audit logs from CloudWatch with <code>awslogs</code> into <code>audit-log.json</code>, run the commands as the target user (or <code>--as</code> to impersonate), then:</li>
+</ul>
+</li>
+</ul>
+<pre class="hl"><code><span class="gp">$ </span>audit2rbac<span class="w"> </span>--user<span class="w"> </span>kubernetes-admin<span class="w"> </span>--filename<span class="w"> </span>audit-log.json<span class="w"> </span>&gt;<span class="w"> </span>list-all.yaml
+<span class="go">Opening audit source...</span>
+<span class="go">Loading events....</span>
+<span class="go">Evaluating API calls...</span>
+<span class="go">Generating roles...</span>
+<span class="go">Complete!</span>
+</code></pre>
+<ul>
+<li>The output is a ClusterRole and ClusterRoleBinding covering exactly those calls (e.g. <code>get</code>, <code>list</code>, <code>watch</code> on pods, replicationcontrollers and services for <code>kubectl get all -A</code>)
+<ul>
+<li>GKE (<code>gcloud logging read</code>) and AKS offer equivalent logs; the krew plug-in <strong>who-can</strong> gives similar information</li>
+<li>Automation resists the temptation to grant everything.</li>
+</ul>
+</li>
+</ul>
+<h3 id="analysing-and-visualising-rbac">Analysing and visualising RBAC</h3>
+<ul>
+<li>RBAC forms a forest of DAGs: subjects, roles, bindings, actions. The authors maintain <strong>rbac.dev</strong> listing tools.</li>
+<li><strong>krane</strong>: static analysis with risks and mitigations.</li>
+<li><strong>rbac-view</strong> (krew plug-in): a web UI at localhost:8800 to query roles.</li>
+<li><strong>rback</strong> (co-developed by one author): pipes <code>kubectl get sa,roles,rolebindings,clusterroles,clusterrolebindings -A -o json</code> into a dot graph.</li>
+</ul>
+<h3 id="rbac-related-attacks">RBAC-related attacks</h3>
+<ul>
+<li>Few RBAC CVEs exist; the patterns are:
+<ul>
+<li><strong>too-loose permissions</strong>: granting edit when list and describe suffice;</li>
+<li><strong>blurry demarcation</strong>: unclear shared responsibility (who patches app dependencies?) and unreviewed liberal defaults;</li>
+<li><strong>Helm 2's Tiller</strong>: an overprivileged component causing confused deputy problems; check for leftover Helm 2.</li>
+</ul>
+</li>
+</ul>
+<h2 id="generic-policy-engines">Generic policy engines</h2>
+<h3 id="open-policy-agent">Open Policy Agent</h3>
+<p><img src="/book-digest/hacking-kubernetes/img/hk-08-opa.svg" alt="OPA" loading="lazy" /></p>
+<ul>
+<li><strong>OPA</strong>
+<ul>
+<li>(graduated CNCF) takes input JSON plus a <strong>Rego</strong> policy and returns a deterministic decision, not just yes/no</li>
+<li>In Kubernetes it registers as a <strong>dynamic admission</strong> webhook called before objects are persisted to etcd, receiving an <strong>AdmissionReview</strong>.</li>
+</ul>
+</li>
+<li>Example rule: every resource needs a <code>costcenter</code> label starting <code>cccode-</code>:</li>
+</ul>
+<pre class="hl"><code><span class="k">package</span><span class="w"> </span><span class="n">prod</span><span class="p">.</span><span class="n">k8s</span><span class="p">.</span><span class="n">acme</span><span class="p">.</span><span class="n">org</span>
+
+<span class="n">deny</span><span class="p">[</span><span class="n">msg</span><span class="p">]</span><span class="w"> </span><span class="p">{</span>
+<span class="w">    </span><span class="k">not</span><span class="w"> </span><span class="nb">input</span><span class="p">.</span><span class="n">request</span><span class="p">.</span><span class="n">object</span><span class="p">.</span><span class="n">metadata</span><span class="p">.</span><span class="n">labels</span><span class="p">.</span><span class="n">costcenter</span>
+<span class="w">    </span><span class="n">msg</span><span class="w"> </span><span class="o">:=</span><span class="w"> </span><span class="s2">"Every resource must have a costcenter label"</span>
+<span class="p">}</span>
+
+<span class="n">deny</span><span class="p">[</span><span class="n">msg</span><span class="p">]</span><span class="w"> </span><span class="p">{</span>
+<span class="w">    </span><span class="n">value</span><span class="w"> </span><span class="o">:=</span><span class="w"> </span><span class="nb">input</span><span class="p">.</span><span class="n">request</span><span class="p">.</span><span class="n">object</span><span class="p">.</span><span class="n">metadata</span><span class="p">.</span><span class="n">labels</span><span class="p">.</span><span class="n">costcenter</span>
+<span class="w">    </span><span class="k">not</span><span class="w"> </span><span class="n">startswith</span><span class="p">(</span><span class="n">value</span><span class="p">,</span><span class="w"> </span><span class="s2">"cccode-"</span><span class="p">)</span>
+<span class="w">    </span><span class="n">msg</span><span class="w"> </span><span class="o">:=</span><span class="w"> </span><span class="n">sprintf</span><span class="p">(</span><span class="s2">"Costcenter code must start with `cccode-`; found `%v`"</span><span class="p">,</span><span class="w"> </span><span class="p">[</span><span class="n">value</span><span class="p">])</span>
+<span class="p">}</span>
+</code></pre>
+<ul>
+<li>A pod without labels yields <code>{&quot;deny&quot;: [&quot;Every resource must have a costcenter label&quot;]}</code>; adding <code>&quot;costcenter&quot;: &quot;cccode-HQ&quot;</code> fixes it. Test policies before deploying; the authors liken Rego to XSLT.</li>
+<li>Evaluate locally:</li>
+</ul>
+<pre class="hl"><code><span class="gp">$ </span>opa<span class="w"> </span><span class="nb">eval</span><span class="w"> </span>--input<span class="w"> </span>input.json<span class="w"> </span>--data<span class="w"> </span>cc-policy.rego<span class="w"> </span>--package<span class="w"> </span>prod.k8s.acme.org<span class="w"> </span>--format<span class="w"> </span>pretty<span class="w"> </span><span class="s1">'deny'</span>
+<span class="go">[</span>
+<span class="go">  "Every resource must have a costcenter label"</span>
+<span class="go">]</span>
+</code></pre>
+<ul>
+<li>Editor plug-ins exist (VS Code to vim). Styra DAS manages OPA across fleets. Rego can be type-checked against JSON Schema.</li>
+</ul>
+<h3 id="gatekeeper">Gatekeeper</h3>
+<ul>
+<li>Separates concerns: a <strong>ConstraintTemplate</strong> holds the Rego and defines a CRD (<code>K8sCostcenterLabels</code>); a <strong>Constraint</strong> custom resource applies it, here to Namespaces:</li>
+</ul>
+<pre class="hl"><code><span class="c1"># req_cc.yaml</span>
+<span class="nt">apiVersion</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">constraints.gatekeeper.sh/v1beta1</span>
+<span class="nt">kind</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">K8sCostcenterLabels</span>
+<span class="nt">metadata</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">ns-must-have-cc</span>
+<span class="nt">spec</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">match</span><span class="p">:</span>
+<span class="w">    </span><span class="nt">kinds</span><span class="p">:</span>
+<span class="w">      </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">apiGroups</span><span class="p">:</span><span class="w"> </span><span class="p p-Indicator">[</span><span class="s">""</span><span class="p p-Indicator">]</span>
+<span class="w">        </span><span class="nt">kinds</span><span class="p">:</span><span class="w"> </span><span class="p p-Indicator">[</span><span class="s">"Namespace"</span><span class="p p-Indicator">]</span>
+</code></pre>
+<ul>
+<li>Creating an unlabelled namespace is then denied with &quot;Every resource must have a costcenter label&quot;. In Rego, <code>not</code> turns an undefined key into true, and each rule adds its own message.</li>
+</ul>
+<h3 id="kyverno">Kyverno</h3>
+<ul>
+<li>CNCF project started by Nirmata; a dynamic admission controller with validating and mutating webhooks, using YAML patterns instead of Rego:</li>
+</ul>
+<pre class="hl"><code><span class="nt">apiVersion</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">kyverno.io/v1</span>
+<span class="nt">kind</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">ClusterPolicy</span>
+<span class="nt">metadata</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">costcenterlabels</span>
+<span class="nt">spec</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">validationFailureAction</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">enforce</span>
+<span class="w">  </span><span class="nt">rules</span><span class="p">:</span>
+<span class="w">    </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">check-for-labels</span>
+<span class="w">      </span><span class="nt">match</span><span class="p">:</span>
+<span class="w">        </span><span class="nt">resources</span><span class="p">:</span>
+<span class="w">          </span><span class="nt">kinds</span><span class="p">:</span>
+<span class="w">            </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">Namespace</span>
+<span class="w">      </span><span class="nt">validate</span><span class="p">:</span>
+<span class="w">        </span><span class="nt">message</span><span class="p">:</span><span class="w"> </span><span class="s">"label</span><span class="nv"> </span><span class="s">'app.kubernetes.io/name'</span><span class="nv"> </span><span class="s">is</span><span class="nv"> </span><span class="s">required"</span>
+<span class="w">        </span><span class="nt">pattern</span><span class="p">:</span>
+<span class="w">          </span><span class="nt">metadata</span><span class="p">:</span>
+<span class="w">            </span><span class="nt">labels</span><span class="p">:</span>
+<span class="w">              </span><span class="nt">app.kubernetes.io/name</span><span class="p">:</span><span class="w"> </span><span class="s">"?cccode-*"</span>
+</code></pre>
+<ul>
+<li>The book presents this as the costcenter example, though it checks the <code>app.kubernetes.io/name</code> label.</li>
+</ul>
+<p><img src="/book-digest/hacking-kubernetes/img/hk-08-engines.svg" alt="Engines" loading="lazy" /></p>
+<ul>
+<li>The book says both OPA/Gatekeeper and Kyverno <strong>fail open</strong>:
+<ul>
+<li>if the webhook is down, changes pass unvalidated, to avoid DoSing the control plane</li>
+<li>Both offer audit and scan modes to catch what slipped through (Chip Zoller compares them in detail).</li>
+</ul>
+</li>
+</ul>
+<h3 id="other-policy-offerings">Other policy offerings</h3>
+<ul>
+<li><strong>Oso</strong>: authorisation library with the Polar language.</li>
+<li><strong>Cilium and Calico policy</strong>: extend NetworkPolicy.</li>
+<li><strong>AWS IAM</strong>: identity, resource and organisation policies; security groups for pods on EKS.</li>
+<li><strong>Google IAM</strong>: rich policy model.</li>
+<li><strong>Azure Policy</strong> plus Azure RBAC.</li>
+<li><strong>CrossGuard</strong> (Pulumi): policy as code across clouds.</li>
+</ul>
+<h2 id="summary-points">Summary points</h2>
+<ul>
+<li>Map teams to groups and roles carefully; roles with transitive access to other service accounts can escalate privilege.</li>
+<li>Threat model credential compromise, use 2FA for humans, and automate policy testing and validation.</li>
+<li>Tools abound; the hard part is choosing one that will still be maintained.</li>
+</ul>
+<details class="callout c-note"><summary>Terms to carry forward</summary><div class="callout-body">
+<ul>
+<li><strong>LimitRange / ResourceQuota</strong>: per-container caps / per-namespace totals.</li>
+<li><strong>Breakglass</strong>: audited emergency bypass.</li>
+<li><strong>Audit policy levels</strong>: None, Metadata, Request, RequestResponse.</li>
+<li><strong>RBAC</strong>: identities bound to roles of verbs on resources.</li>
+<li><strong>AdmissionReview</strong>: the object an admission webhook receives.</li>
+<li><strong>Fail open</strong>: allow when the policy engine is unreachable.</li>
+</ul>
+</div></details>
+<h2 id="q-a">Q&amp;A</h2>
+<h2 id="source">Source</h2>
+<ul>
+<li>Andrew Martin and Michael Hausenblas, <em>Hacking Kubernetes</em> (O'Reilly Media, 2021), chapter 8: <a href="https://learning.oreilly.com/library/view/hacking-kubernetes/9781492081722/ch08.html" target="_blank" rel="noopener noreferrer">https://learning.oreilly.com/library/view/hacking-kubernetes/9781492081722/ch08.html</a></li>
+<li>Kubernetes RBAC: <a href="https://kubernetes.io/docs/reference/access-authn-authz/rbac/" target="_blank" rel="noopener noreferrer">https://kubernetes.io/docs/reference/access-authn-authz/rbac/</a></li>
+<li>Kubernetes auditing: <a href="https://kubernetes.io/docs/tasks/debug/debug-cluster/audit/" target="_blank" rel="noopener noreferrer">https://kubernetes.io/docs/tasks/debug/debug-cluster/audit/</a></li>
+<li>Pod Security Standards: <a href="https://kubernetes.io/docs/concepts/security/pod-security-standards/" target="_blank" rel="noopener noreferrer">https://kubernetes.io/docs/concepts/security/pod-security-standards/</a></li>
+<li>Kubernetes deprecated API migration guide: <a href="https://kubernetes.io/docs/reference/using-api/deprecation-guide/" target="_blank" rel="noopener noreferrer">https://kubernetes.io/docs/reference/using-api/deprecation-guide/</a></li>
+<li>RFC 7519 (JWT): <a href="https://www.rfc-editor.org/rfc/rfc7519" target="_blank" rel="noopener noreferrer">https://www.rfc-editor.org/rfc/rfc7519</a></li>
+<li>NVD, CVE-2020-8554: <a href="https://nvd.nist.gov/vuln/detail/CVE-2020-8554" target="_blank" rel="noopener noreferrer">https://nvd.nist.gov/vuln/detail/CVE-2020-8554</a></li>
+<li>Open Policy Agent: <a href="https://www.openpolicyagent.org/" target="_blank" rel="noopener noreferrer">https://www.openpolicyagent.org/</a></li>
+<li>Gatekeeper: <a href="https://open-policy-agent.github.io/gatekeeper/" target="_blank" rel="noopener noreferrer">https://open-policy-agent.github.io/gatekeeper/</a></li>
+<li>Kyverno: <a href="https://kyverno.io/" target="_blank" rel="noopener noreferrer">https://kyverno.io/</a></li>
+<li>audit2rbac: <a href="https://github.com/liggitt/audit2rbac" target="_blank" rel="noopener noreferrer">https://github.com/liggitt/audit2rbac</a></li>
+<li>rbac.dev: <a href="https://rbac.dev/" target="_blank" rel="noopener noreferrer">https://rbac.dev/</a></li>
+<li>krane: <a href="https://github.com/appvia/krane" target="_blank" rel="noopener noreferrer">https://github.com/appvia/krane</a></li>
+<li>rback: <a href="https://github.com/team-soteria/rback" target="_blank" rel="noopener noreferrer">https://github.com/team-soteria/rback</a></li>
+<li>Dex: <a href="https://dexidp.io/" target="_blank" rel="noopener noreferrer">https://dexidp.io/</a></li>
+<li>Keycloak: <a href="https://www.keycloak.org/" target="_blank" rel="noopener noreferrer">https://www.keycloak.org/</a></li>
+<li>Other references (Brad Geesaman's tweet, vendor audit guides, Chip Zoller's comparison, Rawkode Live) are linked in the book; URLs not captured.</li>
+</ul>
+<h2 id="related">Related</h2>
+<ul>
+<li><a href="/book-digest/hacking-kubernetes/hk-07-hard-multitenancy/">Hacking Kubernetes 7: Hard Multitenancy</a></li>
+<li><a href="/book-digest/hacking-kubernetes/hk-09-intrusion-detection/">Hacking Kubernetes 9: Intrusion Detection</a></li>
+<li><a href="/book-digest/aws-security-pillar/awsp-03-permissions-management/">AWS Security Pillar 3: Permissions Management</a></li>
+</ul>
+<nav class="pager"><a href="/book-digest/hacking-kubernetes/hk-07-hard-multitenancy/">&larr; Hacking Kubernetes 7: Hard Multitenancy</a><a href="/book-digest/hacking-kubernetes/">Contents</a><a href="/book-digest/hacking-kubernetes/hk-09-intrusion-detection/">Hacking Kubernetes 9: Intrusion Detection &rarr;</a></nav></main>
+<style>
+main img{cursor:zoom-in}
+#zb{position:fixed;inset:0;background:rgba(0,0,0,.92);z-index:9999;display:none;touch-action:none;overflow:hidden}
+#zb img{position:absolute;left:0;top:0;transform-origin:0 0;max-width:none;background:#fff;border-radius:6px;user-select:none;-webkit-user-drag:none;cursor:grab}
+#zx{position:fixed;top:10px;right:12px;z-index:10000;display:none;font:600 15px system-ui;color:#fff;background:rgba(255,255,255,.18);border:0;border-radius:20px;padding:8px 14px}
+</style>
+<div id="zb"></div><button id="zx" aria-label="Close">Close</button>
+<script>
+(function(){
+var zb=document.getElementById('zb'),zx=document.getElementById('zx'),im=null,s=1,x=0,y=0,mn=1,P={},d0=0,s0=1,last=0,moved=false;
+function ap(){im.style.transform='translate('+x+'px,'+y+'px) scale('+s+')';}
+function fit(){var W=zb.clientWidth,H=zb.clientHeight,w=im.naturalWidth||W,h=im.naturalHeight||H;mn=Math.min(W/w,H/h,1);im.style.width=w+'px';im.style.height=h+'px';s=mn;x=(W-w*s)/2;y=(H-h*s)/2;ap();}
+function clamp(){var W=zb.clientWidth,H=zb.clientHeight,w=im.naturalWidth*s,h=im.naturalHeight*s;x=w<=W?(W-w)/2:Math.min(0,Math.max(W-w,x));y=h<=H?(H-h)/2:Math.min(0,Math.max(H-h,y));}
+function zoomAt(cx,cy,ns){ns=Math.max(mn,Math.min(ns,mn*8));x=cx-(cx-x)*ns/s;y=cy-(cy-y)*ns/s;s=ns;clamp();ap();}
+function open(src,alt){im=new Image();im.alt=alt||'';im.draggable=false;zb.innerHTML='';zb.appendChild(im);zb.style.display='block';zx.style.display='block';document.body.style.overflow='hidden';im.onload=fit;im.src=src;if(im.complete&&im.naturalWidth)fit();}
+function close(){zb.style.display='none';zx.style.display='none';zb.innerHTML='';document.body.style.overflow='';P={};}
+document.addEventListener('click',function(e){var t=e.target;if(t.tagName==='IMG'&&t.closest('main')&&zb.style.display!=='block'){e.preventDefault();open(t.currentSrc||t.src,t.alt);}});
+zx.addEventListener('click',close);
+document.addEventListener('keydown',function(e){if(e.key==='Escape')close();});
+zb.addEventListener('wheel',function(e){e.preventDefault();zoomAt(e.clientX,e.clientY,s*(e.deltaY<0?1.15:1/1.15));},{passive:false});
+zb.addEventListener('pointerdown',function(e){zb.setPointerCapture(e.pointerId);P[e.pointerId]={x:e.clientX,y:e.clientY};moved=false;var k=Object.keys(P);if(k.length===2){var a=P[k[0]],b=P[k[1]];d0=Math.hypot(a.x-b.x,a.y-b.y);s0=s;}});
+zb.addEventListener('pointermove',function(e){if(!P[e.pointerId])return;var k=Object.keys(P),o=P[e.pointerId];if(k.length===1){x+=e.clientX-o.x;y+=e.clientY-o.y;if(Math.abs(e.clientX-o.x)+Math.abs(e.clientY-o.y)>2)moved=true;P[e.pointerId]={x:e.clientX,y:e.clientY};clamp();ap();}else if(k.length===2){P[e.pointerId]={x:e.clientX,y:e.clientY};var a=P[k[0]],b=P[k[1]];moved=true;zoomAt((a.x+b.x)/2,(a.y+b.y)/2,s0*Math.hypot(a.x-b.x,a.y-b.y)/d0);}});
+function up(e){if(!P[e.pointerId])return;var wasOne=Object.keys(P).length===1;delete P[e.pointerId];if(wasOne&&!moved){var n=Date.now();if(n-last<300){zoomAt(e.clientX,e.clientY,s>mn*1.5?mn:mn*3);last=0;}else last=n;}}
+zb.addEventListener('pointerup',up);zb.addEventListener('pointercancel',function(e){delete P[e.pointerId];});
+})();
+</script>
+<script>
+(function(){var d=document.documentElement,b=document.getElementById('th');if(!b)return;
+var mq=window.matchMedia?matchMedia('(prefers-color-scheme: dark)'):null;
+function cur(){return d.getAttribute('data-theme')||(mq&&mq.matches?'dark':'light');}
+function lab(){b.textContent=cur()==='dark'?'Light':'Dark';}
+b.addEventListener('click',function(){var n=cur()==='dark'?'light':'dark';d.setAttribute('data-theme',n);try{localStorage.setItem('theme',n);}catch(e){}lab();});
+if(mq&&mq.addEventListener)mq.addEventListener('change',lab);lab();})();
+</script>
+<script>
+(function(){
+var h=document.documentElement;
+if(!/(^|\s)k(\s|$)/.test(h.className))return;
+try{
+var main=document.querySelector('main');if(!main)return;
+var G=32,W=0,PH=0,pg=0,np=1,fs=1.25,KEY='kpg:'+location.pathname,tm=null;
+function ls(k,v){try{if(v===undefined)return localStorage.getItem(k);localStorage.setItem(k,v);}catch(e){}return null;}
+var s0=parseFloat(ls('kfs'));if(s0>0.8&&s0<2.6)fs=s0;
+var kpn=main.querySelector('#kpn'),dP=kpn?kpn.getAttribute('data-prev'):'',dN=kpn?kpn.getAttribute('data-next'):'',lP=kpn?kpn.getAttribute('data-pl'):'',lN=kpn?kpn.getAttribute('data-nl'):'';
+var kp=document.createElement('div');kp.id='kp';
+while(main.firstChild)kp.appendChild(main.firstChild);
+main.appendChild(kp);
+var f=document.createElement('div');f.id='kf';
+// One bar at the top, so the whole screen below it is for reading: the site's own links (Index, Contents) first, then the page controls
+var nav='',tl=document.querySelectorAll('.top a.btn');
+for(var t=0;t<tl.length;t++){if(tl[t].id==='kt'||tl[t].getAttribute('aria-label'))continue;nav+='<a href="'+tl[t].getAttribute('href')+'">'+(tl[t].textContent||'').replace(/^\s*\u2630\s*/,'')+'</a>';}
+f.innerHTML=nav+'<button id="kfm" type="button">A&minus;</button><button id="kfp" type="button">A+</button><button id="kpv" type="button">&lsaquo; Back</button><span id="kn">1 / 1</span><button id="knx" type="button">Next &rsaquo;</button><a href="?kindle=0">Exit</a>';
+main.parentNode.insertBefore(f,main);
+h.className+=' kp';
+var kn=document.getElementById('kn'),bp=document.getElementById('kpv'),bn=document.getElementById('knx');
+function lay(keep){
+  var fr=np>1?pg/(np-1):0;
+  document.body.style.height=window.innerHeight+'px';
+  document.body.style.fontSize=fs+'em';
+  var cs=getComputedStyle(main);
+  W=Math.floor(main.clientWidth-parseFloat(cs.paddingLeft)-parseFloat(cs.paddingRight));
+  PH=Math.floor(main.clientHeight-parseFloat(cs.paddingTop)-parseFloat(cs.paddingBottom));
+  if(W<100||PH<100)return;
+  kp.style.width=W+'px';kp.style.height=PH+'px';
+  kp.style.webkitColumnWidth=W+'px';kp.style.columnWidth=W+'px';
+  kp.style.webkitColumnGap=G+'px';kp.style.columnGap=G+'px';
+  var im=kp.getElementsByTagName('img');
+  for(var i=0;i<im.length;i++)im[i].style.maxHeight=(PH-12)+'px';
+  var r0=kp.getBoundingClientRect().left,le=kp.lastElementChild,rt=le?le.getBoundingClientRect().right-r0:0;
+  var w=Math.max(kp.scrollWidth,rt);
+  np=Math.max(1,Math.ceil((w+G-4)/(W+G)));
+  pg=keep===false?pg:Math.round(fr*(np-1));
+  pg=Math.max(0,Math.min(np-1,pg));
+}
+function show(){
+  var tx='translateX('+(-pg*(W+G))+'px)';
+  kp.style.webkitTransform=tx;kp.style.transform=tx;
+  kn.textContent=(pg+1)+' / '+np;
+  bp.disabled=pg<=0&&!dP;bn.disabled=pg>=np-1&&!dN;
+  bp.innerHTML=(pg<=0&&dP)?'&lsaquo; Previous '+lP:'&lsaquo; Back';
+  bn.innerHTML=(pg>=np-1&&dN)?'Next '+lN+' &rsaquo;':'Next &rsaquo;';
+  main.scrollLeft=0;main.scrollTop=0;window.scrollTo(0,0);
+  ls(KEY,np>1?String(pg/(np-1)):'0');
+}
+function go(n){pg=Math.max(0,Math.min(np-1,n));show();}
+// At the last page Next goes on to the next chapter (or the next book); at the first page Back goes to the end of the previous one
+function leave(href,toEnd){try{var u=document.createElement('a');u.href=href;ls('kpg:'+u.pathname,toEnd?'1':'0');}catch(e){}location.href=href;}
+function nextP(){if(pg<np-1)go(pg+1);else if(dN)leave(dN,false);}
+function prevP(){if(pg>0)go(pg-1);else if(dP)leave(dP,true);}
+function sched(){clearTimeout(tm);tm=setTimeout(function(){lay(true);show();},60);}
+function toId(id){
+  var el=id&&document.getElementById(id);if(!el)return false;
+  var d=el.getBoundingClientRect().left-kp.getBoundingClientRect().left;
+  go(Math.floor((d+2)/(W+G)));return true;
+}
+function closest(n,sel){
+  var m=Element.prototype.matches||Element.prototype.webkitMatchesSelector||Element.prototype.msMatchesSelector;
+  while(n&&n.nodeType===1){if(m.call(n,sel))return n;n=n.parentNode;}
+  return null;
+}
+lay(false);
+var hid=location.hash?decodeURIComponent(location.hash.slice(1)):'';
+if(!(hid&&toId(hid))){
+  var sv=parseFloat(ls(KEY));
+  if(sv>=0&&sv<=1)pg=Math.round(sv*(np-1));
+  show();
+}
+document.addEventListener('click',function(e){
+  var n=e.target,a=closest(n,'a[href^="#"]');
+  if(a&&closest(a,'#kp')){e.preventDefault();toId(decodeURIComponent(a.getAttribute('href').slice(1)));return;}
+  if(closest(n,'a,button,summary,input,#kf,#zb,#zx,.top')||n.tagName==='IMG')return;
+  if(e.clientX/window.innerWidth<0.3)prevP();else nextP();
+});
+bp.addEventListener('click',prevP);
+bn.addEventListener('click',nextP);
+document.getElementById('kfm').addEventListener('click',function(){fs=Math.max(0.9,Math.round((fs-0.1)*10)/10);ls('kfs',String(fs));lay(true);show();});
+document.getElementById('kfp').addEventListener('click',function(){fs=Math.min(2.4,Math.round((fs+0.1)*10)/10);ls('kfs',String(fs));lay(true);show();});
+document.addEventListener('keydown',function(e){
+  var k=e.key;
+  if(k==='ArrowRight'||k==='PageDown'||k===' ')nextP();
+  else if(k==='ArrowLeft'||k==='PageUp')prevP();
+});
+main.addEventListener('scroll',function(){main.scrollLeft=0;main.scrollTop=0;});
+window.addEventListener('resize',sched);window.addEventListener('orientationchange',sched);window.addEventListener('load',sched);
+document.addEventListener('toggle',sched,true);
+kp.addEventListener('load',function(e){if(e.target&&e.target.tagName==='IMG')sched();},true);
+}catch(err){h.className=h.className.replace(/(^|\s)kp(\s|$)/,' ');}
+})();
+</script></body></html>

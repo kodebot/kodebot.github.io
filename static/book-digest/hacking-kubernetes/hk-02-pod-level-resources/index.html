@@ -1,0 +1,621 @@
+<!doctype html>
+<html lang="en-GB"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex,nofollow,noarchive,nosnippet">
+<meta name="referrer" content="no-referrer">
+<title>Hacking Kubernetes 2: Pod-Level Resources</title>
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/book-digest/style.css">
+<script>
+(function(){var d=document.documentElement,q=location.search,m=null;
+try{var th=localStorage.getItem('theme');if(th=='dark'||th=='light')d.setAttribute('data-theme',th);}catch(e){}
+try{if(/[?&]kindle=1/.test(q)){localStorage.setItem('kmode','1');document.cookie='kmode=1;path=/book-digest;max-age=31536000';}
+else if(/[?&]kindle=0/.test(q)){localStorage.setItem('kmode','0');document.cookie='kmode=0;path=/book-digest;max-age=31536000';}}catch(e){}
+try{m=localStorage.getItem('kmode');}catch(e){}
+if(m===null){var c=document.cookie.match(/(?:^|; )kmode=(\d)/);if(c)m=c[1];}
+if(/[?&]kindle=1/.test(q))m='1';else if(/[?&]kindle=0/.test(q))m='0';
+if(m==='1'||(m!=='0'&&/Kindle|Silk|KF[A-Z]{2,}|Kobo/i.test(navigator.userAgent))){d.className+=' k';d.setAttribute('data-theme','light');}})();
+</script></head><body>
+<div class="top"><a class="btn" href="/book-digest/">&#9776; Index</a><a class="btn" href="/book-digest/hacking-kubernetes/">Contents</a><span class="ttl">Hacking Kubernetes</span><span class="sp"></span><a class="btn" href="/book-digest/hacking-kubernetes/hk-01-introduction/" aria-label="Previous">&lsaquo; Prev</a><a class="btn" href="/book-digest/hacking-kubernetes/hk-03-container-runtime-isolation/" aria-label="Next">Next &rsaquo;</a><button class="btn" id="th" type="button" title="Switch between light and dark theme">Dark</button><a class="btn" id="kt" href="?kindle=1" title="Page-turning view for e-readers">Kindle</a></div>
+<main>
+<div id="kpn" hidden data-prev="/book-digest/hacking-kubernetes/hk-01-introduction/" data-pl="chapter" data-next="/book-digest/hacking-kubernetes/hk-03-container-runtime-isolation/" data-nl="chapter"></div><h1 id="hacking-kubernetes-2-pod-level-resources">Hacking Kubernetes 2: Pod-Level Resources</h1>
+<p>Source: Andrew Martin and Michael Hausenblas, <em>Hacking Kubernetes</em> (O'Reilly, 2021), chapter 2. Previous: <a href="/book-digest/hacking-kubernetes/hk-01-introduction/">Hacking Kubernetes 1: Introduction</a>. Next: <a href="/book-digest/hacking-kubernetes/hk-03-container-runtime-isolation/">Hacking Kubernetes 3: Container Runtime Isolation</a>.</p>
+<div class="callout c-abstract"><div class="callout-title">Takeaways</div><div class="callout-body">
+<ul>
+<li>The <strong>pod</strong> is the atomic unit of deployment and a <strong>trust boundary</strong>: its containers share network and IPC namespaces, identity and often volumes.</li>
+<li>Attacks usually start with <strong>remote code execution</strong> in a network-facing container; preventing RCE (AppSec, patching, image scanning) is the first goal.</li>
+<li>A <strong>container</strong> is a userspace fiction: namespaces, cgroups, capabilities and LSMs around a process. <strong>Container breakout</strong> happens far more through <strong>misconfiguration</strong> than kernel exploits.</li>
+<li>Every field of the pod spec can leak or weaken: annotations, labels, env vars, image tags, probes, limits, DNS, service accounts, volumes.</li>
+<li>The <strong>securityContext</strong> is the strongest defence: non-root, high UID, drop all capabilities, no privilege escalation, read-only root, seccomp and LSM profiles, no host namespaces; never <code>privileged</code>.</li>
+</ul>
+</div></div>
+<h2 id="defaults-and-threat-model">Defaults and threat model</h2>
+<ul>
+<li>Kubernetes has not historically been hardened out of the box. Most defaults follow least privilege; the risk sits where users supply configuration (pod YAML, cluster policy, images).</li>
+</ul>
+<p><img src="/book-digest/hacking-kubernetes/img/hk-02-pod.svg" alt="Pod" loading="lazy" /></p>
+<p><img src="/book-digest/hacking-kubernetes/img/hk-02-threats.svg" alt="Threats" loading="lazy" /></p>
+<ul>
+<li>Threats scoped to a pod:
+<ul>
+<li><strong>attacker on the network</strong>: public sensitive endpoints such as the API server;</li>
+<li><strong>foothold</strong>: a compromised application via RCE or supply chain;</li>
+<li><strong>persistence</strong>: stolen credentials or footholds that survive pod, node or container restarts;</li>
+<li><strong>malicious code</strong>: exploits to pivot or escalate, endpoint enumeration;</li>
+<li><strong>sensitive data</strong>: Secrets from the API server, attached storage, reachable datastores;</li>
+<li><strong>denial of service</strong>: rarely worth an attacker's time; <strong>denial of wallet</strong> and cryptolocking are common variants.</li>
+</ul>
+</li>
+</ul>
+<h2 id="anatomy-of-the-attack">Anatomy of the attack</h2>
+<ul>
+<li>Hashjack first enumerated BCTL's DNS subdomains and S3 buckets, found nothing, then registered on the website and used a scanner such as <strong>OWASP ZAP</strong> to fuzz APIs and look for leaked server banners and versions.</li>
+<li>Any system should withstand such indiscriminate attacks:
+<ul>
+<li>&quot;minimum viable security&quot; means current software and hardened configuration. The book says Kubernetes supports the last three minor releases, released every four months, giving a year of patches</li>
+<li>older versions are unsupported.</li>
+</ul>
+</li>
+<li>Casual attackers instead scan wide IP ranges (such as cloud provider ranges) for published CVEs: noisy approaches.</li>
+</ul>
+<h3 id="remote-code-execution">Remote code execution</h3>
+<ul>
+<li><strong>RCE</strong>: a vulnerability that lets external code run, giving the attacker a session in the container that handled the request, and possibly deeper if input travels further.</li>
+<li>Prevent it with strong AppSec: tooling in IDE and CI/CD, security requirements as acceptance criteria.</li>
+<li>Example: Apache Struts CVE-2017-5638 contributed to the Equifax breach. In containers, fix by rebuilding in CI with the patched library and redeploying.</li>
+<li>The authors note a Bash reverse shell abuses Bash's virtual <code>/dev/tcp/</code> filesystem, which <code>sh</code> lacks: a reason to <strong>remove Bash from images</strong>.</li>
+</ul>
+<h3 id="network-attack-surface">Network attack surface</h3>
+<ul>
+<li>Network interfaces and public-facing pods are the largest attack surface (chapter 5)
+<ul>
+<li>Scanners probe for RCE and input-handling errors, so scan containers for OS and application CVEs and patch first.</li>
+</ul>
+</li>
+<li>An RCE is a foothold with the pod's network position and permissions
+<ul>
+<li>tune controls to workload sensitivity. In the story, BCTL runs a vulnerable Struts version, so Hashjack is now inside a pod.</li>
+</ul>
+</li>
+</ul>
+<h2 id="kubernetes-workloads-apps-in-a-pod">Kubernetes workloads: apps in a pod</h2>
+<ul>
+<li>Every container runs in a pod; a workload resource (Deployment, DaemonSet, StatefulSet) replicates identical pods.</li>
+<li><strong>Sidecars</strong>
+<ul>
+<li>(monitoring, network, security) often have elevated privilege, attractive to attackers</li>
+<li><strong>Init containers</strong> run first, in order, and can change namespaces, e.g</li>
+<li>Istio's init container sets iptables so traffic flows through the sidecar.</li>
+</ul>
+</li>
+<li>Treat the whole pod as one trust boundary when threat modelling. Kubernetes is <strong>eventually consistent</strong>: do not rely on API calls completing in order.</li>
+</ul>
+<h3 id="what-s-a-pod">What's a pod?</h3>
+<ul>
+<li>The smallest deployable unit; all its containers run on one node, share one IP, can mount storage, and are wrapped in namespaces by the runtime (containerd, CRI-O).</li>
+<li>The <strong>kubelet</strong> manages the pod lifecycle on each node and keeps workloads running even if the API server is unreachable.</li>
+<li><strong>Capabilities</strong> split root's powers into switches (file permissions, kernel modules, raw devices, BPF). Excess capabilities can lead to breakout.</li>
+<li>Scan images for CVEs before running them; &quot;official&quot; images are more likely patched, and public registries host malicious images.</li>
+<li>The <strong>CNI</strong> connects pods; encryption is the CNI plug-in's, the application's or a service mesh's job. Unencrypted traffic can be sniffed by a compromised pod or node.</li>
+<li>Storage arrives through the <strong>CSI</strong> (PersistentVolumeClaim, StorageClass). Storage driver CVEs exist (CVE-2018-11235 gitrepo volume, CVE-2017-1002101 subpath); see chapter 6.</li>
+<li>The <strong>API server</strong> is the only client of <strong>etcd</strong>
+<ul>
+<li>compromising either roots the cluster, since a pod injected into etcd gets scheduled. Large clusters should run etcd on separate infrastructure for its Raft consensus I/O.</li>
+</ul>
+</li>
+<li>The only answer to constant CVEs is CI able to redeploy promptly.</li>
+</ul>
+<h2 id="understanding-containers">Understanding containers</h2>
+<ul>
+<li>A container is a process given the illusion of its own kernel, network and userspace
+<ul>
+<li>Christian Brauner and Stéphane Graber call containers a userspace fiction: no single API, just namespaces, cgroups, capabilities and LSMs bundled around a process started from an unpacked image (a TAR of the root filesystem) via pivot root.</li>
+</ul>
+</li>
+<li>Container security has two parts: <strong>image contents</strong> and <strong>runtime configuration</strong>. Kubesec rates a pod on how many security primitives it uses safely.</li>
+<li>The hidden <strong>pause container</strong> holds the pod's network namespace open so a crash-looping container keeps its IP
+<ul>
+<li>it is invisible to the API, visible to the runtime. CRI-O pins namespaces instead.</li>
+</ul>
+</li>
+</ul>
+<h3 id="sharing-network-and-storage">Sharing network and storage</h3>
+<ul>
+<li>Shared network namespace: an attacker in one container can reach sockets of the others, including on <code>127.0.0.1</code>.</li>
+<li>Root filesystems are per container; volumes are shared only if mounted.</li>
+<li>User namespaces are generally not enabled because they cut across the whole kernel and have historically been entry points for kernel attacks.</li>
+<li>Breakout paths if misconfigured: <code>/dev</code> (host devices), <code>/proc</code> (process information), <code>/sys</code> (functions like launching containers).</li>
+</ul>
+<h2 id="what-s-the-worst-that-could-happen">What's the worst that could happen?</h2>
+<ul>
+<li>Use threat matrices to model worst cases. The authors extend Microsoft's Kubernetes threat matrix with community additions (Alcide, Brad Geesaman, Ian Coldwater).</li>
+</ul>
+<table>
+<thead>
+<tr>
+<th>Tactic</th>
+<th>Examples from the enhanced matrix</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Initial access</td>
+<td>cloud credentials, compromised registry images, application vulnerability, exfiltrated kubeconfig, compromised user endpoint, API server CVE, compromised host</td>
+</tr>
+<tr>
+<td>Execution</td>
+<td>exec into container, shell or implant inside container, new malicious container, application RCE, SSH server in container, lifecycle hooks, rewritten liveness probes</td>
+</tr>
+<tr>
+<td>Persistence</td>
+<td>backdoored image, writable host path, CronJob, static pods, injected sidecars via mutating webhook, rewritten hooks, shadow admission control or API server, K3d botnet</td>
+</tr>
+<tr>
+<td>Privilege escalation</td>
+<td>privileged container, cluster-admin binding, cloud metadata via workload identity, hostPath mounts, node-to-cluster escalation, compromised admission controllers or operators, kernel or runtime breakout</td>
+</tr>
+<tr>
+<td>Defence evasion</td>
+<td>clearing logs, deleting events, proxy to hide source IP, look-alike pod names, compromised admission controller</td>
+</tr>
+<tr>
+<td>Credential access</td>
+<td>listing Secrets, mounted service principals, credentials in config files, service account tokens, instance metadata API</td>
+</tr>
+<tr>
+<td>Discovery</td>
+<td>API server and kubelet API enumeration, dashboard, network mapping</td>
+</tr>
+<tr>
+<td>Lateral movement</td>
+<td>cloud resources via workload identity, service accounts, cluster networking, DNS tunnelling, control plane to cloud escalation, Helm v2 Tiller, operators</td>
+</tr>
+<tr>
+<td>Command and control</td>
+<td>DNS tunnelling, L7 protocols, botnets</td>
+</tr>
+<tr>
+<td>Impact</td>
+<td>data destruction, ransomware, cryptojacking, application and node scheduling DoS, PII or IP exfiltration, registry pull rate limit DoS, SOC/SIEM DoS</td>
+</tr>
+</tbody>
+</table>
+<h2 id="container-breakout">Container breakout</h2>
+<ul>
+<li>A <strong>breakout</strong> is code running outside the container's environment. Strictly it exploits the kernel
+<ul>
+<li>the authors count <strong>any evasion of isolation</strong>, because it breaks the operator's contract just as badly.</li>
+</ul>
+</li>
+</ul>
+<p><img src="/book-digest/hacking-kubernetes/img/hk-02-breakout.svg" alt="Breakout" loading="lazy" /></p>
+<ul>
+<li>Routes:
+<ul>
+<li>an <strong>exploit</strong> against the kernel, network or storage stack, or runtime;</li>
+<li>a <strong>pivot</strong> to exposed local, cloud or network services, or abuse of found credentials;</li>
+<li>a <strong>misconfiguration</strong> giving an easy or legitimate path, the most likely route.</li>
+</ul>
+</li>
+<li>Without root (and sometimes <code>CAP_SYS_ADMIN</code>), many breakouts are nullified; an unprivileged process must first escalate inside the container.</li>
+<li>Set user, group and filesystem group in the securityContext and enforce with admission control (chapter 8):</li>
+</ul>
+<pre class="hl"><code><span class="c1"># security-context-demo.yaml</span>
+<span class="nt">apiVersion</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">v1</span>
+<span class="nt">kind</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">Pod</span>
+<span class="nt">metadata</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">security-context-demo</span>
+<span class="nt">spec</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">securityContext</span><span class="p">:</span>
+<span class="w">    </span><span class="nt">runAsUser</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">1000</span>
+<span class="w">    </span><span class="nt">runAsGroup</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">3000</span>
+<span class="w">    </span><span class="nt">fsGroup</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">2000</span>
+<span class="w">  </span><span class="nt">containers</span><span class="p">:</span>
+<span class="w">    </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">sec-ctx-demo</span>
+<span class="w">      </span><span class="nt">securityContext</span><span class="p">:</span>
+<span class="w">        </span><span class="nt">allowPrivilegeEscalation</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">false</span>
+</code></pre>
+<ul>
+<li>A <strong>privileged</strong> root container can see and mount the host's disks, for example to plant an SSH key on the host
+<ul>
+<li>nsenter-based escapes come in chapter 6. Avoiding root and privileged mode, enforced by admission control, prevents this.</li>
+</ul>
+</li>
+<li>Init containers finish before main containers start and work in isolation, so they may be more security-sensitive.</li>
+<li>Escape usually needs one of: a runtime or kernel zero-day, excess privilege, evading misconfigured kernel controls, inspecting other processes or filesystems, sniffing credentials, or attacking the orchestrator or cloud.</li>
+<li>Hardware flaws (Spectre, Meltdown, rowhammer, TRRespass, SPOILER) bypass container and hypervisor isolation alike.</li>
+</ul>
+<h2 id="pod-configuration-and-threats">Pod configuration and threats</h2>
+<ul>
+<li>Precondition:
+<ul>
+<li>the runtime must not expose unauthenticated sockets (Docker's <code>/var/run/docker.sock</code>, <code>tcp://127.0.0.1:2375</code>), which mean host takeover</li>
+<li>The walkthrough uses a frontend pod from Google's microservices-demo.</li>
+</ul>
+</li>
+</ul>
+<table>
+<thead>
+<tr>
+<th>Field</th>
+<th>Risk or lesson</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Annotations</td>
+<td>may leak IPs and security hints; historically held seccomp, AppArmor and SELinux settings (seccomp moved to <code>securityContext.seccompProfile</code> at GA in v1.19)</td>
+</tr>
+<tr>
+<td><code>creationTimestamp</code></td>
+<td>&quot;reverse uptime&quot;: pods older than a week or two likely miss patches; rebuild sensitive workloads within 30 days and on every CVE (&quot;repave&quot;)</td>
+</tr>
+<tr>
+<td>Labels</td>
+<td>unvalidated but used by selectors and network policy; a typo can exclude a pod from policy, misroute services or hide rogue pods</td>
+</tr>
+<tr>
+<td>Managed fields</td>
+<td>duplicate spec data for server-side apply; little extra value to an attacker</td>
+</tr>
+<tr>
+<td>Namespace</td>
+<td>inferable inside a pod from <code>/etc/resolv.conf</code></td>
+</tr>
+<tr>
+<td>Environment variables</td>
+<td>can leak passwords (visible to deployers, the process, anything reading its environment, and the Kubernetes and kubelet APIs) and reveal neighbouring services; mount secrets as files instead</td>
+</tr>
+<tr>
+<td>Image</td>
+<td>reference by <strong>SHA256 digest</strong> or signed tags; with both tag and digest, the digest wins; use <code>imagePullPolicy: Always</code> against local cache tampering; beware typosquatted names; signing (Notary, TUF, cosign) helps (chapter 4)</td>
+</tr>
+<tr>
+<td>Probes</td>
+<td>audit finding TOB-K8S-024: probes run from the kubelet on the host network, so someone able to schedule pods can use them for local network discovery</td>
+</tr>
+<tr>
+<td>Limits and requests</td>
+<td>cgroups stop memory exhaustion, fork bombs and cryptomining from taking the host down; cgroups v1 is not a security boundary, v2 is stronger</td>
+</tr>
+<tr>
+<td>DNS</td>
+<td>default CoreDNS answers for every service in the cluster, so wildcard SRV queries enumerate endpoints; CoreDNS policy plug-ins (including OPA) can restrict this</td>
+</tr>
+<tr>
+<td>Injected <code>KUBERNETES_*</code> env vars</td>
+<td>reveal the API server address; its <code>/version</code> endpoint reveals the version</td>
+</tr>
+<tr>
+<td><code>securityContext: {}</code></td>
+<td>root-owned process with all default capabilities unless admission control mutates it</td>
+</tr>
+<tr>
+<td>Service account</td>
+<td>a JWT for API access shared by all replicas; the default account should have no permissions</td>
+</tr>
+<tr>
+<td>Scheduler</td>
+<td>a hostile scheduler needs a compromised cluster; scheduling a privileged pod would be easier</td>
+</tr>
+<tr>
+<td>Projected token volume</td>
+<td>bound tokens rotate hourly, limiting value if stolen, but a persistent attacker can read each new one</td>
+</tr>
+<tr>
+<td>Network status</td>
+<td>pod and host IPs let an attacker connect without scanning</td>
+</tr>
+</tbody>
+</table>
+<ul>
+<li>Other cautions:
+<ul>
+<li>The OCI registry spec stores manifest and blob separately, so uploading only a blob gives free hidden storage
+<ul>
+<li>most registries keep such orphaned layers until garbage collected (the book names Harbour as the exception).</li>
+</ul>
+</li>
+<li><code>Always</code> pulls add latency in scale-from-zero platforms like Knative, where digests are required instead.</li>
+<li>Dangerous capabilities:
+<ul>
+<li><code>DAC_OVERRIDE</code>, <code>CHOWN</code>, <code>DAC_READ_SEARCH</code>, <code>FOWNER</code> (the book prints CAP_FORMER), <code>SETFCAP</code>: bypass file permissions;</li>
+<li><code>SETUID</code>, <code>SETGID</code>: become root;</li>
+<li><code>NET_RAW</code>: read traffic; on by default in runc, enabling UDP that bypasses TCP meshes, ICMP and ARP poisoning;</li>
+<li><code>SYS_ADMIN</code>: mount filesystems;</li>
+<li><code>SYS_PTRACE</code>: debug any process;</li>
+<li><code>SYS_MODULE</code>: load kernel modules;</li>
+<li><code>PERFMON</code>, <code>BPF</code>: deep BPF hooks.</li>
+</ul>
+</li>
+<li>Breakouts needing root or such capabilities:
+<ul>
+<li>subpath traversal and <code>/proc/self/exe</code> (CVE-2019-5736; chapter 6), DirtyCOW CVE-2016-5195, CVE-2020-14386, CVE-2021-30465 (runc), CVE-2021-22555 (Netfilter), CVE-2021-31440 (eBPF)</li>
+<li>Root is also needed for CVE-2020-10749 (CNI IPv6 rogue router advertisements).</li>
+</ul>
+</li>
+</ul>
+</li>
+</ul>
+<h2 id="using-the-securitycontext-correctly">Using the securityContext correctly</h2>
+<ul>
+<li>The securityContext is the most effective tool against breakout and the first defence after an RCE.</li>
+<li><strong>seccomp</strong>
+<ul>
+<li>filters system calls. containerd's default profile has blocked some runtime zero-days</li>
+<li>from v1.22 enable it for all workloads with the kubelet <code>--seccomp-default</code> flag, and write custom profiles rather than run <code>Unconfined</code>.</li>
+</ul>
+</li>
+</ul>
+<pre class="hl"><code><span class="c1"># seccomp from /var/lib/kubelet/seccomp</span>
+<span class="nt">securityContext</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">seccompProfile</span><span class="p">:</span>
+<span class="w">    </span><span class="nt">type</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">Localhost</span>
+<span class="w">    </span><span class="nt">localhostProfile</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">profiles/fine-grained.json</span>
+</code></pre>
+<ul>
+<li><strong>SELinux</strong>
+<ul>
+<li>(on by default in OpenShift and Red Hat) blocks most breakouts by confining containers to their own files</li>
+<li><strong>AppArmor</strong> does similar on Debian-derived systems</li>
+<li>The <strong>Security Profiles Operator</strong> installs and records seccomp profiles and supports SELinux.</li>
+</ul>
+</li>
+</ul>
+<p><img src="/book-digest/hacking-kubernetes/img/hk-02-privileged.svg" alt="Privileged" loading="lazy" /></p>
+<ul>
+<li>Liz Rice called <code>privileged</code> the most dangerous flag in the history of computing (paraphrase)
+<ul>
+<li>It disables every namespace but the process one, unmasks virtual filesystems, disables LSMs and grants all capabilities.</li>
+</ul>
+</li>
+<li>Test every property is unset: defenders via admission control and YAML tests; attackers at runtime with tools like amicontained.</li>
+</ul>
+<h3 id="kubesec-and-the-hardened-securitycontext">Kubesec and the hardened securityContext</h3>
+<ul>
+<li><strong>Kubesec</strong>
+<ul>
+<li>scores a resource and advises</li>
+<li>Shopify's <strong>kubeaudit</strong> checks a whole cluster. The NSA's <em>Kubernetes Hardening Guidance</em> recommends scanning, least privilege, good RBAC and IAM, firewalling, encryption and periodic review.</li>
+</ul>
+</li>
+</ul>
+<table>
+<thead>
+<tr>
+<th>Field</th>
+<th>Recommendation</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>privileged</code></td>
+<td>false</td>
+</tr>
+<tr>
+<td><code>hostPID</code>, <code>hostIPC</code></td>
+<td>false</td>
+</tr>
+<tr>
+<td><code>hostNetwork</code></td>
+<td>false</td>
+</tr>
+<tr>
+<td><code>allowedHostPaths</code></td>
+<td>a read-only dummy path; omitting it means no restriction</td>
+</tr>
+<tr>
+<td><code>readOnlyRootFilesystem</code></td>
+<td>true where possible</td>
+</tr>
+<tr>
+<td><code>runAsUser</code>, <code>runAsGroup</code>, <code>supplementalGroups</code>, <code>fsGroup</code></td>
+<td>non-root and nonzero</td>
+</tr>
+<tr>
+<td><code>allowPrivilegeEscalation</code></td>
+<td>false; needed to enforce non-root</td>
+</tr>
+<tr>
+<td>SELinux</td>
+<td>add labels where supported</td>
+</tr>
+<tr>
+<td>AppArmor</td>
+<td>constrain with a profile</td>
+</tr>
+<tr>
+<td>seccomp</td>
+<td>audit to find required syscalls, then block the rest</td>
+</tr>
+</tbody>
+</table>
+<ul>
+<li>Field notes from Kubesec's selectors:
+<ul>
+<li><strong>hostPID</strong> with privileged lets the container read the host's processes and filesystem through <code>/proc</code>;</li>
+<li><strong>hostNetwork</strong> lets it sniff or spoof traffic (with <code>NET_RAW</code> or <code>NET_ADMIN</code>), evade network policy and reach host-loopback services (the old API server <code>--insecure-port</code> used this pattern until removal in v1.20);</li>
+<li><strong>hostIPC</strong> may allow host compromise through shared memory in <code>/dev/shm</code>;</li>
+<li><strong>hostAliases</strong> is more an operational than a security risk;</li>
+<li><strong>runAsNonRoot</strong> is simple and stops many breakouts in this book;</li>
+<li><strong>runAsUser &gt; 10000</strong>: without user namespaces, a UID matching a host user can share resources through mounts;</li>
+<li><strong>readOnlyRootFilesystem</strong>
+<ul>
+<li>stops some drive-by attacks but is not a boundary: code can run from memory (the Bashark toolkit shows this) and <code>/tmp</code> and <code>/dev/shm</code> stay writable</li>
+<li>Falco and Tracee detect new shells, and Tracee detects in-memory malware</li>
+</ul>
+</li>
+<li><strong>drop ALL</strong> capabilities, then add only what is needed; <code>SYS_ADMIN</code> is a red flag, so isolate such workloads in a dedicated namespace;</li>
+<li><strong>limits</strong> make the container die before the host; over-large <strong>requests</strong> may be an attempt to push pods to an attacker-controlled node;</li>
+<li><strong>hostPath</strong>: a writable <code>docker.sock</code> mount means breakout, and any path where an attacker can write a symlink is exposed.</li>
+</ul>
+</li>
+</ul>
+<h2 id="summary-points">Summary points</h2>
+<ul>
+<li>Workloads are Kubernetes security's soft underbelly; the pod is the first line of defence.</li>
+<li>Secure every layer of pod configuration, especially the securityContext.</li>
+<li>To be provably secure combine configuration testing, pipeline and admission control policy, and runtime intrusion detection, since nothing is infallible.</li>
+</ul>
+<details class="callout c-note"><summary>Terms to carry forward</summary><div class="callout-body">
+<ul>
+<li><strong>Pod</strong>: co-scheduled containers sharing network and IPC namespaces.</li>
+<li><strong>Pause container</strong>: holds the pod's network namespace.</li>
+<li><strong>Capabilities</strong>: slices of root's privileges.</li>
+<li><strong>securityContext</strong>: per-pod and per-container security settings.</li>
+<li><strong>seccomp / AppArmor / SELinux</strong>: syscall filtering / path-based LSM / label-based LSM.</li>
+<li><strong>Container breakout</strong>: any evasion of container isolation.</li>
+<li><strong>Repave</strong>: rebuild and redeploy regularly.</li>
+</ul>
+</div></details>
+<h2 id="q-a">Q&amp;A</h2>
+<h2 id="source">Source</h2>
+<ul>
+<li>Andrew Martin and Michael Hausenblas, <em>Hacking Kubernetes</em> (O'Reilly Media, 2021), chapter 2: <a href="https://learning.oreilly.com/library/view/hacking-kubernetes/9781492081722/ch02.html" target="_blank" rel="noopener noreferrer">https://learning.oreilly.com/library/view/hacking-kubernetes/9781492081722/ch02.html</a></li>
+<li>Kubernetes, Configure a Security Context: <a href="https://kubernetes.io/docs/tasks/configure-pod-container/security-context/" target="_blank" rel="noopener noreferrer">https://kubernetes.io/docs/tasks/configure-pod-container/security-context/</a></li>
+<li>Kubernetes version skew and support policy: <a href="https://kubernetes.io/releases/version-skew-policy/" target="_blank" rel="noopener noreferrer">https://kubernetes.io/releases/version-skew-policy/</a></li>
+<li>CVE-2017-5638 (NVD): <a href="https://nvd.nist.gov/vuln/detail/CVE-2017-5638" target="_blank" rel="noopener noreferrer">https://nvd.nist.gov/vuln/detail/CVE-2017-5638</a></li>
+<li>Kubesec: <a href="https://kubesec.io/" target="_blank" rel="noopener noreferrer">https://kubesec.io/</a></li>
+<li>kubeaudit: <a href="https://github.com/Shopify/kubeaudit" target="_blank" rel="noopener noreferrer">https://github.com/Shopify/kubeaudit</a></li>
+<li>Security Profiles Operator: <a href="https://github.com/kubernetes-sigs/security-profiles-operator" target="_blank" rel="noopener noreferrer">https://github.com/kubernetes-sigs/security-profiles-operator</a></li>
+<li>Falco: <a href="https://falco.org/" target="_blank" rel="noopener noreferrer">https://falco.org/</a></li>
+<li>Tracee: <a href="https://github.com/aquasecurity/tracee" target="_blank" rel="noopener noreferrer">https://github.com/aquasecurity/tracee</a></li>
+<li>NSA and CISA, <em>Kubernetes Hardening Guidance</em> (linked in the book; the PDF blocks automated checks, unverified)</li>
+<li>Other references (Microsoft threat matrix, Compendium of Container Escapes, TOB-K8S-024 audit, Sam Bowne's guide) are linked in the book; URLs not captured.</li>
+</ul>
+<h2 id="related">Related</h2>
+<ul>
+<li><a href="/book-digest/hacking-kubernetes/hk-01-introduction/">Hacking Kubernetes 1: Introduction</a></li>
+<li><a href="/book-digest/hacking-kubernetes/hk-03-container-runtime-isolation/">Hacking Kubernetes 3: Container Runtime Isolation</a></li>
+<li><a href="/book-digest/kubernetes-security-checklists/ksc-01-kubernetes-security-checklists/">Kubernetes Security Checklists 1: Cluster Operator and Application Developer Checklists</a></li>
+</ul>
+<nav class="pager"><a href="/book-digest/hacking-kubernetes/hk-01-introduction/">&larr; Hacking Kubernetes 1: Introduction</a><a href="/book-digest/hacking-kubernetes/">Contents</a><a href="/book-digest/hacking-kubernetes/hk-03-container-runtime-isolation/">Hacking Kubernetes 3: Container Runtime Isolation &rarr;</a></nav></main>
+<style>
+main img{cursor:zoom-in}
+#zb{position:fixed;inset:0;background:rgba(0,0,0,.92);z-index:9999;display:none;touch-action:none;overflow:hidden}
+#zb img{position:absolute;left:0;top:0;transform-origin:0 0;max-width:none;background:#fff;border-radius:6px;user-select:none;-webkit-user-drag:none;cursor:grab}
+#zx{position:fixed;top:10px;right:12px;z-index:10000;display:none;font:600 15px system-ui;color:#fff;background:rgba(255,255,255,.18);border:0;border-radius:20px;padding:8px 14px}
+</style>
+<div id="zb"></div><button id="zx" aria-label="Close">Close</button>
+<script>
+(function(){
+var zb=document.getElementById('zb'),zx=document.getElementById('zx'),im=null,s=1,x=0,y=0,mn=1,P={},d0=0,s0=1,last=0,moved=false;
+function ap(){im.style.transform='translate('+x+'px,'+y+'px) scale('+s+')';}
+function fit(){var W=zb.clientWidth,H=zb.clientHeight,w=im.naturalWidth||W,h=im.naturalHeight||H;mn=Math.min(W/w,H/h,1);im.style.width=w+'px';im.style.height=h+'px';s=mn;x=(W-w*s)/2;y=(H-h*s)/2;ap();}
+function clamp(){var W=zb.clientWidth,H=zb.clientHeight,w=im.naturalWidth*s,h=im.naturalHeight*s;x=w<=W?(W-w)/2:Math.min(0,Math.max(W-w,x));y=h<=H?(H-h)/2:Math.min(0,Math.max(H-h,y));}
+function zoomAt(cx,cy,ns){ns=Math.max(mn,Math.min(ns,mn*8));x=cx-(cx-x)*ns/s;y=cy-(cy-y)*ns/s;s=ns;clamp();ap();}
+function open(src,alt){im=new Image();im.alt=alt||'';im.draggable=false;zb.innerHTML='';zb.appendChild(im);zb.style.display='block';zx.style.display='block';document.body.style.overflow='hidden';im.onload=fit;im.src=src;if(im.complete&&im.naturalWidth)fit();}
+function close(){zb.style.display='none';zx.style.display='none';zb.innerHTML='';document.body.style.overflow='';P={};}
+document.addEventListener('click',function(e){var t=e.target;if(t.tagName==='IMG'&&t.closest('main')&&zb.style.display!=='block'){e.preventDefault();open(t.currentSrc||t.src,t.alt);}});
+zx.addEventListener('click',close);
+document.addEventListener('keydown',function(e){if(e.key==='Escape')close();});
+zb.addEventListener('wheel',function(e){e.preventDefault();zoomAt(e.clientX,e.clientY,s*(e.deltaY<0?1.15:1/1.15));},{passive:false});
+zb.addEventListener('pointerdown',function(e){zb.setPointerCapture(e.pointerId);P[e.pointerId]={x:e.clientX,y:e.clientY};moved=false;var k=Object.keys(P);if(k.length===2){var a=P[k[0]],b=P[k[1]];d0=Math.hypot(a.x-b.x,a.y-b.y);s0=s;}});
+zb.addEventListener('pointermove',function(e){if(!P[e.pointerId])return;var k=Object.keys(P),o=P[e.pointerId];if(k.length===1){x+=e.clientX-o.x;y+=e.clientY-o.y;if(Math.abs(e.clientX-o.x)+Math.abs(e.clientY-o.y)>2)moved=true;P[e.pointerId]={x:e.clientX,y:e.clientY};clamp();ap();}else if(k.length===2){P[e.pointerId]={x:e.clientX,y:e.clientY};var a=P[k[0]],b=P[k[1]];moved=true;zoomAt((a.x+b.x)/2,(a.y+b.y)/2,s0*Math.hypot(a.x-b.x,a.y-b.y)/d0);}});
+function up(e){if(!P[e.pointerId])return;var wasOne=Object.keys(P).length===1;delete P[e.pointerId];if(wasOne&&!moved){var n=Date.now();if(n-last<300){zoomAt(e.clientX,e.clientY,s>mn*1.5?mn:mn*3);last=0;}else last=n;}}
+zb.addEventListener('pointerup',up);zb.addEventListener('pointercancel',function(e){delete P[e.pointerId];});
+})();
+</script>
+<script>
+(function(){var d=document.documentElement,b=document.getElementById('th');if(!b)return;
+var mq=window.matchMedia?matchMedia('(prefers-color-scheme: dark)'):null;
+function cur(){return d.getAttribute('data-theme')||(mq&&mq.matches?'dark':'light');}
+function lab(){b.textContent=cur()==='dark'?'Light':'Dark';}
+b.addEventListener('click',function(){var n=cur()==='dark'?'light':'dark';d.setAttribute('data-theme',n);try{localStorage.setItem('theme',n);}catch(e){}lab();});
+if(mq&&mq.addEventListener)mq.addEventListener('change',lab);lab();})();
+</script>
+<script>
+(function(){
+var h=document.documentElement;
+if(!/(^|\s)k(\s|$)/.test(h.className))return;
+try{
+var main=document.querySelector('main');if(!main)return;
+var G=32,W=0,PH=0,pg=0,np=1,fs=1.25,KEY='kpg:'+location.pathname,tm=null;
+function ls(k,v){try{if(v===undefined)return localStorage.getItem(k);localStorage.setItem(k,v);}catch(e){}return null;}
+var s0=parseFloat(ls('kfs'));if(s0>0.8&&s0<2.6)fs=s0;
+var kpn=main.querySelector('#kpn'),dP=kpn?kpn.getAttribute('data-prev'):'',dN=kpn?kpn.getAttribute('data-next'):'',lP=kpn?kpn.getAttribute('data-pl'):'',lN=kpn?kpn.getAttribute('data-nl'):'';
+var kp=document.createElement('div');kp.id='kp';
+while(main.firstChild)kp.appendChild(main.firstChild);
+main.appendChild(kp);
+var f=document.createElement('div');f.id='kf';
+// One bar at the top, so the whole screen below it is for reading: the site's own links (Index, Contents) first, then the page controls
+var nav='',tl=document.querySelectorAll('.top a.btn');
+for(var t=0;t<tl.length;t++){if(tl[t].id==='kt'||tl[t].getAttribute('aria-label'))continue;nav+='<a href="'+tl[t].getAttribute('href')+'">'+(tl[t].textContent||'').replace(/^\s*\u2630\s*/,'')+'</a>';}
+f.innerHTML=nav+'<button id="kfm" type="button">A&minus;</button><button id="kfp" type="button">A+</button><button id="kpv" type="button">&lsaquo; Back</button><span id="kn">1 / 1</span><button id="knx" type="button">Next &rsaquo;</button><a href="?kindle=0">Exit</a>';
+main.parentNode.insertBefore(f,main);
+h.className+=' kp';
+var kn=document.getElementById('kn'),bp=document.getElementById('kpv'),bn=document.getElementById('knx');
+function lay(keep){
+  var fr=np>1?pg/(np-1):0;
+  document.body.style.height=window.innerHeight+'px';
+  document.body.style.fontSize=fs+'em';
+  var cs=getComputedStyle(main);
+  W=Math.floor(main.clientWidth-parseFloat(cs.paddingLeft)-parseFloat(cs.paddingRight));
+  PH=Math.floor(main.clientHeight-parseFloat(cs.paddingTop)-parseFloat(cs.paddingBottom));
+  if(W<100||PH<100)return;
+  kp.style.width=W+'px';kp.style.height=PH+'px';
+  kp.style.webkitColumnWidth=W+'px';kp.style.columnWidth=W+'px';
+  kp.style.webkitColumnGap=G+'px';kp.style.columnGap=G+'px';
+  var im=kp.getElementsByTagName('img');
+  for(var i=0;i<im.length;i++)im[i].style.maxHeight=(PH-12)+'px';
+  var r0=kp.getBoundingClientRect().left,le=kp.lastElementChild,rt=le?le.getBoundingClientRect().right-r0:0;
+  var w=Math.max(kp.scrollWidth,rt);
+  np=Math.max(1,Math.ceil((w+G-4)/(W+G)));
+  pg=keep===false?pg:Math.round(fr*(np-1));
+  pg=Math.max(0,Math.min(np-1,pg));
+}
+function show(){
+  var tx='translateX('+(-pg*(W+G))+'px)';
+  kp.style.webkitTransform=tx;kp.style.transform=tx;
+  kn.textContent=(pg+1)+' / '+np;
+  bp.disabled=pg<=0&&!dP;bn.disabled=pg>=np-1&&!dN;
+  bp.innerHTML=(pg<=0&&dP)?'&lsaquo; Previous '+lP:'&lsaquo; Back';
+  bn.innerHTML=(pg>=np-1&&dN)?'Next '+lN+' &rsaquo;':'Next &rsaquo;';
+  main.scrollLeft=0;main.scrollTop=0;window.scrollTo(0,0);
+  ls(KEY,np>1?String(pg/(np-1)):'0');
+}
+function go(n){pg=Math.max(0,Math.min(np-1,n));show();}
+// At the last page Next goes on to the next chapter (or the next book); at the first page Back goes to the end of the previous one
+function leave(href,toEnd){try{var u=document.createElement('a');u.href=href;ls('kpg:'+u.pathname,toEnd?'1':'0');}catch(e){}location.href=href;}
+function nextP(){if(pg<np-1)go(pg+1);else if(dN)leave(dN,false);}
+function prevP(){if(pg>0)go(pg-1);else if(dP)leave(dP,true);}
+function sched(){clearTimeout(tm);tm=setTimeout(function(){lay(true);show();},60);}
+function toId(id){
+  var el=id&&document.getElementById(id);if(!el)return false;
+  var d=el.getBoundingClientRect().left-kp.getBoundingClientRect().left;
+  go(Math.floor((d+2)/(W+G)));return true;
+}
+function closest(n,sel){
+  var m=Element.prototype.matches||Element.prototype.webkitMatchesSelector||Element.prototype.msMatchesSelector;
+  while(n&&n.nodeType===1){if(m.call(n,sel))return n;n=n.parentNode;}
+  return null;
+}
+lay(false);
+var hid=location.hash?decodeURIComponent(location.hash.slice(1)):'';
+if(!(hid&&toId(hid))){
+  var sv=parseFloat(ls(KEY));
+  if(sv>=0&&sv<=1)pg=Math.round(sv*(np-1));
+  show();
+}
+document.addEventListener('click',function(e){
+  var n=e.target,a=closest(n,'a[href^="#"]');
+  if(a&&closest(a,'#kp')){e.preventDefault();toId(decodeURIComponent(a.getAttribute('href').slice(1)));return;}
+  if(closest(n,'a,button,summary,input,#kf,#zb,#zx,.top')||n.tagName==='IMG')return;
+  if(e.clientX/window.innerWidth<0.3)prevP();else nextP();
+});
+bp.addEventListener('click',prevP);
+bn.addEventListener('click',nextP);
+document.getElementById('kfm').addEventListener('click',function(){fs=Math.max(0.9,Math.round((fs-0.1)*10)/10);ls('kfs',String(fs));lay(true);show();});
+document.getElementById('kfp').addEventListener('click',function(){fs=Math.min(2.4,Math.round((fs+0.1)*10)/10);ls('kfs',String(fs));lay(true);show();});
+document.addEventListener('keydown',function(e){
+  var k=e.key;
+  if(k==='ArrowRight'||k==='PageDown'||k===' ')nextP();
+  else if(k==='ArrowLeft'||k==='PageUp')prevP();
+});
+main.addEventListener('scroll',function(){main.scrollLeft=0;main.scrollTop=0;});
+window.addEventListener('resize',sched);window.addEventListener('orientationchange',sched);window.addEventListener('load',sched);
+document.addEventListener('toggle',sched,true);
+kp.addEventListener('load',function(e){if(e.target&&e.target.tagName==='IMG')sched();},true);
+}catch(err){h.className=h.className.replace(/(^|\s)kp(\s|$)/,' ');}
+})();
+</script></body></html>

@@ -1,0 +1,498 @@
+<!doctype html>
+<html lang="en-GB"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex,nofollow,noarchive,nosnippet">
+<meta name="referrer" content="no-referrer">
+<title>Hacking Kubernetes 6: Storage</title>
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/book-digest/style.css">
+<script>
+(function(){var d=document.documentElement,q=location.search,m=null;
+try{var th=localStorage.getItem('theme');if(th=='dark'||th=='light')d.setAttribute('data-theme',th);}catch(e){}
+try{if(/[?&]kindle=1/.test(q)){localStorage.setItem('kmode','1');document.cookie='kmode=1;path=/book-digest;max-age=31536000';}
+else if(/[?&]kindle=0/.test(q)){localStorage.setItem('kmode','0');document.cookie='kmode=0;path=/book-digest;max-age=31536000';}}catch(e){}
+try{m=localStorage.getItem('kmode');}catch(e){}
+if(m===null){var c=document.cookie.match(/(?:^|; )kmode=(\d)/);if(c)m=c[1];}
+if(/[?&]kindle=1/.test(q))m='1';else if(/[?&]kindle=0/.test(q))m='0';
+if(m==='1'||(m!=='0'&&/Kindle|Silk|KF[A-Z]{2,}|Kobo/i.test(navigator.userAgent))){d.className+=' k';d.setAttribute('data-theme','light');}})();
+</script></head><body>
+<div class="top"><a class="btn" href="/book-digest/">&#9776; Index</a><a class="btn" href="/book-digest/hacking-kubernetes/">Contents</a><span class="ttl">Hacking Kubernetes</span><span class="sp"></span><a class="btn" href="/book-digest/hacking-kubernetes/hk-05-networking/" aria-label="Previous">&lsaquo; Prev</a><a class="btn" href="/book-digest/hacking-kubernetes/hk-07-hard-multitenancy/" aria-label="Next">Next &rsaquo;</a><button class="btn" id="th" type="button" title="Switch between light and dark theme">Dark</button><a class="btn" id="kt" href="?kindle=1" title="Page-turning view for e-readers">Kindle</a></div>
+<main>
+<div id="kpn" hidden data-prev="/book-digest/hacking-kubernetes/hk-05-networking/" data-pl="chapter" data-next="/book-digest/hacking-kubernetes/hk-07-hard-multitenancy/" data-nl="chapter"></div><h1 id="hacking-kubernetes-6-storage">Hacking Kubernetes 6: Storage</h1>
+<p>Source: Andrew Martin and Michael Hausenblas, <em>Hacking Kubernetes</em> (O'Reilly, 2021), chapter 6. Previous: <a href="/book-digest/hacking-kubernetes/hk-05-networking/">Hacking Kubernetes 5: Networking</a>. Next: <a href="/book-digest/hacking-kubernetes/hk-07-hard-multitenancy/">Hacking Kubernetes 7: Hard Multitenancy</a>.</p>
+<div class="callout c-abstract"><div class="callout-title">Takeaways</div><div class="callout-body">
+<ul>
+<li>Data is the prize: attackers sell it, ransom it, or both. Against networked storage the best attack is to <strong>steal access keys</strong> and impersonate the app.</li>
+<li>A container's local filesystem is <strong>OverlayFS</strong> over the host's disk, so volumes are where isolation <strong>leaks</strong> (host disk metadata, symlinks, writable host paths).</li>
+<li>Secrets are <strong>tmpfs mounts</strong> made by the kubelet: <strong>root on a node can read every Secret</strong> of every pod on it.</li>
+<li>Legacy service account tokens <strong>never expire</strong>; use <strong>bound tokens</strong> (expiry, audience) and firewall pods that do not need the API server.</li>
+<li>Mount read-only, avoid hostPath, run as non-root, encrypt Secrets at rest, and let admission control block risky mounts.</li>
+</ul>
+</div></div>
+<h2 id="introduction">Introduction</h2>
+<ul>
+<li>BCTL holds personal, medical, financial and card data on filesystems, databases or network storage (NFS, object stores, NAS)
+<ul>
+<li>Pods reach it over the network, or via host-attached disks for size or latency.</li>
+</ul>
+</li>
+<li>Mounting a host filesystem breaks an isolation boundary
+<ul>
+<li>For networked storage, attackers target the workload requesting keys, the key store (API server Secrets, etcd), or the worker node.</li>
+</ul>
+</li>
+</ul>
+<h2 id="defaults">Defaults</h2>
+<ul>
+<li>Each container has its own local filesystem (with <code>/tmp</code>, <code>/dev/shm</code>), discarded when the pod stops. Containers in a pod do <strong>not</strong> share a mount namespace.</li>
+<li>To share, they use a <strong>shared volume</strong> (a tmpfs from the host), also tied to the pod. <strong>Persistent volumes</strong> are cluster-level and outlive pods
+<ul>
+<li>access to another pod's volume threatens confidentiality.</li>
+</ul>
+</li>
+</ul>
+<h2 id="threat-model">Threat model</h2>
+<ul>
+<li>The main worry is data leaking: customer data stolen, used against other systems, or ransomed.</li>
+<li>Encrypt Secrets at rest in etcd and keep them in a store such as KMS or HashiCorp Vault, encrypted files or physically secured storage.</li>
+<li>Volumes appear as directories; the volume type decides how. Types include historically vulnerable <strong>NFS</strong> and <strong>iSCSI</strong>, and plug-ins like <strong>gitRepo</strong>.</li>
+<li>gitRepo made the kubelet run <code>git</code> in a shell on the host, exposing it to Git bugs such as CVE-2017-1000117; it was deprecated (an init container does the same job).</li>
+</ul>
+<p><img src="/book-digest/hacking-kubernetes/img/hk-06-lifecycle.svg" alt="Lifecycle" loading="lazy" /></p>
+<ul>
+<li>STRIDE applied to storage:</li>
+</ul>
+<table>
+<thead>
+<tr>
+<th>Threat</th>
+<th>Property</th>
+<th>Storage example</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Spoofing</td>
+<td>authenticity</td>
+<td>changed data implants false records and accounts</td>
+</tr>
+<tr>
+<td>Tampering</td>
+<td>integrity</td>
+<td>data manipulated, cryptolocked or deleted</td>
+</tr>
+<tr>
+<td>Repudiation</td>
+<td>proof</td>
+<td>signed metadata exposes changes unless the signing key is stolen</td>
+</tr>
+<tr>
+<td>Information disclosure</td>
+<td>confidentiality</td>
+<td>debug and log leaks; mounts leak host device and disk details</td>
+</tr>
+<tr>
+<td>Denial of service</td>
+<td>availability</td>
+<td>data removed, IOPS or quotas exhausted</td>
+</tr>
+<tr>
+<td>Elevation of privilege</td>
+<td>authorisation</td>
+<td>external mounts may allow breakout</td>
+</tr>
+</tbody>
+</table>
+<h2 id="volumes-and-datastores">Volumes and datastores</h2>
+<h3 id="everything-is-a-stream-of-bytes">Everything is a stream of bytes</h3>
+<ul>
+<li>Linux treats everything &quot;as a file&quot; via a <strong>file descriptor</strong>, of seven types: file, directory, character device, block device, pipe, symbolic link, socket
+<ul>
+<li>More accurately, everything is a stream of bytes, and a container is just Linux.</li>
+</ul>
+</li>
+<li>&quot;Stateless&quot; containers still need state
+<ul>
+<li>keep it in a database or external system for elastic scaling and resilience. Writes go to the container's <strong>read-write layer</strong>, proxied by <strong>OverlayFS</strong> onto the host filesystem (ext4, ZFS).</li>
+</ul>
+</li>
+</ul>
+<h3 id="what-is-a-filesystem">What is a filesystem?</h3>
+<ul>
+<li>A filesystem orders and retrieves data on a volume. Linux's <strong>VFS</strong> combines all filesystems into one tree at <code>/</code>; mounting creates a <strong>dentry</strong> in the kernel's mount table.</li>
+<li>Virtual filesystems (procfs at <code>/proc</code>, sysfs at <code>/sys</code>, udev for <code>/dev</code>) have no volume. A real filesystem sits on a volume, which may be one SSD or a RAID or NAS array.</li>
+</ul>
+<p><img src="/book-digest/hacking-kubernetes/img/hk-06-volume.svg" alt="Volume" loading="lazy" /></p>
+<h3 id="container-volumes-and-mounts">Container volumes and mounts</h3>
+<ul>
+<li><code>df -h</code> in a Docker container shows the overlay root, tmpfs for <code>/dev</code>, <code>shm</code>, and <code>/etc/hosts</code> mounted from the host's device mapper disk
+<ul>
+<li>tmpfs also masks paths such as <code>/proc/acpi</code> and <code>/sys/firmware</code>.</li>
+</ul>
+</li>
+</ul>
+<h3 id="overlayfs">OverlayFS</h3>
+<p><img src="/book-digest/hacking-kubernetes/img/hk-06-overlay.svg" alt="OverlayFS" loading="lazy" /></p>
+<ul>
+<li>OverlayFS merges read-only layers under a copy-on-write layer (also used by live CDs). The container root leaks the host disk's size and usage.</li>
+<li>Rootful Podman mounts <code>/etc/hosts</code> from tmpfs; <strong>rootless Podman</strong> uses <strong>fuse-overlayfs</strong> in userspace, so a filesystem bug is not a root escalation path.</li>
+<li>Persistent volumes map to physical disks, leaving a trail back to the host
+<ul>
+<li>An attacker may drop a binary for the host to run, or a symlink that resolves to a host file in the host's mount namespace: input run &quot;out of context&quot; breaks isolation</li>
+<li>The runtime does not hide the disk; <code>pivot_root</code> just narrows the view.</li>
+</ul>
+</li>
+</ul>
+<h3 id="tmpfs">tmpfs</h3>
+<ul>
+<li><strong>tmpfs</strong> (successor to ramfs) is an in-memory filesystem. Containers use it to <strong>mask</strong> host paths, and Kubernetes uses it to inject configuration at runtime (a twelve-factor principle).</li>
+<li>Every Secret, such as a service account token, is a tmpfs mount from host to container
+<ul>
+<li>Other mount namespaces shield it, but <strong>host root sees all of them</strong> (<code>mount | grep secret</code> lists each pod's token mount under <code>/var/lib/kubelet</code>).</li>
+</ul>
+</li>
+</ul>
+<p><img src="/book-digest/hacking-kubernetes/img/hk-06-secrets.svg" alt="Secrets" loading="lazy" /></p>
+<h3 id="volume-mounts-break-container-isolation">Volume mounts break container isolation</h3>
+<ul>
+<li>Anything mounted in, or any control relaxed, raises risk; mounts should be read-only where possible.</li>
+<li>A read-write Docker socket in a container lets it start a <strong>privileged</strong> container, which shares host namespaces and devices.</li>
+<li><strong>nsenter</strong>
+<ul>
+<li>moves a process into existing namespaces (like <code>docker exec</code>, but skipping cgroups)</li>
+<li>Inside a container with its own PID namespace, entering PID 1's mount namespace just returns to the container</li>
+<li>With <strong>hostPID</strong>, PID 1 is the host's init, so the same call lands in the host's mount namespace.</li>
+</ul>
+</li>
+<li>Duffie Cooley and Ian Coldwater's well-known one-liner combines a pod with <code>hostPID: true</code>, a privileged container and nsenter into PID 1's mount namespace to get a root shell on the node (described here, not reproduced)
+<ul>
+<li>It needs both settings, so blocking them prevents it.</li>
+</ul>
+</li>
+<li>A <strong>hostPath</strong> volume of <code>/</code> is different: it can change host config (crontab, <code>/etc/shadow</code>, SSH, systemd units) but cannot signal host processes, so the payload waits for a reboot or daemon reload.</li>
+</ul>
+<h3 id="the-proc-self-exe-cve">The /proc/self/exe CVE</h3>
+<ul>
+<li><strong>CVE-2019-5736</strong> (runc up to 1.0-rc6, used by Docker, Podman, CRI-O, containerd and Kubernetes): file descriptor mishandling around <code>/proc/self/exe</code> let a container overwrite the <strong>host runc binary</strong> and gain host root.</li>
+<li>During container start, <code>/proc/self/exe</code> points at the runtime
+<ul>
+<li>A malicious image whose entrypoint links to it, plus a shared-library trick, reaches the runc binary on the host</li>
+<li>It needs only a malicious image (or an existing container the attacker could write to and <code>exec</code> into), making it a supply chain attack with a cloud native slant</li>
+<li>Scanning catches known bugs; intrusion detection is still needed.</li>
+</ul>
+</li>
+<li>Aleksa Sarai, a core runc developer, found it; there was no known exploitation in the wild (per the book).</li>
+</ul>
+<h2 id="sensitive-information-at-rest">Sensitive information at rest</h2>
+<ul>
+<li>Secrets are stored <strong>unencrypted in etcd by default</strong> and consumed as volumes or environment variables.</li>
+</ul>
+<h3 id="mounted-secrets">Mounted Secrets</h3>
+<ul>
+<li>The kubelet mounts plaintext Secrets into pods. Kubernetes v1.21 added <strong>immutable</strong> Secrets and ConfigMaps:</li>
+</ul>
+<pre class="hl"><code><span class="nt">apiVersion</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">v1</span>
+<span class="nt">kind</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">Secret</span>
+<span class="c1"># ...</span>
+<span class="nt">data</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">namespace</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">ZGVmYXVsdA==</span>
+<span class="nt">immutable</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">true</span>
+</code></pre>
+<ul>
+<li>Changes then need a new Secret and new pods.</li>
+<li>Root on a node can read every Secret of every pod there, so a node is as powerful as all its workloads' identities.</li>
+</ul>
+<p><img src="/book-digest/hacking-kubernetes/img/hk-06-tokens.svg" alt="Tokens" loading="lazy" /></p>
+<ul>
+<li><strong>Bound service account tokens</strong>
+<ul>
+<li>are full JWTs with expiry and audience, requested by the kubelet and issued by the API server</li>
+<li>The <strong>NodeAuthorizer</strong> lets a kubelet request tokens only for its own pods, shrinking blast radius and exploitation window.</li>
+</ul>
+</li>
+</ul>
+<h3 id="attacking-mounted-secrets">Attacking mounted Secrets</h3>
+<ul>
+<li><strong>Service account abuse</strong> is a popular escalation: an attacker in a pod checks for a token, then lists permissions with <code>kubectl auth can-i --list</code> (via the self-subject review APIs) or <strong>rakkess</strong>, which shows a table of allowed verbs per resource.</li>
+<li>This is how identity works, not a bug
+<ul>
+<li>the risk is non-expiring tokens and reachability. Firewall pods that do not talk to the API server with network policy. Operators need API access, so review their permissions closely.</li>
+</ul>
+</li>
+</ul>
+<h2 id="storage-concepts">Storage concepts</h2>
+<h3 id="container-storage-interface">Container Storage Interface</h3>
+<ul>
+<li><strong>CSI</strong>
+<ul>
+<li>drivers integrate block and file storage (managed cloud storage, Ceph, NAS, hardware). They propagate mounts</li>
+<li>when the host reflects mounts made in the container it is <strong>bidirectional mount propagation</strong>.</li>
+</ul>
+</li>
+</ul>
+<h3 id="projected-volumes">Projected volumes</h3>
+<ul>
+<li>Projected volumes bring API server or kubelet data into the pod from the same namespace:</li>
+</ul>
+<table>
+<thead>
+<tr>
+<th>Type</th>
+<th>Provides</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Secret</td>
+<td>Secret objects</td>
+</tr>
+<tr>
+<td>downwardAPI</td>
+<td>pod or node metadata: labels, annotations, limits, IPs, service account and node names</td>
+</tr>
+<tr>
+<td>ConfigMap</td>
+<td>ConfigMap objects</td>
+</tr>
+<tr>
+<td>serviceAccountToken</td>
+<td>a service account token</td>
+</tr>
+</tbody>
+</table>
+<ul>
+<li>A projected token can move to a non-default path with its own audience and expiry, so kubectl does not auto-discover it. The book calls this obscurity, not a security boundary:</li>
+</ul>
+<pre class="hl"><code><span class="nt">apiVersion</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">v1</span>
+<span class="nt">kind</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">Pod</span>
+<span class="nt">metadata</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">sa-token-test</span>
+<span class="nt">spec</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">containers</span><span class="p">:</span>
+<span class="w">    </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">container-test</span>
+<span class="w">      </span><span class="nt">image</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">busybox</span>
+<span class="w">      </span><span class="nt">volumeMounts</span><span class="p">:</span>
+<span class="w">        </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">token-vol</span>
+<span class="w">          </span><span class="nt">mountPath</span><span class="p">:</span><span class="w"> </span><span class="s">"/service-account"</span>
+<span class="w">          </span><span class="nt">readOnly</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">true</span>
+<span class="w">  </span><span class="nt">volumes</span><span class="p">:</span>
+<span class="w">    </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">token-vol</span>
+<span class="w">      </span><span class="nt">projected</span><span class="p">:</span>
+<span class="w">        </span><span class="nt">sources</span><span class="p">:</span>
+<span class="w">          </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">serviceAccountToken</span><span class="p">:</span>
+<span class="w">              </span><span class="nt">audience</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">api</span>
+<span class="w">              </span><span class="nt">expirationSeconds</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">3600</span>
+<span class="w">              </span><span class="nt">path</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">token</span>
+</code></pre>
+<ul>
+<li>Attackers want any mounted volume holding user data and passwords, personal data, an app's secret sauce, or anything of financial value.</li>
+</ul>
+<h3 id="attacking-volumes">Attacking volumes</h3>
+<ul>
+<li>Controlling a pod means impersonating it
+<ul>
+<li>The token at <code>/var/run/secrets/kubernetes.io/serviceaccount</code> is mounted into every replica, so it acts like a role (GCP Workload Identity calls it a &quot;workload identity pool&quot;), and may unlock cloud IAM for SQL, storage, images and backups.</li>
+</ul>
+</li>
+<li>Run network-facing processes with least privilege so a socket exploit gives little; escalating inside a container is hard work and raises detection odds.</li>
+<li>Example:
+<ul>
+<li>a <code>/cache</code> volume where the app user can write <code>.tmp/</code> but root owns <code>hft/</code></li>
+<li>If the app user could write <code>hft/</code>, they could poison the cache for every pod sharing it, or plant a backdoor for any pod that executes from it.</li>
+</ul>
+</li>
+<li>Kubelet following symlinks as root in <code>/var/log</code> via the <code>/logs</code> endpoint (a HackerOne report) shows out-of-context symlink resolution as an exfiltration route.</li>
+<li>Containers should run only what their image bundles; verify checksums of anything else. Avoid setuid binaries; use init containers for privileged setup.</li>
+<li>With stolen credentials an attacker may mount the volume into a rogue pod, so admission control is the last line
+<ul>
+<li>blocking rootful pods helps. Drop to an unprivileged user in the Dockerfile.</li>
+</ul>
+</li>
+</ul>
+<h3 id="the-dangers-of-host-mounts">The dangers of host mounts</h3>
+<ul>
+<li>Aqua (2019) showed a root pod mounting the node's <code>/var/log</code> could expose the whole host filesystem to anyone able to read its logs. Mounting a subdirectory does not confine symlinks.</li>
+<li>The kube-pod-escape demo shows a writable <code>/var/log</code> hostPath leading to host access, and a write to <code>/etc/kubernetes/manifests/</code> makes the kubelet start an attacker's static pod. Container security tools block this
+<ul>
+<li>vanilla Kubernetes does not.</li>
+</ul>
+</li>
+</ul>
+<h3 id="other-secrets-and-exfiltrating-from-datastores">Other Secrets and exfiltrating from datastores</h3>
+<ul>
+<li>Pods also receive SSH and GPG keys, Kerberos and Vault tokens and other credentials, as mounts or environment variables.</li>
+<li><strong>Environment variables</strong>
+<ul>
+<li>are inherited and visible to the same user's processes, so a single <code>env</code> dump sent to an attacker's endpoint exfiltrates them all</li>
+<li>Files are marginally harder because of permissions, which matters for volumes shared between containers.</li>
+</ul>
+</li>
+<li>Admission policy can ban host mounts or force read-only paths (chapter 8).</li>
+</ul>
+<h2 id="summary-points">Summary points</h2>
+<ul>
+<li>Assume compromise: hardened build and deployment, workload identity scoped per pod, dedicated cloud service accounts with limited access.</li>
+<li>Encrypt data at rest, in etcd and in consuming pods; network-facing pods with valuable mounts are the top targets.</li>
+</ul>
+<details class="callout c-note"><summary>Terms to carry forward</summary><div class="callout-body">
+<ul>
+<li><strong>OverlayFS</strong>: merged layers with a copy-on-write top layer.</li>
+<li><strong>tmpfs</strong>: in-memory filesystem used for Secrets and masking.</li>
+<li><strong>hostPath</strong>: a host directory mounted into a pod.</li>
+<li><strong>hostPID</strong>: pod sharing the host's PID namespace.</li>
+<li><strong>Bound SA token</strong>: expiring, audience-scoped service account JWT.</li>
+<li><strong>Projected volume</strong>: Secrets, ConfigMaps, downward API and tokens in one mount.</li>
+</ul>
+</div></details>
+<h2 id="q-a">Q&amp;A</h2>
+<h2 id="source">Source</h2>
+<ul>
+<li>Andrew Martin and Michael Hausenblas, <em>Hacking Kubernetes</em> (O'Reilly Media, 2021), chapter 6: <a href="https://learning.oreilly.com/library/view/hacking-kubernetes/9781492081722/ch06.html" target="_blank" rel="noopener noreferrer">https://learning.oreilly.com/library/view/hacking-kubernetes/9781492081722/ch06.html</a></li>
+<li>NVD, CVE-2019-5736: <a href="https://nvd.nist.gov/vuln/detail/CVE-2019-5736" target="_blank" rel="noopener noreferrer">https://nvd.nist.gov/vuln/detail/CVE-2019-5736</a></li>
+<li>NVD, CVE-2017-1000117: <a href="https://nvd.nist.gov/vuln/detail/CVE-2017-1000117" target="_blank" rel="noopener noreferrer">https://nvd.nist.gov/vuln/detail/CVE-2017-1000117</a></li>
+<li>LWN, &quot;A container-confinement breakout&quot;: <a href="https://lwn.net/Articles/781013/" target="_blank" rel="noopener noreferrer">https://lwn.net/Articles/781013/</a></li>
+<li>Kubernetes Secrets: <a href="https://kubernetes.io/docs/concepts/configuration/secret/" target="_blank" rel="noopener noreferrer">https://kubernetes.io/docs/concepts/configuration/secret/</a></li>
+<li>Kubernetes encrypting Secret data at rest: <a href="https://kubernetes.io/docs/tasks/administer-cluster/encrypt-data/" target="_blank" rel="noopener noreferrer">https://kubernetes.io/docs/tasks/administer-cluster/encrypt-data/</a></li>
+<li>Kubernetes projected volumes: <a href="https://kubernetes.io/docs/concepts/storage/projected-volumes/" target="_blank" rel="noopener noreferrer">https://kubernetes.io/docs/concepts/storage/projected-volumes/</a></li>
+<li>Kubernetes volumes: <a href="https://kubernetes.io/docs/concepts/storage/volumes/" target="_blank" rel="noopener noreferrer">https://kubernetes.io/docs/concepts/storage/volumes/</a></li>
+<li>rakkess: <a href="https://github.com/corneliusweig/rakkess" target="_blank" rel="noopener noreferrer">https://github.com/corneliusweig/rakkess</a></li>
+<li>kube-pod-escape: <a href="https://github.com/danielsagi/kube-pod-escape" target="_blank" rel="noopener noreferrer">https://github.com/danielsagi/kube-pod-escape</a></li>
+<li>Aqua, pod escape via log mounts: <a href="https://www.aquasec.com/blog/kubernetes-security-pod-escape-log-mounts/" target="_blank" rel="noopener noreferrer">https://www.aquasec.com/blog/kubernetes-security-pod-escape-log-mounts/</a> (unverified, blocked automated check)</li>
+<li>Other references (Compendium of Container Escapes, HackerOne report, Duffie Cooley tweet) are linked in the book; URLs not captured.</li>
+</ul>
+<h2 id="related">Related</h2>
+<ul>
+<li><a href="/book-digest/hacking-kubernetes/hk-02-pod-level-resources/">Hacking Kubernetes 2: Pod-Level Resources</a></li>
+<li><a href="/book-digest/hacking-kubernetes/hk-07-hard-multitenancy/">Hacking Kubernetes 7: Hard Multitenancy</a></li>
+<li><a href="/book-digest/hacking-kubernetes/hk-08-policy/">Hacking Kubernetes 8: Policy</a></li>
+</ul>
+<nav class="pager"><a href="/book-digest/hacking-kubernetes/hk-05-networking/">&larr; Hacking Kubernetes 5: Networking</a><a href="/book-digest/hacking-kubernetes/">Contents</a><a href="/book-digest/hacking-kubernetes/hk-07-hard-multitenancy/">Hacking Kubernetes 7: Hard Multitenancy &rarr;</a></nav></main>
+<style>
+main img{cursor:zoom-in}
+#zb{position:fixed;inset:0;background:rgba(0,0,0,.92);z-index:9999;display:none;touch-action:none;overflow:hidden}
+#zb img{position:absolute;left:0;top:0;transform-origin:0 0;max-width:none;background:#fff;border-radius:6px;user-select:none;-webkit-user-drag:none;cursor:grab}
+#zx{position:fixed;top:10px;right:12px;z-index:10000;display:none;font:600 15px system-ui;color:#fff;background:rgba(255,255,255,.18);border:0;border-radius:20px;padding:8px 14px}
+</style>
+<div id="zb"></div><button id="zx" aria-label="Close">Close</button>
+<script>
+(function(){
+var zb=document.getElementById('zb'),zx=document.getElementById('zx'),im=null,s=1,x=0,y=0,mn=1,P={},d0=0,s0=1,last=0,moved=false;
+function ap(){im.style.transform='translate('+x+'px,'+y+'px) scale('+s+')';}
+function fit(){var W=zb.clientWidth,H=zb.clientHeight,w=im.naturalWidth||W,h=im.naturalHeight||H;mn=Math.min(W/w,H/h,1);im.style.width=w+'px';im.style.height=h+'px';s=mn;x=(W-w*s)/2;y=(H-h*s)/2;ap();}
+function clamp(){var W=zb.clientWidth,H=zb.clientHeight,w=im.naturalWidth*s,h=im.naturalHeight*s;x=w<=W?(W-w)/2:Math.min(0,Math.max(W-w,x));y=h<=H?(H-h)/2:Math.min(0,Math.max(H-h,y));}
+function zoomAt(cx,cy,ns){ns=Math.max(mn,Math.min(ns,mn*8));x=cx-(cx-x)*ns/s;y=cy-(cy-y)*ns/s;s=ns;clamp();ap();}
+function open(src,alt){im=new Image();im.alt=alt||'';im.draggable=false;zb.innerHTML='';zb.appendChild(im);zb.style.display='block';zx.style.display='block';document.body.style.overflow='hidden';im.onload=fit;im.src=src;if(im.complete&&im.naturalWidth)fit();}
+function close(){zb.style.display='none';zx.style.display='none';zb.innerHTML='';document.body.style.overflow='';P={};}
+document.addEventListener('click',function(e){var t=e.target;if(t.tagName==='IMG'&&t.closest('main')&&zb.style.display!=='block'){e.preventDefault();open(t.currentSrc||t.src,t.alt);}});
+zx.addEventListener('click',close);
+document.addEventListener('keydown',function(e){if(e.key==='Escape')close();});
+zb.addEventListener('wheel',function(e){e.preventDefault();zoomAt(e.clientX,e.clientY,s*(e.deltaY<0?1.15:1/1.15));},{passive:false});
+zb.addEventListener('pointerdown',function(e){zb.setPointerCapture(e.pointerId);P[e.pointerId]={x:e.clientX,y:e.clientY};moved=false;var k=Object.keys(P);if(k.length===2){var a=P[k[0]],b=P[k[1]];d0=Math.hypot(a.x-b.x,a.y-b.y);s0=s;}});
+zb.addEventListener('pointermove',function(e){if(!P[e.pointerId])return;var k=Object.keys(P),o=P[e.pointerId];if(k.length===1){x+=e.clientX-o.x;y+=e.clientY-o.y;if(Math.abs(e.clientX-o.x)+Math.abs(e.clientY-o.y)>2)moved=true;P[e.pointerId]={x:e.clientX,y:e.clientY};clamp();ap();}else if(k.length===2){P[e.pointerId]={x:e.clientX,y:e.clientY};var a=P[k[0]],b=P[k[1]];moved=true;zoomAt((a.x+b.x)/2,(a.y+b.y)/2,s0*Math.hypot(a.x-b.x,a.y-b.y)/d0);}});
+function up(e){if(!P[e.pointerId])return;var wasOne=Object.keys(P).length===1;delete P[e.pointerId];if(wasOne&&!moved){var n=Date.now();if(n-last<300){zoomAt(e.clientX,e.clientY,s>mn*1.5?mn:mn*3);last=0;}else last=n;}}
+zb.addEventListener('pointerup',up);zb.addEventListener('pointercancel',function(e){delete P[e.pointerId];});
+})();
+</script>
+<script>
+(function(){var d=document.documentElement,b=document.getElementById('th');if(!b)return;
+var mq=window.matchMedia?matchMedia('(prefers-color-scheme: dark)'):null;
+function cur(){return d.getAttribute('data-theme')||(mq&&mq.matches?'dark':'light');}
+function lab(){b.textContent=cur()==='dark'?'Light':'Dark';}
+b.addEventListener('click',function(){var n=cur()==='dark'?'light':'dark';d.setAttribute('data-theme',n);try{localStorage.setItem('theme',n);}catch(e){}lab();});
+if(mq&&mq.addEventListener)mq.addEventListener('change',lab);lab();})();
+</script>
+<script>
+(function(){
+var h=document.documentElement;
+if(!/(^|\s)k(\s|$)/.test(h.className))return;
+try{
+var main=document.querySelector('main');if(!main)return;
+var G=32,W=0,PH=0,pg=0,np=1,fs=1.25,KEY='kpg:'+location.pathname,tm=null;
+function ls(k,v){try{if(v===undefined)return localStorage.getItem(k);localStorage.setItem(k,v);}catch(e){}return null;}
+var s0=parseFloat(ls('kfs'));if(s0>0.8&&s0<2.6)fs=s0;
+var kpn=main.querySelector('#kpn'),dP=kpn?kpn.getAttribute('data-prev'):'',dN=kpn?kpn.getAttribute('data-next'):'',lP=kpn?kpn.getAttribute('data-pl'):'',lN=kpn?kpn.getAttribute('data-nl'):'';
+var kp=document.createElement('div');kp.id='kp';
+while(main.firstChild)kp.appendChild(main.firstChild);
+main.appendChild(kp);
+var f=document.createElement('div');f.id='kf';
+// One bar at the top, so the whole screen below it is for reading: the site's own links (Index, Contents) first, then the page controls
+var nav='',tl=document.querySelectorAll('.top a.btn');
+for(var t=0;t<tl.length;t++){if(tl[t].id==='kt'||tl[t].getAttribute('aria-label'))continue;nav+='<a href="'+tl[t].getAttribute('href')+'">'+(tl[t].textContent||'').replace(/^\s*\u2630\s*/,'')+'</a>';}
+f.innerHTML=nav+'<button id="kfm" type="button">A&minus;</button><button id="kfp" type="button">A+</button><button id="kpv" type="button">&lsaquo; Back</button><span id="kn">1 / 1</span><button id="knx" type="button">Next &rsaquo;</button><a href="?kindle=0">Exit</a>';
+main.parentNode.insertBefore(f,main);
+h.className+=' kp';
+var kn=document.getElementById('kn'),bp=document.getElementById('kpv'),bn=document.getElementById('knx');
+function lay(keep){
+  var fr=np>1?pg/(np-1):0;
+  document.body.style.height=window.innerHeight+'px';
+  document.body.style.fontSize=fs+'em';
+  var cs=getComputedStyle(main);
+  W=Math.floor(main.clientWidth-parseFloat(cs.paddingLeft)-parseFloat(cs.paddingRight));
+  PH=Math.floor(main.clientHeight-parseFloat(cs.paddingTop)-parseFloat(cs.paddingBottom));
+  if(W<100||PH<100)return;
+  kp.style.width=W+'px';kp.style.height=PH+'px';
+  kp.style.webkitColumnWidth=W+'px';kp.style.columnWidth=W+'px';
+  kp.style.webkitColumnGap=G+'px';kp.style.columnGap=G+'px';
+  var im=kp.getElementsByTagName('img');
+  for(var i=0;i<im.length;i++)im[i].style.maxHeight=(PH-12)+'px';
+  var r0=kp.getBoundingClientRect().left,le=kp.lastElementChild,rt=le?le.getBoundingClientRect().right-r0:0;
+  var w=Math.max(kp.scrollWidth,rt);
+  np=Math.max(1,Math.ceil((w+G-4)/(W+G)));
+  pg=keep===false?pg:Math.round(fr*(np-1));
+  pg=Math.max(0,Math.min(np-1,pg));
+}
+function show(){
+  var tx='translateX('+(-pg*(W+G))+'px)';
+  kp.style.webkitTransform=tx;kp.style.transform=tx;
+  kn.textContent=(pg+1)+' / '+np;
+  bp.disabled=pg<=0&&!dP;bn.disabled=pg>=np-1&&!dN;
+  bp.innerHTML=(pg<=0&&dP)?'&lsaquo; Previous '+lP:'&lsaquo; Back';
+  bn.innerHTML=(pg>=np-1&&dN)?'Next '+lN+' &rsaquo;':'Next &rsaquo;';
+  main.scrollLeft=0;main.scrollTop=0;window.scrollTo(0,0);
+  ls(KEY,np>1?String(pg/(np-1)):'0');
+}
+function go(n){pg=Math.max(0,Math.min(np-1,n));show();}
+// At the last page Next goes on to the next chapter (or the next book); at the first page Back goes to the end of the previous one
+function leave(href,toEnd){try{var u=document.createElement('a');u.href=href;ls('kpg:'+u.pathname,toEnd?'1':'0');}catch(e){}location.href=href;}
+function nextP(){if(pg<np-1)go(pg+1);else if(dN)leave(dN,false);}
+function prevP(){if(pg>0)go(pg-1);else if(dP)leave(dP,true);}
+function sched(){clearTimeout(tm);tm=setTimeout(function(){lay(true);show();},60);}
+function toId(id){
+  var el=id&&document.getElementById(id);if(!el)return false;
+  var d=el.getBoundingClientRect().left-kp.getBoundingClientRect().left;
+  go(Math.floor((d+2)/(W+G)));return true;
+}
+function closest(n,sel){
+  var m=Element.prototype.matches||Element.prototype.webkitMatchesSelector||Element.prototype.msMatchesSelector;
+  while(n&&n.nodeType===1){if(m.call(n,sel))return n;n=n.parentNode;}
+  return null;
+}
+lay(false);
+var hid=location.hash?decodeURIComponent(location.hash.slice(1)):'';
+if(!(hid&&toId(hid))){
+  var sv=parseFloat(ls(KEY));
+  if(sv>=0&&sv<=1)pg=Math.round(sv*(np-1));
+  show();
+}
+document.addEventListener('click',function(e){
+  var n=e.target,a=closest(n,'a[href^="#"]');
+  if(a&&closest(a,'#kp')){e.preventDefault();toId(decodeURIComponent(a.getAttribute('href').slice(1)));return;}
+  if(closest(n,'a,button,summary,input,#kf,#zb,#zx,.top')||n.tagName==='IMG')return;
+  if(e.clientX/window.innerWidth<0.3)prevP();else nextP();
+});
+bp.addEventListener('click',prevP);
+bn.addEventListener('click',nextP);
+document.getElementById('kfm').addEventListener('click',function(){fs=Math.max(0.9,Math.round((fs-0.1)*10)/10);ls('kfs',String(fs));lay(true);show();});
+document.getElementById('kfp').addEventListener('click',function(){fs=Math.min(2.4,Math.round((fs+0.1)*10)/10);ls('kfs',String(fs));lay(true);show();});
+document.addEventListener('keydown',function(e){
+  var k=e.key;
+  if(k==='ArrowRight'||k==='PageDown'||k===' ')nextP();
+  else if(k==='ArrowLeft'||k==='PageUp')prevP();
+});
+main.addEventListener('scroll',function(){main.scrollLeft=0;main.scrollTop=0;});
+window.addEventListener('resize',sched);window.addEventListener('orientationchange',sched);window.addEventListener('load',sched);
+document.addEventListener('toggle',sched,true);
+kp.addEventListener('load',function(e){if(e.target&&e.target.tagName==='IMG')sched();},true);
+}catch(err){h.className=h.className.replace(/(^|\s)kp(\s|$)/,' ');}
+})();
+</script></body></html>

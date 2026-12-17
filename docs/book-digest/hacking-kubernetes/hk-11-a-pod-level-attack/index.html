@@ -1,0 +1,324 @@
+<!doctype html>
+<html lang="en-GB"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex,nofollow,noarchive,nosnippet">
+<meta name="referrer" content="no-referrer">
+<title>Hacking Kubernetes 11: Appendix A, A Pod-Level Attack</title>
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/book-digest/style.css">
+<script>
+(function(){var d=document.documentElement,q=location.search,m=null;
+try{var th=localStorage.getItem('theme');if(th=='dark'||th=='light')d.setAttribute('data-theme',th);}catch(e){}
+try{if(/[?&]kindle=1/.test(q)){localStorage.setItem('kmode','1');document.cookie='kmode=1;path=/book-digest;max-age=31536000';}
+else if(/[?&]kindle=0/.test(q)){localStorage.setItem('kmode','0');document.cookie='kmode=0;path=/book-digest;max-age=31536000';}}catch(e){}
+try{m=localStorage.getItem('kmode');}catch(e){}
+if(m===null){var c=document.cookie.match(/(?:^|; )kmode=(\d)/);if(c)m=c[1];}
+if(/[?&]kindle=1/.test(q))m='1';else if(/[?&]kindle=0/.test(q))m='0';
+if(m==='1'||(m!=='0'&&/Kindle|Silk|KF[A-Z]{2,}|Kobo/i.test(navigator.userAgent))){d.className+=' k';d.setAttribute('data-theme','light');}})();
+</script></head><body>
+<div class="top"><a class="btn" href="/book-digest/">&#9776; Index</a><a class="btn" href="/book-digest/hacking-kubernetes/">Contents</a><span class="ttl">Hacking Kubernetes</span><span class="sp"></span><a class="btn" href="/book-digest/hacking-kubernetes/hk-10-organizations/" aria-label="Previous">&lsaquo; Prev</a><a class="btn" href="/book-digest/hacking-kubernetes/hk-12-resources/" aria-label="Next">Next &rsaquo;</a><button class="btn" id="th" type="button" title="Switch between light and dark theme">Dark</button><a class="btn" id="kt" href="?kindle=1" title="Page-turning view for e-readers">Kindle</a></div>
+<main>
+<div id="kpn" hidden data-prev="/book-digest/hacking-kubernetes/hk-10-organizations/" data-pl="chapter" data-next="/book-digest/hacking-kubernetes/hk-12-resources/" data-nl="chapter"></div><h1 id="hacking-kubernetes-11-appendix-a-a-pod-level-attack">Hacking Kubernetes 11: Appendix A, A Pod-Level Attack</h1>
+<p>Source: Andrew Martin and Michael Hausenblas, <em>Hacking Kubernetes</em> (O'Reilly, 2021), Appendix A. Previous: <a href="/book-digest/hacking-kubernetes/hk-10-organizations/">Hacking Kubernetes 10: Organizations</a>. Next: <a href="/book-digest/hacking-kubernetes/hk-12-resources/">Hacking Kubernetes 12: Appendix B, Resources</a>.</p>
+<div class="callout c-abstract"><div class="callout-title">Takeaways</div><div class="callout-body">
+<ul>
+<li>The appendix walks through what an attacker inspects after gaining code execution in a pod (chapter 2's threat). This note keeps it at <strong>concept level</strong>, as a defender's checklist.</li>
+<li>The kernel freely tells a process about its confinement: cgroups, UID, <strong>capabilities</strong>, seccomp and LSM status. Debug tools and network clients in the image make this easier.</li>
+<li><strong>Environment variables</strong> are a poor home for Secrets; mount them as read-only <strong>tmpfs files</strong> instead.</li>
+<li>The richest targets are <strong>runtime sockets</strong>, <strong>service account tokens</strong> and writable <strong>hostPath</strong> mounts; avoid them or make them read-only.</li>
+<li>Untrusted images can attack the runtime or clients (CVE-2019-16884, CVE-2019-5736, <code>kubectl cp</code> CVEs); run rootless, non-root, with <code>allowPrivilegeEscalation: false</code>.</li>
+</ul>
+</div></div>
+<p><img src="/book-digest/hacking-kubernetes/img/hk-11-map.svg" alt="Map" loading="lazy" /></p>
+<ul>
+<li>The book's cluster attack map describes a journey without a guaranteed end. Its advice to defenders: observe methodically, build your own library of attacks and patterns, and persist.</li>
+</ul>
+<h2 id="filesystem">Filesystem</h2>
+<p><img src="/book-digest/hacking-kubernetes/img/hk-11-recon.svg" alt="Recon" loading="lazy" /></p>
+<ul>
+<li><code>/proc/self/cgroup</code> shows <code>kubepods</code> paths, revealing Kubernetes (and QoS class, e.g. <code>besteffort</code>).</li>
+<li><code>/proc/self/status</code> exposes UID, the capability sets (<code>CapInh</code>, <code>CapPrm</code>, <code>CapEff</code>, <code>CapBnd</code>, <code>CapAmb</code>), <code>NoNewPrivs</code> and <code>Seccomp</code>. <code>capsh --decode</code> turns a mask into names
+<ul>
+<li>a mask of <code>0000003fffffffff</code> decodes to every capability including <code>cap_sys_admin</code> and <code>cap_sys_module</code>, the signature of a privileged container.</li>
+</ul>
+</li>
+<li>Other tools:
+<ul>
+<li><code>capsh --print</code>, <code>getpcaps</code>, <code>filecap</code>, <code>pscap</code>, <code>captest</code></li>
+<li>Jess Frazelle's <strong>amicontained</strong> summarises runtime, namespaces, AppArmor profile, capabilities, seccomp state and blocked system calls</li>
+<li>The book downloads it with a checksum check, which itself needs internet access.</li>
+</ul>
+</li>
+<li>Defences:
+<ul>
+<li>ship no debugging tools, <code>curl</code>, <code>wget</code> or networked interpreters in production images; use static, slim or distroless images;</li>
+<li>deny unneeded egress; air-gapped clusters block tool downloads at an admin cost;</li>
+<li>immutable root filesystems (the book notes attackers write to non-standard paths to get around them).</li>
+</ul>
+</li>
+<li><code>free -m</code> shows host memory, not cgroup limits (<code>/sys/fs/cgroup/memory/memory.limit_in_bytes</code> shows the real limit)
+<ul>
+<li>Set cgroup limits against DoS, but cgroups are not a security boundary: Felix Wilhelm showed a tweet-sized cgroups v1 escape from a privileged pod</li>
+<li>The book expects cgroups v2 (more secure, needed for rootless) to be the default in most distributions from 2022.</li>
+</ul>
+</li>
+<li>Large DDoS belongs to network equipment in front of the cluster; the book cites Google absorbing a 2.54 Tbps attack in September 2017.</li>
+</ul>
+<h3 id="environment-variables">Environment variables</h3>
+<ul>
+<li>Kubernetes injects service discovery variables (e.g. <code>CARTSERVICE_PORT=tcp://10.3.251.123:7070</code>, <code>KUBERNETES_PORT</code>), mapping the app's neighbours for an attacker.</li>
+<li>The Twelve-Factor App recommends config in the environment, but env vars are readable by the same user or root via <code>/proc/&lt;pid&gt;/environ</code>, are often dumped on crash into logs, and are not updated when the Secret changes.</li>
+</ul>
+<p><img src="/book-digest/hacking-kubernetes/img/hk-11-envfile.svg" alt="Env vs file" loading="lazy" /></p>
+<ul>
+<li>Mount Secrets as read-only files instead; the path must be found rather than read by automation, and values refresh after the kubelet sync period:</li>
+</ul>
+<pre class="hl"><code><span class="nt">apiVersion</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">v1</span>
+<span class="nt">kind</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">Pod</span>
+<span class="nt">metadata</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">mypod</span>
+<span class="nt">spec</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">containers</span><span class="p">:</span>
+<span class="w">    </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">mypod</span>
+<span class="w">      </span><span class="nt">image</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">redis</span>
+<span class="w">      </span><span class="nt">volumeMounts</span><span class="p">:</span>
+<span class="w">        </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">foo</span>
+<span class="w">          </span><span class="nt">mountPath</span><span class="p">:</span><span class="w"> </span><span class="s">"/etc/foo"</span>
+<span class="w">          </span><span class="nt">readOnly</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">true</span>
+<span class="w">  </span><span class="nt">volumes</span><span class="p">:</span>
+<span class="w">    </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">foo</span>
+<span class="w">      </span><span class="nt">secret</span><span class="p">:</span>
+<span class="w">        </span><span class="nt">secretName</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">mysecret</span>
+</code></pre>
+<h2 id="tmpfs">tmpfs</h2>
+<ul>
+<li>Every device, filesystem or socket shared into a container raises breakout risk; containers are safest sharing nothing.</li>
+<li><code>mount | grep overlay</code> fingerprints the runtime: containerd snapshot paths under <code>/var/lib/containerd/io.containerd.snapshotter.v1.overlayfs/</code>, or Docker's <code>/var/lib/docker/overlay2/</code>
+<ul>
+<li><code>df</code> shows tmpfs masking in <code>/proc</code> and <code>/sys</code>.</li>
+</ul>
+</li>
+<li>Mounts that attract attackers:
+<ul>
+<li>a host <strong>runtime socket</strong> (<code>/run/docker.sock</code>): the easiest breakout, since it can start a privileged container;</li>
+<li><strong>service account tokens</strong> under <code>/run/secrets/kubernetes.io/serviceaccount</code>, which may carry escalating RBAC;</li>
+<li>writable host-mounted Secret volumes (e.g. <code>/etc/secret-volume</code>).</li>
+</ul>
+</li>
+<li>Host root sees every pod's mounted Secrets under <code>/var/lib/kubelet/pods/.../volumes/kubernetes.io~secret/</code>. The book shows a shell helper that turns such a directory into a kubeconfig to act as that service account (not reproduced)
+<ul>
+<li>the defence is protecting nodes and minimising SA permissions (chapter 8).</li>
+</ul>
+</li>
+</ul>
+<h2 id="host-mounts">Host mounts</h2>
+<ul>
+<li><strong>hostPath</strong>
+<ul>
+<li>mounts a host path, commonly <code>/var/log</code> for log collection, plus datastore persistence, static data and caches. Avoid it</li>
+<li>if needed, scope to one file or directory and mount read-only.</li>
+</ul>
+</li>
+<li>Costs and risks:
+<ul>
+<li>couples workloads to a node, hurting scaling and resilience;</li>
+<li>symlinks resolved on the host: CVE-2017-1002101 let a container explore the host filesystem behind a mount;</li>
+<li>host sockets allow starting a privileged container;</li>
+<li>sensitive host files may enable pivots to network services.</li>
+</ul>
+</li>
+<li>hostPath volumes are owned <code>root:root</code> and writable on the host partition, so run containers as non-root and set host permissions
+<ul>
+<li>If admission control restricts hostPath to certain directories, those mounts must be <code>readOnly</code>, or new symlinks can traverse the host.</li>
+</ul>
+</li>
+<li>Prefer external services (object stores, databases outside the cluster) for state, unless bandwidth or latency rules them out.</li>
+</ul>
+<h2 id="hostile-containers">Hostile containers</h2>
+<ul>
+<li>A hostile container is attacker-controlled:
+<ul>
+<li>created with stolen Kubernetes access, built from a trojanised image (e.g. via dockerscan), or taken over after deployment</li>
+<li>It can attack the orchestrator, runtime or clients.</li>
+</ul>
+</li>
+<li><strong>CVE-2019-16884</strong>:
+<ul>
+<li>an image declaring a <code>VOLUME</code> over the paths AppArmor uses for configuration could disable AppArmor at runtime (proof of concept not reproduced)</li>
+<li>Less serious when AppArmor is one of several layers.</li>
+</ul>
+</li>
+<li><strong>CVE-2019-5736</strong> needs an image with a maliciously linked <code>ENTRYPOINT</code>, so it cannot be run in an already started container (see <a href="/book-digest/hacking-kubernetes/hk-06-storage/">Hacking Kubernetes 6: Storage</a>).</li>
+<li><strong><code>kubectl cp</code></strong> CVEs (CVE-2018-1002100, CVE-2019-11249): kubectl trusted the <code>tar</code> output from inside the container, so a malicious <code>tar</code> could overwrite files on the operator's machine.</li>
+<li>Treat any container not built from trusted components as untrusted.</li>
+</ul>
+<h2 id="runtime">Runtime</h2>
+<ul>
+<li>In CVE-2019-5736 the container process is a child of root-run runc, so it can use runc's permissions to overwrite runc
+<ul>
+<li>Remove root from the runtime: runc and Podman both run rootless (chapter 3).</li>
+</ul>
+</li>
+<li>Inside containers, do not run as root, drop capabilities, and set <code>allowPrivilegeEscalation: false</code>, which sets <code>no_new_privs</code>.</li>
+</ul>
+<h2 id="summary-points">Summary points</h2>
+<ul>
+<li>Assume code execution in a pod and check what it would reveal: capabilities, seccomp, LSM, mounts, env vars.</li>
+<li>Strip images, mount Secrets as read-only files, avoid runtime sockets and writable hostPath, run rootless and non-root.</li>
+</ul>
+<details class="callout c-note"><summary>Terms to carry forward</summary><div class="callout-body">
+<ul>
+<li><strong>Capability sets</strong>: inheritable, permitted, effective, bounding, ambient.</li>
+<li><strong>no_new_privs</strong>: blocks gaining privileges through setuid binaries and similar.</li>
+<li><strong>Hostile container</strong>: one under attacker control.</li>
+<li><strong>Runtime fingerprinting</strong>: identifying containerd or Docker from overlay paths.</li>
+</ul>
+</div></details>
+<h2 id="q-a">Q&amp;A</h2>
+<h2 id="source">Source</h2>
+<ul>
+<li>Andrew Martin and Michael Hausenblas, <em>Hacking Kubernetes</em> (O'Reilly Media, 2021), Appendix A: <a href="https://learning.oreilly.com/library/view/hacking-kubernetes/9781492081722/app01.html" target="_blank" rel="noopener noreferrer">https://learning.oreilly.com/library/view/hacking-kubernetes/9781492081722/app01.html</a></li>
+<li>amicontained: <a href="https://github.com/genuinetools/amicontained" target="_blank" rel="noopener noreferrer">https://github.com/genuinetools/amicontained</a></li>
+<li>The Twelve-Factor App, Config: <a href="https://12factor.net/config" target="_blank" rel="noopener noreferrer">https://12factor.net/config</a></li>
+<li>NVD, CVE-2019-16884: <a href="https://nvd.nist.gov/vuln/detail/CVE-2019-16884" target="_blank" rel="noopener noreferrer">https://nvd.nist.gov/vuln/detail/CVE-2019-16884</a></li>
+<li>NVD, CVE-2017-1002101: <a href="https://nvd.nist.gov/vuln/detail/CVE-2017-1002101" target="_blank" rel="noopener noreferrer">https://nvd.nist.gov/vuln/detail/CVE-2017-1002101</a></li>
+<li>NVD, CVE-2018-1002100: <a href="https://nvd.nist.gov/vuln/detail/CVE-2018-1002100" target="_blank" rel="noopener noreferrer">https://nvd.nist.gov/vuln/detail/CVE-2018-1002100</a></li>
+<li>NVD, CVE-2019-5736: <a href="https://nvd.nist.gov/vuln/detail/CVE-2019-5736" target="_blank" rel="noopener noreferrer">https://nvd.nist.gov/vuln/detail/CVE-2019-5736</a></li>
+<li>Other references (Felix Wilhelm's tweet, the Google DDoS report) are linked in the book; URLs not captured.</li>
+</ul>
+<h2 id="related">Related</h2>
+<ul>
+<li><a href="/book-digest/hacking-kubernetes/hk-02-pod-level-resources/">Hacking Kubernetes 2: Pod-Level Resources</a></li>
+<li><a href="/book-digest/hacking-kubernetes/hk-06-storage/">Hacking Kubernetes 6: Storage</a></li>
+<li><a href="/book-digest/hacking-kubernetes/hk-12-resources/">Hacking Kubernetes 12: Appendix B, Resources</a></li>
+</ul>
+<nav class="pager"><a href="/book-digest/hacking-kubernetes/hk-10-organizations/">&larr; Hacking Kubernetes 10: Organizations</a><a href="/book-digest/hacking-kubernetes/">Contents</a><a href="/book-digest/hacking-kubernetes/hk-12-resources/">Hacking Kubernetes 12: Appendix B, Resources &rarr;</a></nav></main>
+<style>
+main img{cursor:zoom-in}
+#zb{position:fixed;inset:0;background:rgba(0,0,0,.92);z-index:9999;display:none;touch-action:none;overflow:hidden}
+#zb img{position:absolute;left:0;top:0;transform-origin:0 0;max-width:none;background:#fff;border-radius:6px;user-select:none;-webkit-user-drag:none;cursor:grab}
+#zx{position:fixed;top:10px;right:12px;z-index:10000;display:none;font:600 15px system-ui;color:#fff;background:rgba(255,255,255,.18);border:0;border-radius:20px;padding:8px 14px}
+</style>
+<div id="zb"></div><button id="zx" aria-label="Close">Close</button>
+<script>
+(function(){
+var zb=document.getElementById('zb'),zx=document.getElementById('zx'),im=null,s=1,x=0,y=0,mn=1,P={},d0=0,s0=1,last=0,moved=false;
+function ap(){im.style.transform='translate('+x+'px,'+y+'px) scale('+s+')';}
+function fit(){var W=zb.clientWidth,H=zb.clientHeight,w=im.naturalWidth||W,h=im.naturalHeight||H;mn=Math.min(W/w,H/h,1);im.style.width=w+'px';im.style.height=h+'px';s=mn;x=(W-w*s)/2;y=(H-h*s)/2;ap();}
+function clamp(){var W=zb.clientWidth,H=zb.clientHeight,w=im.naturalWidth*s,h=im.naturalHeight*s;x=w<=W?(W-w)/2:Math.min(0,Math.max(W-w,x));y=h<=H?(H-h)/2:Math.min(0,Math.max(H-h,y));}
+function zoomAt(cx,cy,ns){ns=Math.max(mn,Math.min(ns,mn*8));x=cx-(cx-x)*ns/s;y=cy-(cy-y)*ns/s;s=ns;clamp();ap();}
+function open(src,alt){im=new Image();im.alt=alt||'';im.draggable=false;zb.innerHTML='';zb.appendChild(im);zb.style.display='block';zx.style.display='block';document.body.style.overflow='hidden';im.onload=fit;im.src=src;if(im.complete&&im.naturalWidth)fit();}
+function close(){zb.style.display='none';zx.style.display='none';zb.innerHTML='';document.body.style.overflow='';P={};}
+document.addEventListener('click',function(e){var t=e.target;if(t.tagName==='IMG'&&t.closest('main')&&zb.style.display!=='block'){e.preventDefault();open(t.currentSrc||t.src,t.alt);}});
+zx.addEventListener('click',close);
+document.addEventListener('keydown',function(e){if(e.key==='Escape')close();});
+zb.addEventListener('wheel',function(e){e.preventDefault();zoomAt(e.clientX,e.clientY,s*(e.deltaY<0?1.15:1/1.15));},{passive:false});
+zb.addEventListener('pointerdown',function(e){zb.setPointerCapture(e.pointerId);P[e.pointerId]={x:e.clientX,y:e.clientY};moved=false;var k=Object.keys(P);if(k.length===2){var a=P[k[0]],b=P[k[1]];d0=Math.hypot(a.x-b.x,a.y-b.y);s0=s;}});
+zb.addEventListener('pointermove',function(e){if(!P[e.pointerId])return;var k=Object.keys(P),o=P[e.pointerId];if(k.length===1){x+=e.clientX-o.x;y+=e.clientY-o.y;if(Math.abs(e.clientX-o.x)+Math.abs(e.clientY-o.y)>2)moved=true;P[e.pointerId]={x:e.clientX,y:e.clientY};clamp();ap();}else if(k.length===2){P[e.pointerId]={x:e.clientX,y:e.clientY};var a=P[k[0]],b=P[k[1]];moved=true;zoomAt((a.x+b.x)/2,(a.y+b.y)/2,s0*Math.hypot(a.x-b.x,a.y-b.y)/d0);}});
+function up(e){if(!P[e.pointerId])return;var wasOne=Object.keys(P).length===1;delete P[e.pointerId];if(wasOne&&!moved){var n=Date.now();if(n-last<300){zoomAt(e.clientX,e.clientY,s>mn*1.5?mn:mn*3);last=0;}else last=n;}}
+zb.addEventListener('pointerup',up);zb.addEventListener('pointercancel',function(e){delete P[e.pointerId];});
+})();
+</script>
+<script>
+(function(){var d=document.documentElement,b=document.getElementById('th');if(!b)return;
+var mq=window.matchMedia?matchMedia('(prefers-color-scheme: dark)'):null;
+function cur(){return d.getAttribute('data-theme')||(mq&&mq.matches?'dark':'light');}
+function lab(){b.textContent=cur()==='dark'?'Light':'Dark';}
+b.addEventListener('click',function(){var n=cur()==='dark'?'light':'dark';d.setAttribute('data-theme',n);try{localStorage.setItem('theme',n);}catch(e){}lab();});
+if(mq&&mq.addEventListener)mq.addEventListener('change',lab);lab();})();
+</script>
+<script>
+(function(){
+var h=document.documentElement;
+if(!/(^|\s)k(\s|$)/.test(h.className))return;
+try{
+var main=document.querySelector('main');if(!main)return;
+var G=32,W=0,PH=0,pg=0,np=1,fs=1.25,KEY='kpg:'+location.pathname,tm=null;
+function ls(k,v){try{if(v===undefined)return localStorage.getItem(k);localStorage.setItem(k,v);}catch(e){}return null;}
+var s0=parseFloat(ls('kfs'));if(s0>0.8&&s0<2.6)fs=s0;
+var kpn=main.querySelector('#kpn'),dP=kpn?kpn.getAttribute('data-prev'):'',dN=kpn?kpn.getAttribute('data-next'):'',lP=kpn?kpn.getAttribute('data-pl'):'',lN=kpn?kpn.getAttribute('data-nl'):'';
+var kp=document.createElement('div');kp.id='kp';
+while(main.firstChild)kp.appendChild(main.firstChild);
+main.appendChild(kp);
+var f=document.createElement('div');f.id='kf';
+// One bar at the top, so the whole screen below it is for reading: the site's own links (Index, Contents) first, then the page controls
+var nav='',tl=document.querySelectorAll('.top a.btn');
+for(var t=0;t<tl.length;t++){if(tl[t].id==='kt'||tl[t].getAttribute('aria-label'))continue;nav+='<a href="'+tl[t].getAttribute('href')+'">'+(tl[t].textContent||'').replace(/^\s*\u2630\s*/,'')+'</a>';}
+f.innerHTML=nav+'<button id="kfm" type="button">A&minus;</button><button id="kfp" type="button">A+</button><button id="kpv" type="button">&lsaquo; Back</button><span id="kn">1 / 1</span><button id="knx" type="button">Next &rsaquo;</button><a href="?kindle=0">Exit</a>';
+main.parentNode.insertBefore(f,main);
+h.className+=' kp';
+var kn=document.getElementById('kn'),bp=document.getElementById('kpv'),bn=document.getElementById('knx');
+function lay(keep){
+  var fr=np>1?pg/(np-1):0;
+  document.body.style.height=window.innerHeight+'px';
+  document.body.style.fontSize=fs+'em';
+  var cs=getComputedStyle(main);
+  W=Math.floor(main.clientWidth-parseFloat(cs.paddingLeft)-parseFloat(cs.paddingRight));
+  PH=Math.floor(main.clientHeight-parseFloat(cs.paddingTop)-parseFloat(cs.paddingBottom));
+  if(W<100||PH<100)return;
+  kp.style.width=W+'px';kp.style.height=PH+'px';
+  kp.style.webkitColumnWidth=W+'px';kp.style.columnWidth=W+'px';
+  kp.style.webkitColumnGap=G+'px';kp.style.columnGap=G+'px';
+  var im=kp.getElementsByTagName('img');
+  for(var i=0;i<im.length;i++)im[i].style.maxHeight=(PH-12)+'px';
+  var r0=kp.getBoundingClientRect().left,le=kp.lastElementChild,rt=le?le.getBoundingClientRect().right-r0:0;
+  var w=Math.max(kp.scrollWidth,rt);
+  np=Math.max(1,Math.ceil((w+G-4)/(W+G)));
+  pg=keep===false?pg:Math.round(fr*(np-1));
+  pg=Math.max(0,Math.min(np-1,pg));
+}
+function show(){
+  var tx='translateX('+(-pg*(W+G))+'px)';
+  kp.style.webkitTransform=tx;kp.style.transform=tx;
+  kn.textContent=(pg+1)+' / '+np;
+  bp.disabled=pg<=0&&!dP;bn.disabled=pg>=np-1&&!dN;
+  bp.innerHTML=(pg<=0&&dP)?'&lsaquo; Previous '+lP:'&lsaquo; Back';
+  bn.innerHTML=(pg>=np-1&&dN)?'Next '+lN+' &rsaquo;':'Next &rsaquo;';
+  main.scrollLeft=0;main.scrollTop=0;window.scrollTo(0,0);
+  ls(KEY,np>1?String(pg/(np-1)):'0');
+}
+function go(n){pg=Math.max(0,Math.min(np-1,n));show();}
+// At the last page Next goes on to the next chapter (or the next book); at the first page Back goes to the end of the previous one
+function leave(href,toEnd){try{var u=document.createElement('a');u.href=href;ls('kpg:'+u.pathname,toEnd?'1':'0');}catch(e){}location.href=href;}
+function nextP(){if(pg<np-1)go(pg+1);else if(dN)leave(dN,false);}
+function prevP(){if(pg>0)go(pg-1);else if(dP)leave(dP,true);}
+function sched(){clearTimeout(tm);tm=setTimeout(function(){lay(true);show();},60);}
+function toId(id){
+  var el=id&&document.getElementById(id);if(!el)return false;
+  var d=el.getBoundingClientRect().left-kp.getBoundingClientRect().left;
+  go(Math.floor((d+2)/(W+G)));return true;
+}
+function closest(n,sel){
+  var m=Element.prototype.matches||Element.prototype.webkitMatchesSelector||Element.prototype.msMatchesSelector;
+  while(n&&n.nodeType===1){if(m.call(n,sel))return n;n=n.parentNode;}
+  return null;
+}
+lay(false);
+var hid=location.hash?decodeURIComponent(location.hash.slice(1)):'';
+if(!(hid&&toId(hid))){
+  var sv=parseFloat(ls(KEY));
+  if(sv>=0&&sv<=1)pg=Math.round(sv*(np-1));
+  show();
+}
+document.addEventListener('click',function(e){
+  var n=e.target,a=closest(n,'a[href^="#"]');
+  if(a&&closest(a,'#kp')){e.preventDefault();toId(decodeURIComponent(a.getAttribute('href').slice(1)));return;}
+  if(closest(n,'a,button,summary,input,#kf,#zb,#zx,.top')||n.tagName==='IMG')return;
+  if(e.clientX/window.innerWidth<0.3)prevP();else nextP();
+});
+bp.addEventListener('click',prevP);
+bn.addEventListener('click',nextP);
+document.getElementById('kfm').addEventListener('click',function(){fs=Math.max(0.9,Math.round((fs-0.1)*10)/10);ls('kfs',String(fs));lay(true);show();});
+document.getElementById('kfp').addEventListener('click',function(){fs=Math.min(2.4,Math.round((fs+0.1)*10)/10);ls('kfs',String(fs));lay(true);show();});
+document.addEventListener('keydown',function(e){
+  var k=e.key;
+  if(k==='ArrowRight'||k==='PageDown'||k===' ')nextP();
+  else if(k==='ArrowLeft'||k==='PageUp')prevP();
+});
+main.addEventListener('scroll',function(){main.scrollLeft=0;main.scrollTop=0;});
+window.addEventListener('resize',sched);window.addEventListener('orientationchange',sched);window.addEventListener('load',sched);
+document.addEventListener('toggle',sched,true);
+kp.addEventListener('load',function(e){if(e.target&&e.target.tagName==='IMG')sched();},true);
+}catch(err){h.className=h.className.replace(/(^|\s)kp(\s|$)/,' ');}
+})();
+</script></body></html>

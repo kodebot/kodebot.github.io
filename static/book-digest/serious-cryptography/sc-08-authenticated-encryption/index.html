@@ -1,0 +1,429 @@
+<!doctype html>
+<html lang="en-GB"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex,nofollow,noarchive,nosnippet">
+<meta name="referrer" content="no-referrer">
+<title>Serious Cryptography 8: Authenticated Encryption</title>
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/book-digest/style.css">
+<script>
+(function(){var d=document.documentElement,q=location.search,m=null;
+try{var th=localStorage.getItem('theme');if(th=='dark'||th=='light')d.setAttribute('data-theme',th);}catch(e){}
+try{if(/[?&]kindle=1/.test(q)){localStorage.setItem('kmode','1');document.cookie='kmode=1;path=/book-digest;max-age=31536000';}
+else if(/[?&]kindle=0/.test(q)){localStorage.setItem('kmode','0');document.cookie='kmode=0;path=/book-digest;max-age=31536000';}}catch(e){}
+try{m=localStorage.getItem('kmode');}catch(e){}
+if(m===null){var c=document.cookie.match(/(?:^|; )kmode=(\d)/);if(c)m=c[1];}
+if(/[?&]kindle=1/.test(q))m='1';else if(/[?&]kindle=0/.test(q))m='0';
+if(m==='1'||(m!=='0'&&/Kindle|Silk|KF[A-Z]{2,}|Kobo/i.test(navigator.userAgent))){d.className+=' k';d.setAttribute('data-theme','light');}})();
+</script></head><body>
+<div class="top"><a class="btn" href="/book-digest/">&#9776; Index</a><a class="btn" href="/book-digest/serious-cryptography/">Contents</a><span class="ttl">Serious Cryptography</span><span class="sp"></span><a class="btn" href="/book-digest/serious-cryptography/sc-07-keyed-hashing/" aria-label="Previous">&lsaquo; Prev</a><a class="btn" href="/book-digest/serious-cryptography/sc-10-rsa/" aria-label="Next">Next &rsaquo;</a><button class="btn" id="th" type="button" title="Switch between light and dark theme">Dark</button><a class="btn" id="kt" href="?kindle=1" title="Page-turning view for e-readers">Kindle</a></div>
+<main>
+<div id="kpn" hidden data-prev="/book-digest/serious-cryptography/sc-07-keyed-hashing/" data-pl="chapter" data-next="/book-digest/serious-cryptography/sc-10-rsa/" data-nl="chapter"></div><h1 id="serious-cryptography-8-authenticated-encryption">Serious Cryptography 8: Authenticated Encryption</h1>
+<p>Source: Jean-Philippe Aumasson, <em>Serious Cryptography</em>, 2nd ed. (No Starch Press, 2024), chapter 8. Previous: <a href="/book-digest/serious-cryptography/sc-07-keyed-hashing/">Serious Cryptography 7: Keyed Hashing</a>. Next: <a href="/book-digest/serious-cryptography/sc-10-rsa/">Serious Cryptography 10: RSA</a>.</p>
+<div class="callout c-abstract"><div class="callout-title">Takeaways</div><div class="callout-body">
+<ul>
+<li>Authenticated encryption gives <strong>confidentiality and authenticity</strong> in one operation: a ciphertext plus a tag that must verify before any plaintext is released.</li>
+<li>Of the cipher-plus-MAC compositions, <strong>encrypt-then-MAC</strong> is strongest; modern systems use <strong>AEAD</strong> ciphers that also authenticate cleartext <strong>associated data</strong>.</li>
+<li><strong>AES-GCM</strong> (CTR plus a GHASH Wegman-Carter MAC) is the most widely used, but a <strong>repeated nonce</strong> reveals plaintext differences and the hash key, enabling forgeries.</li>
+<li><strong>OCB</strong> is faster and less fragile; <strong>SIV</strong> survives nonce reuse but is not streamable; permutation-based AEADs (Ascon, Keyak) are simple and degrade gracefully.</li>
+<li>Keep GCM tags at 128 bits: short tags make forgeries far likelier than their length suggests.</li>
+</ul>
+</div></div>
+<h2 id="authenticated-encryption-using-macs">Authenticated encryption using MACs</h2>
+<ul>
+<li>Three compositions differ only in order; any secure cipher and MAC work if they use <strong>distinct keys</strong>.</li>
+</ul>
+<p><img src="/book-digest/serious-cryptography/img/sc-08-compose.svg" alt="Compositions" loading="lazy" /></p>
+<h3 id="encrypt-and-mac">Encrypt-and-MAC</h3>
+<ul>
+<li>C = E(K1, P) and T = MAC(K2, P), computed in parallel. The receiver decrypts, recomputes the tag on P and compares.</li>
+<li>In theory it is the weakest: a MAC need only be unforgeable, not random-looking, so T can leak information about P (a PRF-based MAC leaks nothing).</li>
+<li>SSH uses it: each packet's tag is MAC(K, N || P), with N a 32-bit sequence number. Strong MACs such as HMAC-SHA-256 make it good enough in practice. <code>ssh -Q mac</code> lists OpenSSH's MACs.</li>
+</ul>
+<h3 id="mac-then-encrypt">MAC-then-encrypt</h3>
+<ul>
+<li>T = MAC(K2, P), then C = E(K1, P || T); only C is sent.</li>
+<li>The receiver must decrypt before checking, exposing possibly forged plaintext to processing, but the tag is hidden, so it is stronger than encrypt-and-MAC.</li>
+<li>TLS used it for years; TLS 1.3 replaced it with authenticated ciphers (chapter 13).</li>
+</ul>
+<h3 id="encrypt-then-mac">Encrypt-then-MAC</h3>
+<ul>
+<li>C = E(K1, P) and T = MAC(K2, C). The receiver checks the tag first and decrypts only if it matches.</li>
+<li>Corrupt messages are rejected without decryption, and attackers cannot get chosen ciphertexts decrypted without breaking the MAC. It is the strongest of the three
+<ul>
+<li>IPsec uses it, for example in VPN tunnels.</li>
+</ul>
+</li>
+<li>SSH and TLS chose otherwise because the alternatives seemed adequate then; theoretical weaknesses do not always become vulnerabilities.</li>
+</ul>
+<h2 id="authenticated-ciphers">Authenticated ciphers</h2>
+<ul>
+<li>AE(K, P) = (C, T) and AD(K, C, T) = P, or an error if the tag fails. One algorithm replaces the cipher-plus-MAC pair: simpler, faster and often more secure.</li>
+<li>Requirements:
+<ul>
+<li>authentication as strong as a MAC: no forged (C, T) is accepted;</li>
+<li>confidentiality stronger than a plain cipher, because invalid ciphertexts are never decrypted, which blocks chosen-ciphertext queries.</li>
+</ul>
+</li>
+</ul>
+<h3 id="authenticated-encryption-with-associated-data-aead">Authenticated encryption with associated data (AEAD)</h3>
+<ul>
+<li><strong>Associated data</strong> is authenticated but not encrypted, such as a packet header that routers must read while the payload stays secret.</li>
+<li>AEAD(K, P, A) = (C, A, T); decryption fails if C or A changed. A must be encoded unambiguously.</li>
+<li>Empty A gives a plain authenticated cipher; empty P gives a MAC. AEAD is the current norm, and the book means AEAD by &quot;authenticated cipher&quot;.</li>
+</ul>
+<h3 id="predictability-and-nonces">Predictability and nonces</h3>
+<ul>
+<li>Encryption must not be deterministic, so AE takes a nonce: AE(K, P, A, N), and decryption needs the same N. The encrypting side must never reuse a nonce with the same key.</li>
+<li>In Java this is <code>Cipher.getInstance(&quot;AES/GCM/NoPadding&quot;)</code> with a fresh 12-byte IV in a <code>GCMParameterSpec</code> for every message (this pointer is not from the book).</li>
+</ul>
+<h3 id="criteria-for-a-good-authenticated-cipher">Criteria for a good authenticated cipher</h3>
+<ul>
+<li>Defining AEAD security is still unsettled; see &quot;Nonces Are Noticed: AEAD Revisited&quot;.</li>
+</ul>
+<h4 id="security">Security</h4>
+<ul>
+<li>Confidentiality must match the best cipher and authenticity the best MAC: strip either part and the other must stand alone.</li>
+<li><strong>Misuse resistance</strong> measures what a repeated nonce breaks (confidentiality, authenticity or both) and what leaks.</li>
+</ul>
+<h4 id="performance">Performance</h4>
+<ul>
+<li>Throughput, plus three structural properties:
+<ul>
+<li><strong>parallelisable</strong>: blocks processed independently (CTR yes, CBC no);</li>
+<li><strong>one-layer or two-layer</strong>: two layers (encrypt, then authenticate, as in GCM) complicate implementation and slow it down;</li>
+<li><strong>streamable (online)</strong>: processes block by block without storing the message; non-streamable designs make two passes and may need the whole message in memory.</li>
+</ul>
+</li>
+</ul>
+<h4 id="other-features">Other features</h4>
+<ul>
+<li>Where associated data may appear: before, after, or anywhere among the plaintext. Anywhere is most flexible and hardest to make secure.</li>
+<li>Whether one core algorithm serves both directions: CTR-style modes need only AES encryption, which saves logic gates on low-cost hardware.</li>
+</ul>
+<h2 id="the-aes-gcm-authenticated-cipher-standard">The AES-GCM authenticated cipher standard</h2>
+<ul>
+<li>GCM (Galois counter mode) is CTR mode plus a small, efficient tag computation
+<ul>
+<li>It is NIST SP 800-38D, part of NSA Suite B, and standard in IPsec, SSH, and TLS 1.2 and 1.3</li>
+<li>In practice it is used with AES.</li>
+</ul>
+</li>
+</ul>
+<h3 id="gcm-internals">GCM internals</h3>
+<ul>
+<li>AES encrypts nonce || counter blocks (counter from 1) and XORs them with plaintext: CTR mode with a 128-bit key and a <strong>96-bit nonce</strong>
+<ul>
+<li>The tag is a MAC over the ciphertext, so GCM is encrypt-then-MAC.</li>
+</ul>
+</li>
+<li>The tag is a Wegman-Carter MAC: T = GHASH(H, A, C) XOR AES(K, N || 0), where GHASH multiplies blocks by the hash key <strong>H = AES(K, 0)</strong> and finishes with len(A) || len(C).</li>
+<li>Deriving H rather than using K means a leaked H does not reveal K.</li>
+<li>GHASH uses carry-less polynomial multiplication, fast with the <strong>CLMUL</strong> instruction, but:
+<ul>
+<li>it is still slower than the AES-CTR layer;</li>
+<li>it is hard to implement: an OpenSSL commit had a <code>gcm_ghash_clmul</code> bug allowing tag forgeries, caught by Intel engineers before release.</li>
+</ul>
+</li>
+</ul>
+<p><img src="/book-digest/serious-cryptography/img/sc-08-gcm.svg" alt="AES-GCM" loading="lazy" /></p>
+<details class="callout c-note"><summary>Polynomial multiplication</summary><div class="callout-body">
+<ul>
+<li>Boolean polynomials have no carries: 1 + 1 = 0.</li>
+<li>(1 + X + X^2) x (1 + X^2) = 1 + X + X^3 + X^4 (the X^2 terms cancel).</li>
+<li>Reduced modulo 1 + X + X^3, that is X + X^2, because 1 + X + X^3 + X^4 = (1 + X)(1 + X + X^3) + X + X^2.</li>
+</ul>
+</div></details>
+<h3 id="gcm-security">GCM security</h3>
+<ul>
+<li>The main weakness is <strong>nonce repetition</strong>
+<ul>
+<li>Two messages under the same nonce reveal their plaintext XOR (as with CTR), and XORing the two tags cancels the AES term, leaving GHASH(H, A1, C1) XOR GHASH(H, A2, C2)</li>
+<li>GHASH is linear, so H can be recovered and tags forged for any data.</li>
+</ul>
+</li>
+<li>A 2016 internet scan of HTTPS servers found 184 repeating GCM nonces, 23 of which always used an all-zero nonce.</li>
+</ul>
+<h3 id="gcm-efficiency">GCM efficiency</h3>
+<ul>
+<li>Encryption and decryption parallelise, but GHASH must run start to finish after the associated data, so a receiver getting plaintext before associated data must wait.</li>
+<li>GCM is streamable: each ciphertext block enters GHASH as it is produced, then can be discarded.</li>
+</ul>
+<h2 id="the-ocb-authenticated-cipher-mode">The OCB authenticated cipher mode</h2>
+<ul>
+<li>Offset codebook (2001) predates GCM and is faster and simpler. A patent and licence kept adoption low until 2021; it is now free to use.</li>
+<li>One layer, one key: C = E(K, P XOR O) XOR O, with an <strong>offset</strong> O derived from key and nonce and updated per block. Authentication comes almost free.</li>
+<li>The tag is T = E(K, S XOR O*), where S is the XOR of all plaintext blocks and O* derives from the last offset. Associated data uses its own offsets. Tagging plaintext rather than ciphertext is fine
+<ul>
+<li>OCB has solid proofs.</li>
+</ul>
+</li>
+<li>Specified in RFC 7253; OCB3 is described by Krovetz and Rogaway (2011).</li>
+</ul>
+<h3 id="ocb-security">OCB security</h3>
+<ul>
+<li>Less fragile than GCM under nonce reuse: an attacker sees which blocks at the same position are equal, not their XOR differences.</li>
+<li>Authenticity weakens (blocks from two messages can be spliced into a message with a valid checksum and tag) but no key is recovered.</li>
+<li>OCB3 with very short (6-bit) nonces loses much security (2023), and the older OCB2 was broken.</li>
+</ul>
+<h3 id="ocb-efficiency">OCB efficiency</h3>
+<ul>
+<li>Parallel and streamable like GCM, with about as many AES calls, and slightly faster because it XORs plaintext instead of computing GHASH
+<ul>
+<li>On earlier Intel CPUs AES-GCM was over three times slower than AES-OCB, because AES and GHASH instructions competed for resources.</li>
+</ul>
+</li>
+<li>OCB needs both AES encryption and decryption; GCM needs only encryption, which matters in small hardware.</li>
+</ul>
+<h2 id="the-siv-authenticated-cipher-mode">The SIV authenticated cipher mode</h2>
+<ul>
+<li><strong>Synthetic IV</strong> is secure even with a reused nonce: an attacker learns only whether the same plaintext was encrypted twice, because the effective IV is computed from the nonce <strong>and</strong> the plaintext.</li>
+<li>Generic recipe: T = PRF(K1, N || P), then C = E(K2, T, P), with T as the cipher's nonce. Two keys plus a nonce.</li>
+<li>It is <strong>not streamable</strong>: the whole plaintext must be kept after computing T (100 GB of input means storing 100 GB).</li>
+<li>RFC 5297 (from Rogaway and Shrimpton's 2006 &quot;Deterministic Authenticated-Encryption&quot;) uses CMAC-AES as PRF and AES-CTR as cipher
+<ul>
+<li><strong>GCM-SIV</strong> (2015) uses GHASH and is nearly as fast as GCM, but also not streamable.</li>
+</ul>
+</li>
+</ul>
+<h2 id="permutation-based-aead">Permutation-based AEAD</h2>
+<ul>
+<li>Built on a keyless permutation:
+<ul>
+<li>XOR K and N into a fixed initial state, apply permutation P, then for each block XOR the plaintext into part of the state to get the ciphertext and apply P again</li>
+<li>the tag is read from the final state.</li>
+</ul>
+</li>
+<li>Design requirements:
+<ul>
+<li>XOR input into only part of the state, because security rests on the secret remainder;</li>
+<li>pad so different messages differ: zero padding would make a 2-byte block 0000 and a 3-byte block 000000 identical.</li>
+</ul>
+</li>
+</ul>
+<p><img src="/book-digest/serious-cryptography/img/sc-08-perm.svg" alt="Permutation AEAD" loading="lazy" /></p>
+<ul>
+<li>Nonce reuse reveals only a shared prefix and its length: ABCXYZ and ABCDYZ might give JKLTUV and JKLMNO, hiding that both end in YZ. The tags stay strong.</li>
+<li>One layer, streamable, one algorithm both ways, but not parallelisable.</li>
+<li>Do not invent your own; see Keyak, the Duplex construction and deck functions from the Keccak team.</li>
+</ul>
+<p><img src="/book-digest/serious-cryptography/img/sc-08-nonce.svg" alt="Nonce reuse" loading="lazy" /></p>
+<h2 id="how-things-can-go-wrong">How things can go wrong</h2>
+<ul>
+<li>AEAD has a larger attack surface: it must stay secure with only associated data, huge plaintexts, varied key sizes, any nonce, many observed message-tag pairs and, to some extent, accidental nonce repeats.</li>
+</ul>
+<h3 id="aes-gcm-and-weak-hash-keys">AES-GCM and weak hash keys</h3>
+<ul>
+<li>GHASH computes Xi = (Xi-1 XOR Ci) x H from X0 = 0. Unrolled, the result is C1·H^n XOR C2·H^(n-1) XOR ... XOR Cn·H
+<ul>
+<li>then the lengths are XORed in, the result is multiplied by H, and the mask AES(K, N || 0) is XORed on.</li>
+</ul>
+</li>
+<li>Weak values of H:
+<ul>
+<li>H = 0: every message gets the same tag;</li>
+<li>H = 1: the tag is an XOR of ciphertext blocks, so reordering blocks keeps it valid;</li>
+<li>H in a <strong>short cycle</strong>: the book's H = 10d04d25f93556e69f58ce2f8d035a4 satisfies H^5 = H, so swapping blocks Cn and Cn-4 keeps the tag.</li>
+</ul>
+</li>
+<li>Weak H values are a tiny fraction of the 2^128 keys (0 and 1 alone are a 1/2^127 chance), and attackers cannot learn the cycle length without H or K
+<ul>
+<li>choosing the reduction polynomial carefully avoids the issue. See Saarinen, &quot;Cycling Attacks on GCM&quot;.</li>
+</ul>
+</li>
+</ul>
+<h3 id="aes-gcm-and-small-tags">AES-GCM and small tags</h3>
+<ul>
+<li>GCM can output shorter tags, but forgery odds are about <strong>2^m / 2^n</strong> for n-bit tags, where 2^m is the block count of the longest message whose tag the attacker saw, not 1/2^n.</li>
+<li>Examples:
+<ul>
+<li>a 32-bit tag on a 2 MB message gives 1/2^16 rather than 1/2^32</li>
+<li>a 48-bit tag with 4 GB messages (2^28 blocks) gives 1/2^20, about one in a million. See Ferguson, &quot;Authentication Weaknesses in GCM&quot; (2005).</li>
+</ul>
+</li>
+</ul>
+<h2 id="further-reading-per-the-book">Further reading (per the book)</h2>
+<ul>
+<li><strong>CAESAR</strong> (2012 to 2019, not run by NIST) picked a portfolio of seven AEAD designs, including OCB-like, permutation-based (NORX, Keyak) and original ones (AEZ, AEGIS).</li>
+<li>NIST's <strong>Lightweight Cryptography</strong> project (2017 to 2023) selected <strong>Ascon</strong>, a permutation-based family for constrained devices.</li>
+<li><strong>CCM</strong> and <strong>EAX</strong> lost to GCM in standardisation but are still used; CCM protects WPA2 Wi-Fi.</li>
+</ul>
+<h2 id="summary-points">Summary points</h2>
+<ul>
+<li>Use an AEAD (AES-GCM, ChaCha20-Poly1305, OCB, or SIV/GCM-SIV where nonces may repeat) instead of composing a cipher and MAC yourself
+<ul>
+<li>if you must compose, use encrypt-then-MAC with separate keys.</li>
+</ul>
+</li>
+<li>Never reuse a GCM nonce under one key; prefer counters, or SIV-style modes when uniqueness cannot be guaranteed.</li>
+<li>Keep GCM tags at 128 bits, and release no plaintext until the tag verifies.</li>
+</ul>
+<details class="callout c-note"><summary>Terms to carry forward</summary><div class="callout-body">
+<ul>
+<li><strong>AE / AEAD</strong>: encryption plus a tag, optionally covering cleartext associated data.</li>
+<li><strong>Encrypt-then-MAC</strong>: tag the ciphertext, verify before decrypting.</li>
+<li><strong>GHASH / H</strong>: GCM's polynomial hash and its key AES(K, 0).</li>
+<li><strong>Misuse resistance</strong>: how gracefully a scheme handles a repeated nonce.</li>
+<li><strong>Streamable</strong>: processes data block by block without storing it all.</li>
+</ul>
+</div></details>
+<h2 id="q-a">Q&amp;A</h2>
+<h2 id="source">Source</h2>
+<ul>
+<li>Jean-Philippe Aumasson, <em>Serious Cryptography</em>, 2nd ed., No Starch Press, 2024
+<ul>
+<li>chapter 8, read on O'Reilly: <a href="https://learning.oreilly.com/library/view/serious-cryptography-2nd/9781098182472/" target="_blank" rel="noopener noreferrer">https://learning.oreilly.com/library/view/serious-cryptography-2nd/9781098182472/</a></li>
+</ul>
+</li>
+<li>&quot;Nonces Are Noticed: AEAD Revisited&quot;: <a href="https://eprint.iacr.org/2019/624" target="_blank" rel="noopener noreferrer">https://eprint.iacr.org/2019/624</a></li>
+<li>GCM nonce reuse in the wild (2016): <a href="https://eprint.iacr.org/2016/475" target="_blank" rel="noopener noreferrer">https://eprint.iacr.org/2016/475</a></li>
+<li>OCB FAQ: <a href="http://web.cs.ucdavis.edu/rogaway/ocb/ocb-faq.htm" target="_blank" rel="noopener noreferrer">http://web.cs.ucdavis.edu/rogaway/ocb/ocb-faq.htm</a> (unverified)</li>
+<li>OCB3 with short nonces (2023): <a href="https://eprint.iacr.org/2023/326" target="_blank" rel="noopener noreferrer">https://eprint.iacr.org/2023/326</a></li>
+<li>OCB2 break: <a href="https://eprint.iacr.org/2019/311.pdf" target="_blank" rel="noopener noreferrer">https://eprint.iacr.org/2019/311.pdf</a> (unverified)</li>
+<li>GCM-SIV: <a href="https://eprint.iacr.org/2015/102" target="_blank" rel="noopener noreferrer">https://eprint.iacr.org/2015/102</a></li>
+<li>Saarinen, &quot;Cycling Attacks on GCM&quot;: <a href="https://eprint.iacr.org/2011/202" target="_blank" rel="noopener noreferrer">https://eprint.iacr.org/2011/202</a></li>
+<li>Keccak team (Keyak, Duplex, deck functions): <a href="https://keccak.team" target="_blank" rel="noopener noreferrer">https://keccak.team</a></li>
+<li>CAESAR: <a href="https://competitions.cr.yp.to/caesar-submissions.html" target="_blank" rel="noopener noreferrer">https://competitions.cr.yp.to/caesar-submissions.html</a></li>
+<li>Ascon: <a href="https://ascon.iaik.tugraz.at" target="_blank" rel="noopener noreferrer">https://ascon.iaik.tugraz.at</a></li>
+<li>NIST Lightweight Cryptography: <a href="https://csrc.nist.gov/Projects/lightweight-cryptography" target="_blank" rel="noopener noreferrer">https://csrc.nist.gov/Projects/lightweight-cryptography</a></li>
+<li>RFC 7253 (OCB): <a href="https://www.rfc-editor.org/rfc/rfc7253" target="_blank" rel="noopener noreferrer">https://www.rfc-editor.org/rfc/rfc7253</a></li>
+<li>RFC 5297 (SIV): <a href="https://www.rfc-editor.org/rfc/rfc5297" target="_blank" rel="noopener noreferrer">https://www.rfc-editor.org/rfc/rfc5297</a></li>
+<li>Java <code>GCMParameterSpec</code>: <a href="https://docs.oracle.com/en/java/javase/21/docs/api/java.base/javax/crypto/spec/GCMParameterSpec.html" target="_blank" rel="noopener noreferrer">https://docs.oracle.com/en/java/javase/21/docs/api/java.base/javax/crypto/spec/GCMParameterSpec.html</a></li>
+</ul>
+<h2 id="related">Related</h2>
+<ul>
+<li><a href="/book-digest/serious-cryptography/sc-07-keyed-hashing/">Serious Cryptography 7: Keyed Hashing</a></li>
+<li><a href="/book-digest/serious-cryptography/sc-04-block-ciphers/">Serious Cryptography 4: Block Ciphers</a></li>
+<li><a href="/book-digest/serious-cryptography/sc-13-tls/">Serious Cryptography 13: TLS</a></li>
+<li><a href="/book-digest/security-and-microservice-architecture-on-aws/sma-03-foundations-of-encryption/">Security and Microservice Architecture on AWS 3: Foundations of Encryption</a></li>
+</ul>
+<nav class="pager"><a href="/book-digest/serious-cryptography/sc-07-keyed-hashing/">&larr; Serious Cryptography 7: Keyed Hashing</a><a href="/book-digest/serious-cryptography/">Contents</a><a href="/book-digest/serious-cryptography/sc-10-rsa/">Serious Cryptography 10: RSA &rarr;</a></nav></main>
+<style>
+main img{cursor:zoom-in}
+#zb{position:fixed;inset:0;background:rgba(0,0,0,.92);z-index:9999;display:none;touch-action:none;overflow:hidden}
+#zb img{position:absolute;left:0;top:0;transform-origin:0 0;max-width:none;background:#fff;border-radius:6px;user-select:none;-webkit-user-drag:none;cursor:grab}
+#zx{position:fixed;top:10px;right:12px;z-index:10000;display:none;font:600 15px system-ui;color:#fff;background:rgba(255,255,255,.18);border:0;border-radius:20px;padding:8px 14px}
+</style>
+<div id="zb"></div><button id="zx" aria-label="Close">Close</button>
+<script>
+(function(){
+var zb=document.getElementById('zb'),zx=document.getElementById('zx'),im=null,s=1,x=0,y=0,mn=1,P={},d0=0,s0=1,last=0,moved=false;
+function ap(){im.style.transform='translate('+x+'px,'+y+'px) scale('+s+')';}
+function fit(){var W=zb.clientWidth,H=zb.clientHeight,w=im.naturalWidth||W,h=im.naturalHeight||H;mn=Math.min(W/w,H/h,1);im.style.width=w+'px';im.style.height=h+'px';s=mn;x=(W-w*s)/2;y=(H-h*s)/2;ap();}
+function clamp(){var W=zb.clientWidth,H=zb.clientHeight,w=im.naturalWidth*s,h=im.naturalHeight*s;x=w<=W?(W-w)/2:Math.min(0,Math.max(W-w,x));y=h<=H?(H-h)/2:Math.min(0,Math.max(H-h,y));}
+function zoomAt(cx,cy,ns){ns=Math.max(mn,Math.min(ns,mn*8));x=cx-(cx-x)*ns/s;y=cy-(cy-y)*ns/s;s=ns;clamp();ap();}
+function open(src,alt){im=new Image();im.alt=alt||'';im.draggable=false;zb.innerHTML='';zb.appendChild(im);zb.style.display='block';zx.style.display='block';document.body.style.overflow='hidden';im.onload=fit;im.src=src;if(im.complete&&im.naturalWidth)fit();}
+function close(){zb.style.display='none';zx.style.display='none';zb.innerHTML='';document.body.style.overflow='';P={};}
+document.addEventListener('click',function(e){var t=e.target;if(t.tagName==='IMG'&&t.closest('main')&&zb.style.display!=='block'){e.preventDefault();open(t.currentSrc||t.src,t.alt);}});
+zx.addEventListener('click',close);
+document.addEventListener('keydown',function(e){if(e.key==='Escape')close();});
+zb.addEventListener('wheel',function(e){e.preventDefault();zoomAt(e.clientX,e.clientY,s*(e.deltaY<0?1.15:1/1.15));},{passive:false});
+zb.addEventListener('pointerdown',function(e){zb.setPointerCapture(e.pointerId);P[e.pointerId]={x:e.clientX,y:e.clientY};moved=false;var k=Object.keys(P);if(k.length===2){var a=P[k[0]],b=P[k[1]];d0=Math.hypot(a.x-b.x,a.y-b.y);s0=s;}});
+zb.addEventListener('pointermove',function(e){if(!P[e.pointerId])return;var k=Object.keys(P),o=P[e.pointerId];if(k.length===1){x+=e.clientX-o.x;y+=e.clientY-o.y;if(Math.abs(e.clientX-o.x)+Math.abs(e.clientY-o.y)>2)moved=true;P[e.pointerId]={x:e.clientX,y:e.clientY};clamp();ap();}else if(k.length===2){P[e.pointerId]={x:e.clientX,y:e.clientY};var a=P[k[0]],b=P[k[1]];moved=true;zoomAt((a.x+b.x)/2,(a.y+b.y)/2,s0*Math.hypot(a.x-b.x,a.y-b.y)/d0);}});
+function up(e){if(!P[e.pointerId])return;var wasOne=Object.keys(P).length===1;delete P[e.pointerId];if(wasOne&&!moved){var n=Date.now();if(n-last<300){zoomAt(e.clientX,e.clientY,s>mn*1.5?mn:mn*3);last=0;}else last=n;}}
+zb.addEventListener('pointerup',up);zb.addEventListener('pointercancel',function(e){delete P[e.pointerId];});
+})();
+</script>
+<script>
+(function(){var d=document.documentElement,b=document.getElementById('th');if(!b)return;
+var mq=window.matchMedia?matchMedia('(prefers-color-scheme: dark)'):null;
+function cur(){return d.getAttribute('data-theme')||(mq&&mq.matches?'dark':'light');}
+function lab(){b.textContent=cur()==='dark'?'Light':'Dark';}
+b.addEventListener('click',function(){var n=cur()==='dark'?'light':'dark';d.setAttribute('data-theme',n);try{localStorage.setItem('theme',n);}catch(e){}lab();});
+if(mq&&mq.addEventListener)mq.addEventListener('change',lab);lab();})();
+</script>
+<script>
+(function(){
+var h=document.documentElement;
+if(!/(^|\s)k(\s|$)/.test(h.className))return;
+try{
+var main=document.querySelector('main');if(!main)return;
+var G=32,W=0,PH=0,pg=0,np=1,fs=1.25,KEY='kpg:'+location.pathname,tm=null;
+function ls(k,v){try{if(v===undefined)return localStorage.getItem(k);localStorage.setItem(k,v);}catch(e){}return null;}
+var s0=parseFloat(ls('kfs'));if(s0>0.8&&s0<2.6)fs=s0;
+var kpn=main.querySelector('#kpn'),dP=kpn?kpn.getAttribute('data-prev'):'',dN=kpn?kpn.getAttribute('data-next'):'',lP=kpn?kpn.getAttribute('data-pl'):'',lN=kpn?kpn.getAttribute('data-nl'):'';
+var kp=document.createElement('div');kp.id='kp';
+while(main.firstChild)kp.appendChild(main.firstChild);
+main.appendChild(kp);
+var f=document.createElement('div');f.id='kf';
+// One bar at the top, so the whole screen below it is for reading: the site's own links (Index, Contents) first, then the page controls
+var nav='',tl=document.querySelectorAll('.top a.btn');
+for(var t=0;t<tl.length;t++){if(tl[t].id==='kt'||tl[t].getAttribute('aria-label'))continue;nav+='<a href="'+tl[t].getAttribute('href')+'">'+(tl[t].textContent||'').replace(/^\s*\u2630\s*/,'')+'</a>';}
+f.innerHTML=nav+'<button id="kfm" type="button">A&minus;</button><button id="kfp" type="button">A+</button><button id="kpv" type="button">&lsaquo; Back</button><span id="kn">1 / 1</span><button id="knx" type="button">Next &rsaquo;</button><a href="?kindle=0">Exit</a>';
+main.parentNode.insertBefore(f,main);
+h.className+=' kp';
+var kn=document.getElementById('kn'),bp=document.getElementById('kpv'),bn=document.getElementById('knx');
+function lay(keep){
+  var fr=np>1?pg/(np-1):0;
+  document.body.style.height=window.innerHeight+'px';
+  document.body.style.fontSize=fs+'em';
+  var cs=getComputedStyle(main);
+  W=Math.floor(main.clientWidth-parseFloat(cs.paddingLeft)-parseFloat(cs.paddingRight));
+  PH=Math.floor(main.clientHeight-parseFloat(cs.paddingTop)-parseFloat(cs.paddingBottom));
+  if(W<100||PH<100)return;
+  kp.style.width=W+'px';kp.style.height=PH+'px';
+  kp.style.webkitColumnWidth=W+'px';kp.style.columnWidth=W+'px';
+  kp.style.webkitColumnGap=G+'px';kp.style.columnGap=G+'px';
+  var im=kp.getElementsByTagName('img');
+  for(var i=0;i<im.length;i++)im[i].style.maxHeight=(PH-12)+'px';
+  var r0=kp.getBoundingClientRect().left,le=kp.lastElementChild,rt=le?le.getBoundingClientRect().right-r0:0;
+  var w=Math.max(kp.scrollWidth,rt);
+  np=Math.max(1,Math.ceil((w+G-4)/(W+G)));
+  pg=keep===false?pg:Math.round(fr*(np-1));
+  pg=Math.max(0,Math.min(np-1,pg));
+}
+function show(){
+  var tx='translateX('+(-pg*(W+G))+'px)';
+  kp.style.webkitTransform=tx;kp.style.transform=tx;
+  kn.textContent=(pg+1)+' / '+np;
+  bp.disabled=pg<=0&&!dP;bn.disabled=pg>=np-1&&!dN;
+  bp.innerHTML=(pg<=0&&dP)?'&lsaquo; Previous '+lP:'&lsaquo; Back';
+  bn.innerHTML=(pg>=np-1&&dN)?'Next '+lN+' &rsaquo;':'Next &rsaquo;';
+  main.scrollLeft=0;main.scrollTop=0;window.scrollTo(0,0);
+  ls(KEY,np>1?String(pg/(np-1)):'0');
+}
+function go(n){pg=Math.max(0,Math.min(np-1,n));show();}
+// At the last page Next goes on to the next chapter (or the next book); at the first page Back goes to the end of the previous one
+function leave(href,toEnd){try{var u=document.createElement('a');u.href=href;ls('kpg:'+u.pathname,toEnd?'1':'0');}catch(e){}location.href=href;}
+function nextP(){if(pg<np-1)go(pg+1);else if(dN)leave(dN,false);}
+function prevP(){if(pg>0)go(pg-1);else if(dP)leave(dP,true);}
+function sched(){clearTimeout(tm);tm=setTimeout(function(){lay(true);show();},60);}
+function toId(id){
+  var el=id&&document.getElementById(id);if(!el)return false;
+  var d=el.getBoundingClientRect().left-kp.getBoundingClientRect().left;
+  go(Math.floor((d+2)/(W+G)));return true;
+}
+function closest(n,sel){
+  var m=Element.prototype.matches||Element.prototype.webkitMatchesSelector||Element.prototype.msMatchesSelector;
+  while(n&&n.nodeType===1){if(m.call(n,sel))return n;n=n.parentNode;}
+  return null;
+}
+lay(false);
+var hid=location.hash?decodeURIComponent(location.hash.slice(1)):'';
+if(!(hid&&toId(hid))){
+  var sv=parseFloat(ls(KEY));
+  if(sv>=0&&sv<=1)pg=Math.round(sv*(np-1));
+  show();
+}
+document.addEventListener('click',function(e){
+  var n=e.target,a=closest(n,'a[href^="#"]');
+  if(a&&closest(a,'#kp')){e.preventDefault();toId(decodeURIComponent(a.getAttribute('href').slice(1)));return;}
+  if(closest(n,'a,button,summary,input,#kf,#zb,#zx,.top')||n.tagName==='IMG')return;
+  if(e.clientX/window.innerWidth<0.3)prevP();else nextP();
+});
+bp.addEventListener('click',prevP);
+bn.addEventListener('click',nextP);
+document.getElementById('kfm').addEventListener('click',function(){fs=Math.max(0.9,Math.round((fs-0.1)*10)/10);ls('kfs',String(fs));lay(true);show();});
+document.getElementById('kfp').addEventListener('click',function(){fs=Math.min(2.4,Math.round((fs+0.1)*10)/10);ls('kfs',String(fs));lay(true);show();});
+document.addEventListener('keydown',function(e){
+  var k=e.key;
+  if(k==='ArrowRight'||k==='PageDown'||k===' ')nextP();
+  else if(k==='ArrowLeft'||k==='PageUp')prevP();
+});
+main.addEventListener('scroll',function(){main.scrollLeft=0;main.scrollTop=0;});
+window.addEventListener('resize',sched);window.addEventListener('orientationchange',sched);window.addEventListener('load',sched);
+document.addEventListener('toggle',sched,true);
+kp.addEventListener('load',function(e){if(e.target&&e.target.tagName==='IMG')sched();},true);
+}catch(err){h.className=h.className.replace(/(^|\s)kp(\s|$)/,' ');}
+})();
+</script></body></html>

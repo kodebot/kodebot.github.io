@@ -1,0 +1,770 @@
+<!doctype html>
+<html lang="en-GB"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex,nofollow,noarchive,nosnippet">
+<meta name="referrer" content="no-referrer">
+<title>Container Security 4: Container Isolation</title>
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/book-digest/style.css">
+<script>
+(function(){var d=document.documentElement,q=location.search,m=null;
+try{var th=localStorage.getItem('theme');if(th=='dark'||th=='light')d.setAttribute('data-theme',th);}catch(e){}
+try{if(/[?&]kindle=1/.test(q)){localStorage.setItem('kmode','1');document.cookie='kmode=1;path=/book-digest;max-age=31536000';}
+else if(/[?&]kindle=0/.test(q)){localStorage.setItem('kmode','0');document.cookie='kmode=0;path=/book-digest;max-age=31536000';}}catch(e){}
+try{m=localStorage.getItem('kmode');}catch(e){}
+if(m===null){var c=document.cookie.match(/(?:^|; )kmode=(\d)/);if(c)m=c[1];}
+if(/[?&]kindle=1/.test(q))m='1';else if(/[?&]kindle=0/.test(q))m='0';
+if(m==='1'||(m!=='0'&&/Kindle|Silk|KF[A-Z]{2,}|Kobo/i.test(navigator.userAgent))){d.className+=' k';d.setAttribute('data-theme','light');}})();
+</script></head><body>
+<div class="top"><a class="btn" href="/book-digest/">&#9776; Index</a><a class="btn" href="/book-digest/container-security/">Contents</a><span class="ttl">Container Security</span><span class="sp"></span><a class="btn" href="/book-digest/container-security/cs-03-control-groups/" aria-label="Previous">&lsaquo; Prev</a><button class="btn" id="th" type="button" title="Switch between light and dark theme">Dark</button><a class="btn" id="kt" href="?kindle=1" title="Page-turning view for e-readers">Kindle</a></div>
+<main>
+<div id="kpn" hidden data-prev="/book-digest/container-security/cs-03-control-groups/" data-pl="chapter" data-next="/book-digest/threat-modeling-practical-guide/tmpg-00-introduction/" data-nl="book"></div><h1 id="container-security-4-container-isolation">Container Security 4: Container Isolation</h1>
+<p>Source: Liz Rice, <em>Container Security</em>, 2nd edition (O'Reilly, 2025), chapter 4. Previous: <a href="/book-digest/container-security/cs-03-control-groups/">Container Security 3: Control Groups</a>. Next: cs-05-virtual-machines.</p>
+<div class="callout c-abstract"><div class="callout-title">Takeaways</div><div class="callout-body">
+<ul>
+<li>A container is a <strong>containerised process</strong>: a normal Linux process with a restricted view, built from three kernel mechanisms.
+<ul>
+<li><strong>Namespaces</strong> limit what it can see.</li>
+<li><strong>Changing the root</strong> limits which files it can see.</li>
+<li><strong>cgroups</strong> limit what it can use.</li>
+</ul>
+</li>
+<li>Linux has eight namespace types (UTS, PID, mount, network, user, IPC, cgroup, time); full isolation often needs several combined with a new root and fresh <code>/proc</code> or <code>/sys/fs/cgroup</code> mounts.</li>
+<li>The <strong>user namespace</strong> maps root inside a container to an unprivileged host user, so an escape need not mean host takeover.</li>
+<li>Containers share the host kernel and are visible from the host: whoever controls the host controls every container on it.</li>
+<li>Run containers on dedicated, minimal, immutable hosts (Thin OS such as Flatcar, Talos, Bottlerocket), configured to CIS benchmarks.</li>
+</ul>
+</div></div>
+<h2 id="containers-are-not-vms">Containers are not VMs</h2>
+<ul>
+<li>From inside (<code>docker exec &lt;image&gt; bash</code>), a container looks like a VM:
+<ul>
+<li><code>ps</code> shows only its own processes;</li>
+<li>it has its own network stack;</li>
+<li>its root directory is unrelated to the host's;</li>
+<li>it can be limited in memory or CPU.</li>
+</ul>
+</li>
+<li>It is not a VM (chapter 5 compares them); understanding the difference shows where traditional security measures work and where container-specific tools are needed.</li>
+<li>The constructs are simple, but their interaction with the rest of the kernel is complex: escape vulnerabilities such as <strong>CVE-2019-5736</strong> (in runc and LXC) came from subtleties in how namespaces, capabilities and filesystems interact.</li>
+</ul>
+<h2 id="linux-namespaces">Linux namespaces</h2>
+<ul>
+<li>If cgroups control what a process can <strong>use</strong>, namespaces control what it can <strong>see</strong>.</li>
+<li>Origins: Plan 9, where each process group had its own &quot;name space&quot; of files and could mount filesystems unseen by other groups; Unix mounted everything into one system-wide view.</li>
+<li>Linux's first namespace, the <strong>mount</strong> namespace, arrived in kernel 2.4.19 in 2002.</li>
+</ul>
+<p><img src="/book-digest/container-security/img/cs-04-namespaces.svg" alt="Eight Linux namespace types" loading="lazy" /></p>
+<table>
+<thead>
+<tr>
+<th>Namespace</th>
+<th>Isolates</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>UTS (Unix Timesharing System)</td>
+<td>hostname and domain names</td>
+</tr>
+<tr>
+<td>PID</td>
+<td>process IDs</td>
+</tr>
+<tr>
+<td>Mount</td>
+<td>mount points</td>
+</tr>
+<tr>
+<td>Network</td>
+<td>interfaces and routing tables</td>
+</tr>
+<tr>
+<td>User</td>
+<td>user and group IDs</td>
+</tr>
+<tr>
+<td>IPC</td>
+<td>shared memory, message queues</td>
+</tr>
+<tr>
+<td>cgroup</td>
+<td>view of the cgroup hierarchy</td>
+</tr>
+<tr>
+<td>Time</td>
+<td>boot and monotonic clocks</td>
+</tr>
+</tbody>
+</table>
+<ul>
+<li>A process is always in exactly one namespace of each type; a booted system starts with one of each.</li>
+</ul>
+<pre class="hl"><code><span class="gp">$ </span>lsns
+<span class="go">NS TYPE NPROCS PID USER COMMAND</span>
+<span class="go">4026531834 time 3 848409 liz -bash</span>
+<span class="go">4026531835 cgroup 3 848409 liz -bash</span>
+<span class="go">4026531836 pid 3 848409 liz -bash</span>
+<span class="go">4026531837 user 3 848409 liz -bash</span>
+<span class="go">4026531838 uts 3 848409 liz -bash</span>
+<span class="go">4026531839 ipc 3 848409 liz -bash</span>
+<span class="go">4026531840 net 3 848409 liz -bash</span>
+<span class="go">4026531841 mnt 3 848409 liz -bash</span>
+</code></pre>
+<ul>
+<li><code>lsns</code> reads <code>/proc</code>, and for non-root users &quot;may return incomplete information&quot; (its man page), so run it as root.</li>
+<li>A Go version of these experiments: <a href="https://github.com/lizrice/containers-from-scratch" target="_blank" rel="noopener noreferrer">https://github.com/lizrice/containers-from-scratch</a></li>
+</ul>
+<h2 id="isolating-the-hostname">Isolating the hostname</h2>
+<ul>
+<li>Container systems give each container a random ID, used as its hostname by default; Docker's <code>--name</code> is not used as the hostname:</li>
+</ul>
+<pre class="hl"><code><span class="gp">$ </span>docker<span class="w"> </span>run<span class="w"> </span>--rm<span class="w"> </span>-it<span class="w"> </span>--name<span class="w"> </span>hello<span class="w"> </span>ubuntu<span class="w"> </span>bash
+<span class="gp">root@cdf75e7a6c50:/$ </span>hostname
+<span class="go">cdf75e7a6c50</span>
+</code></pre>
+<ul>
+<li><code>unshare</code> runs &quot;a program with some namespaces unshared from the parent&quot;: the parent is cloned (forked) to create a child, which gets its own namespaces instead of sharing the parent's.</li>
+</ul>
+<pre class="hl"><code><span class="gp">liz@myhost:~$ </span>sudo<span class="w"> </span>unshare<span class="w"> </span>--uts<span class="w"> </span>sh
+<span class="gp">$ </span>hostname
+<span class="go">myhost</span>
+<span class="gp">$ </span>hostname<span class="w"> </span>experiment
+<span class="gp">$ </span>hostname
+<span class="go">experiment</span>
+<span class="gp">$ </span><span class="nb">exit</span>
+<span class="gp">liz@myhost:~$ </span>hostname
+<span class="go">myhost</span>
+</code></pre>
+<ul>
+<li>Programs started in that shell inherit its namespaces. The host's hostname is untouched, and either can change without affecting the other.</li>
+<li>This independence is key to containers, but it is still the <strong>same kernel</strong>, with security implications discussed below.</li>
+</ul>
+<h2 id="isolating-process-ids">Isolating process IDs</h2>
+<ul>
+<li>Inside a Docker container, <code>ps</code> shows only the container's processes:</li>
+</ul>
+<pre class="hl"><code><span class="gp">$ </span>docker<span class="w"> </span>run<span class="w"> </span>--rm<span class="w"> </span>-it<span class="w"> </span>--name<span class="w"> </span>hello<span class="w"> </span>ubuntu<span class="w"> </span>bash
+<span class="gp">root@cdf75e7a6c50:/$ </span>ps<span class="w"> </span>-eaf
+<span class="go">UID PID PPID C STIME TTY TIME CMD</span>
+<span class="go">root 1 0 0 18:41 pts/0 00:00:00 bash</span>
+<span class="go">root 10 1 0 18:42 pts/0 00:00:00 ps -eaf</span>
+</code></pre>
+<ul>
+<li>A new PID namespace alone fails after one command:</li>
+</ul>
+<pre class="hl"><code><span class="gp">liz@myhost:~$ </span>sudo<span class="w"> </span>unshare<span class="w"> </span>--pid<span class="w"> </span>sh
+<span class="gp">$ </span>whoami
+<span class="go">root</span>
+<span class="gp">$ </span>whoami
+<span class="go">sh: 2: Cannot fork</span>
+<span class="gp">$ </span>whoami
+<span class="go">sh: 3: Cannot fork</span>
+<span class="gp">$ </span>ls
+<span class="go">sh: 4: Cannot fork</span>
+</code></pre>
+<ul>
+<li>The rising numbers suggest the first <code>whoami</code> was PID 1, so numbering did restart. The cause shows in the process tree: <code>sh</code> is a child of <code>sudo</code>, not of <code>unshare</code>.</li>
+</ul>
+<pre class="hl"><code><span class="gp">liz@myhost:~$ </span>ps<span class="w"> </span>fa
+<span class="go">PID TTY STAT TIME COMMAND</span>
+<span class="go">...</span>
+<span class="go">924537 pts/0 Ss 0:00 -bash</span>
+<span class="go">924718 pts/0 S+ 0:00 \_ sudo unshare --pid sh</span>
+<span class="go">924719 pts/1 Ss 0:00 \_ sudo unshare --pid sh</span>
+<span class="go">924720 pts/1 S+ 0:00 \_ sh</span>
+</code></pre>
+<ul>
+<li>sudo 1.9.14 and later forks a monitor process in a new pseudo-terminal before running the command, hence two <code>sudo</code> lines (<code>sudo -V</code> shows the version).</li>
+<li><code>unshare --fork</code> runs the program as a child of <code>unshare</code>, &quot;useful when creating a new PID namespace&quot; (man page):</li>
+</ul>
+<pre class="hl"><code><span class="gp">liz@myhost:~$ </span>sudo<span class="w"> </span>unshare<span class="w"> </span>--pid<span class="w"> </span>--fork<span class="w"> </span>sh
+<span class="gp">$ </span>whoami
+<span class="go">root</span>
+<span class="gp">$ </span>whoami
+<span class="go">root</span>
+<span class="gp">liz@myhost:~$ </span>ps<span class="w"> </span>fa
+<span class="go">PID TTY STAT TIME COMMAND</span>
+<span class="go">...</span>
+<span class="go">924537 pts/0 Ss 0:00 -bash</span>
+<span class="go">925113 pts/0 S+ 0:00 \_ sudo unshare --pid --fork sh</span>
+<span class="go">925114 pts/1 Ss 0:00 \_ sudo unshare --pid --fork sh</span>
+<span class="go">925115 pts/1 S 0:00 \_ unshare --pid --fork sh</span>
+<span class="go">925116 pts/1 S+ 0:00 \_ sh</span>
+</code></pre>
+<ul>
+<li>Yet <code>ps -eaf</code> inside still lists every host process (<code>/sbin/init</code> as PID 1, <code>kthreadd</code> and so on), because &quot;this ps works by reading the virtual files in /proc&quot; (ps man page).</li>
+<li>Each numbered directory in <code>/proc</code> is a process; for example <code>/proc/&lt;pid&gt;/exe</code> links to its executable:</li>
+</ul>
+<pre class="hl"><code><span class="gp">liz@myhost:~$ </span>ls<span class="w"> </span>-l<span class="w"> </span>/proc/28441/exe
+<span class="go">lrwxrwxrwx 1 liz liz 0 Oct 10 13:32 /proc/28441/exe -&gt; /usr/bin/bash</span>
+</code></pre>
+<ul>
+<li>So the namespace needs its own <code>/proc</code> for the kernel to fill, and since <code>/proc</code> sits directly under root, that means changing the root directory.</li>
+</ul>
+<p><img src="/book-digest/container-security/img/cs-04-pid.svg" alt="PID isolation needs a namespace, a new root and its own /proc" loading="lazy" /></p>
+<h2 id="changing-the-root-directory">Changing the root directory</h2>
+<ul>
+<li>A container sees only a subset of the host filesystem because its root directory is changed when it is created.</li>
+<li><code>chroot</code> moves the process's root to another directory; nothing above it is reachable, since you cannot go higher than root.
+<ul>
+<li>Its man page: it runs a command with the new root, defaulting to <code>${SHELL} -i</code> if none is given.</li>
+</ul>
+</li>
+</ul>
+<p><img src="/book-digest/container-security/img/cs-04-chroot.svg" alt="chroot: the process sees only a subtree" loading="lazy" /></p>
+<ul>
+<li>An empty new root fails, because the command is not inside it:</li>
+</ul>
+<pre class="hl"><code><span class="gp">liz@myhost:~$ </span>mkdir<span class="w"> </span>new_root
+<span class="gp">liz@myhost:~$ </span>sudo<span class="w"> </span>chroot<span class="w"> </span>new_root
+<span class="go">chroot: failed to run command '/bin/bash': No such file or directory</span>
+<span class="gp">liz@myhost:~$ </span>sudo<span class="w"> </span>chroot<span class="w"> </span>new_root<span class="w"> </span>ls
+<span class="go">chroot: failed to run command 'ls': No such file or directory</span>
+</code></pre>
+<ul>
+<li>Real containers get their filesystem from the <strong>container image</strong>; an executable missing from it cannot be run.</li>
+<li>Unpacking the minimal Alpine Linux filesystem gives a usable root:</li>
+</ul>
+<pre class="hl"><code><span class="gp">liz@myhost:~$ </span>mkdir<span class="w"> </span>alpine
+<span class="gp">liz@myhost:~$ </span><span class="nb">cd</span><span class="w"> </span>alpine
+<span class="gp">liz@myhost:~/alpine$ </span>curl<span class="w"> </span>-o<span class="w"> </span>alpine.tar.gz<span class="w"> </span>https://dl-cdn.alpinelinux.org/alpine/latest-stable/releases/<span class="k">$(</span>uname<span class="w"> </span>-m<span class="k">)</span>/alpine-minirootfs-3.22.1-<span class="k">$(</span>uname<span class="w"> </span>-m<span class="k">)</span>.tar.gz
+<span class="gp">liz@myhost:~/alpine$ </span>tar<span class="w"> </span>xvf<span class="w"> </span>alpine.tar.gz
+<span class="gp">liz@myhost:~/alpine$ </span>rm<span class="w"> </span>alpine.tar.gz
+<span class="gp">liz@myhost:~/alpine$ </span><span class="nb">cd</span><span class="w"> </span>..
+</code></pre>
+<ul>
+<li>The command must be on the inherited <code>PATH</code>; Alpine's <code>bin</code> becomes <code>/bin</code>:</li>
+</ul>
+<pre class="hl"><code><span class="gp">liz@myhost:~$ </span>sudo<span class="w"> </span>chroot<span class="w"> </span>alpine<span class="w"> </span>ls
+<span class="go">bin etc lib mnt proc run srv tmp var</span>
+<span class="go">dev home media opt root sbin sys usr</span>
+<span class="gp">liz@myhost:~$ </span>sudo<span class="w"> </span>chroot<span class="w"> </span>alpine<span class="w"> </span>sh
+<span class="go">/ $ ls</span>
+<span class="go">bin etc lib mnt proc run srv tmp var</span>
+<span class="go">dev home media opt root sbin sys usr</span>
+<span class="go">/ $ whoami</span>
+<span class="go">root</span>
+<span class="go">/ $ exit</span>
+</code></pre>
+<ul>
+<li>Only the child gets the new root; control returns to the parent when it ends. <code>bash</code> fails here because Alpine does not include it (an Ubuntu filesystem would).</li>
+</ul>
+<div class="callout c-info"><div class="callout-title">chroot versus pivot_root</div><div class="callout-body">
+<ul>
+<li>Container runtimes use the more sophisticated <code>pivot_root</code>, which has security advantages.</li>
+<li><code>pivot_root</code> uses the mount namespace so the old root is no longer mounted and cannot be reached; <code>chroot</code> leaves the old root reachable through mount points.</li>
+<li>Rice uses <code>chroot</code> because it is simpler and familiar.</li>
+</ul>
+</div></div>
+<h2 id="combining-namespaces-and-changing-the-root">Combining namespaces and changing the root</h2>
+<pre class="hl"><code><span class="gp">liz@myhost:~$ </span>sudo<span class="w"> </span>unshare<span class="w"> </span>--pid<span class="w"> </span>--fork<span class="w"> </span>chroot<span class="w"> </span>alpine<span class="w"> </span>sh
+<span class="go">/ $ mount -t proc proc proc</span>
+<span class="go">/ $ ps</span>
+<span class="go">PID USER TIME COMMAND</span>
+<span class="go">1 root 0:00 sh</span>
+<span class="go">5 root 0:00 ps</span>
+</code></pre>
+<ul>
+<li>A PID namespace, a new root and a <code>proc</code> pseudo-filesystem mounted in it together limit the view to the container's own processes.</li>
+<li><code>unshare --mount-proc</code> does it in one step:</li>
+</ul>
+<pre class="hl"><code><span class="gp">liz@myhost:~$ </span>sudo<span class="w"> </span>unshare<span class="w"> </span>--pid<span class="w"> </span>--fork<span class="w"> </span>--mount-proc<span class="w"> </span>bash
+<span class="gp">root@myhost:/home/liz# </span>ps
+<span class="go">PID TTY TIME CMD</span>
+<span class="go">1 pts/4 00:00:00 bash</span>
+<span class="go">8 pts/4 00:00:00 ps</span>
+</code></pre>
+<h2 id="mount-namespace">Mount namespace</h2>
+<ul>
+<li>A container should not have all the host's mounts. In its own mount namespace, a bind mount is invisible to the host:</li>
+</ul>
+<pre class="hl"><code><span class="gp">liz@myhost:~$ </span>sudo<span class="w"> </span>unshare<span class="w"> </span>--mount<span class="w"> </span>sh
+<span class="gp">$ </span>mkdir<span class="w"> </span><span class="nb">source</span>
+<span class="gp">$ </span>touch<span class="w"> </span>source/HELLO
+<span class="gp">$ </span>mkdir<span class="w"> </span>target
+<span class="gp">$ </span>mount<span class="w"> </span>--bind<span class="w"> </span><span class="nb">source</span><span class="w"> </span>target
+<span class="gp">$ </span>ls<span class="w"> </span>target
+<span class="go">HELLO</span>
+<span class="gp">$ </span>findmnt<span class="w"> </span>target
+<span class="go">TARGET SOURCE FSTYPE OPTIONS</span>
+<span class="go">/home/liz/target</span>
+<span class="go">/dev/sda1[/home/liz/source] ext4 rw,relatime,discard,</span>
+<span class="go">errors=remount-ro, commit=30</span>
+</code></pre>
+<ul>
+<li><code>findmnt</code> with no arguments still lists all host mounts, because the kernel reports mounts through <code>/proc/&lt;PID&gt;/mounts</code>, and this process uses the host's <code>/proc</code>.</li>
+<li>Full isolation combines a mount namespace, a new root and a new <code>proc</code> mount:</li>
+</ul>
+<pre class="hl"><code><span class="gp">liz@myhost:~$ </span>sudo<span class="w"> </span>unshare<span class="w"> </span>--mount<span class="w"> </span>chroot<span class="w"> </span>alpine<span class="w"> </span>sh
+<span class="go">/ $ mount -t proc proc proc</span>
+<span class="go">/ $ mount</span>
+<span class="go">proc on /proc type proc (rw,relatime)</span>
+<span class="go">/ $ mkdir source</span>
+<span class="go">/ $ touch source/HELLO</span>
+<span class="go">/ $ mkdir target</span>
+<span class="go">/ $ mount --bind source target</span>
+<span class="go">/ $ mount</span>
+<span class="go">proc on /proc type proc (rw,relatime)</span>
+<span class="go">/dev/root on /target type ext4 (rw,relatime,discard,errors=remount-ro,commit=30)</span>
+</code></pre>
+<ul>
+<li><code>docker run -v &lt;host directory&gt;:&lt;container directory&gt;</code> works this way: after the root filesystem is in place, the target directory is created and the host directory bind-mounted into it
+<ul>
+<li>Each container's own mount namespace keeps it invisible to other containers.</li>
+</ul>
+</li>
+<li>Mounts visible to the host are not cleaned up when the &quot;container&quot; exits; remove them (including stray <code>proc</code> mounts) with <code>umount</code>. The host's final <code>/proc</code> cannot be unmounted.</li>
+</ul>
+<h2 id="network-namespace">Network namespace</h2>
+<ul>
+<li>A network namespace gives its own interfaces and routing tables:</li>
+</ul>
+<pre class="hl"><code><span class="gp">liz@myhost:~$ </span>sudo<span class="w"> </span>lsns<span class="w"> </span>-t<span class="w"> </span>net
+<span class="go">NS TYPE NPROCS PID USER NETNSID NSFS COMMAND</span>
+<span class="go">4026531840 net 126 1 root unassigned /sbin/init</span>
+<span class="gp">liz@myhost:~$ </span>sudo<span class="w"> </span>unshare<span class="w"> </span>--net<span class="w"> </span>bash
+<span class="gp"># </span>lsns<span class="w"> </span>-t<span class="w"> </span>net
+<span class="go">NS TYPE NPROCS PID USER NETNSID NSFS COMMAND</span>
+<span class="go">4026531840 net 125 1 root unassigned /sbin/init</span>
+<span class="go">4026532277 net 2 28586 root unassigned bash</span>
+</code></pre>
+<ul>
+<li><code>unshare --net</code> creates an <strong>anonymous</strong> namespace, which <code>ip netns list</code> does not show.</li>
+<li>It starts with only a loopback interface, which is down:</li>
+</ul>
+<pre class="hl"><code><span class="gp"># </span>ip<span class="w"> </span>a
+<span class="go">1: lo: &lt;LOOPBACK&gt; mtu 65536 qdisc noop state DOWN group default qlen 1000</span>
+<span class="go">link/loopback 00:00:00:00:00:00 brd 00:00:00:00:00:00</span>
+</code></pre>
+<ul>
+<li>To reach the outside, add a <strong>virtual Ethernet (veth) pair</strong>, the two ends of a metaphorical cable, from a host terminal:</li>
+</ul>
+<pre class="hl"><code><span class="gp">liz@myhost:~$ </span>sudo<span class="w"> </span>ip<span class="w"> </span>link<span class="w"> </span>add<span class="w"> </span>ve1<span class="w"> </span>netns<span class="w"> </span><span class="m">28586</span><span class="w"> </span><span class="nb">type</span><span class="w"> </span>veth<span class="w"> </span><span class="se">\</span>
+<span class="w">    </span>peer<span class="w"> </span>name<span class="w"> </span>ve2<span class="w"> </span>netns<span class="w"> </span><span class="m">1</span>
+</code></pre>
+<table>
+<thead>
+<tr>
+<th>Part</th>
+<th>Meaning</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>ip link add</code></td>
+<td>add a link</td>
+</tr>
+<tr>
+<td><code>ve1</code></td>
+<td>name of one end</td>
+</tr>
+<tr>
+<td><code>netns 28586</code></td>
+<td>plug it into the namespace of PID 28586</td>
+</tr>
+<tr>
+<td><code>type veth</code></td>
+<td>a virtual Ethernet pair</td>
+</tr>
+<tr>
+<td><code>peer name ve2</code></td>
+<td>name of the other end</td>
+</tr>
+<tr>
+<td><code>netns 1</code></td>
+<td>plug it into the namespace of PID 1 (the host)</td>
+</tr>
+</tbody>
+</table>
+<ul>
+<li>Bring both ends up (<code>sudo ip link set ve2 up</code> on the host, <code>ip link set ve1 up</code> inside)
+<ul>
+<li><code>ve1</code> then gets an IPv6 link-local address automatically, and the host can <code>ping6 fe80::788a:3fff:feba:612c%ve2</code>.</li>
+</ul>
+</li>
+<li>IPv4 addresses are not automatic:</li>
+</ul>
+<pre class="hl"><code><span class="gp"># </span>ip<span class="w"> </span>addr<span class="w"> </span>add<span class="w"> </span><span class="m">192</span>.168.1.100/24<span class="w"> </span>dev<span class="w"> </span>ve1
+<span class="gp"># </span>ip<span class="w"> </span>route
+<span class="go">192.168.1.0/24 dev ve1 proto kernel scope link src 192.168.1.100</span>
+<span class="gp">liz@myhost:~$ </span>sudo<span class="w"> </span>ip<span class="w"> </span>addr<span class="w"> </span>add<span class="w"> </span><span class="m">192</span>.168.1.200/24<span class="w"> </span>dev<span class="w"> </span>ve2
+<span class="gp"># </span>ping<span class="w"> </span><span class="m">192</span>.168.1.200
+<span class="go">PING 192.168.1.200 (192.168.1.200) 56(84) bytes of data.</span>
+<span class="go">64 bytes from 192.168.1.200: icmp_seq=1 ttl=64 time=0.355 ms</span>
+</code></pre>
+<ul>
+<li>The container's routing table is independent of the host's; it can now reach only <code>192.168.1.0/24</code>. Chapter 12 continues networking.</li>
+</ul>
+<p><img src="/book-digest/container-security/img/cs-04-veth.svg" alt="A veth pair between namespaces" loading="lazy" /></p>
+<h2 id="user-namespace">User namespace</h2>
+<ul>
+<li>Maps user and group IDs inside the namespace to different IDs outside
+<ul>
+<li>The big win: <strong>root (UID 0) in the container can be a non-root identity on the host</strong>, so an attacker who escapes is unprivileged.</li>
+<li>Misconfigurations that ease escape are easy to make (chapter 11); with user namespaces you are not one false move from host takeover.</li>
+</ul>
+</li>
+<li>Support:
+<ul>
+<li>enabled by default from Kubernetes 1.33, needing Linux kernel 6.3 or newer;</li>
+<li>supported by recent containerd and runc;</li>
+<li>Docker: <code>--userns-remap</code> on the daemon.</li>
+</ul>
+</li>
+<li>Creating namespaces normally needs root (which is why the Docker daemon runs as root), but not the user namespace:</li>
+</ul>
+<pre class="hl"><code><span class="gp">liz@myhost:~$ </span>unshare<span class="w"> </span>--user<span class="w"> </span>bash
+<span class="gp">nobody@myhost:/home/liz$ </span>id
+<span class="go">uid=65534(nobody) gid=65534(nogroup) groups=65534(nogroup)</span>
+<span class="gp">nobody@myhost:/home/liz$ echo $</span>$
+<span class="go">31196</span>
+</code></pre>
+<p><img src="/book-digest/container-security/img/cs-04-userns.svg" alt="Root inside, unprivileged outside" loading="lazy" /></p>
+<ul>
+<li>The mapping lives in <code>/proc/&lt;pid&gt;/uid_map</code>, three fields:
+<ol>
+<li>lowest ID inside the child;</li>
+<li>the corresponding lowest ID on the host;</li>
+<li>how many IDs to map.</li>
+</ol>
+</li>
+<li>Mapping <code>liz</code> (UID 1001) to root inside, from a second terminal:</li>
+</ul>
+<pre class="hl"><code><span class="gp">liz@myhost:~$ </span>sudo<span class="w"> </span><span class="nb">echo</span><span class="w"> </span><span class="s1">'0 1001 1'</span><span class="w"> </span>&gt;<span class="w"> </span>/proc/31196/uid_map
+</code></pre>
+<pre class="hl"><code><span class="gp">nobody@myhost:/home/liz$ </span>id
+<span class="go">uid=0(root) gid=65534(nogroup) groups=65534(nogroup)</span>
+</code></pre>
+<ul>
+<li>The prompt still says <code>nobody</code> until the shell start-up scripts rerun; <code>/proc/&lt;pid&gt;/gid_map</code> maps groups the same way.</li>
+<li>Since <strong>kernel 5.8</strong>, this root is only a &quot;namespace root&quot;, not root across the host. From the host, a <code>sleep</code> started inside runs as <code>liz</code>:</li>
+</ul>
+<pre class="hl"><code><span class="gp">liz@myhost:~$ </span>ps<span class="w"> </span>-fC<span class="w"> </span>sleep
+<span class="go">UID PID PPID C STIME TTY TIME CMD</span>
+<span class="go">liz 84714 84272 0 17:33 pts/0 00:00:00 sleep 100</span>
+</code></pre>
+<ul>
+<li>Lacking <code>CAP_SYS_ADMIN</code>, it cannot create a UTS namespace (<code>unshare: unshare failed: Operation not permitted</code>); the same reason root was needed for <code>unshare --uts</code> earlier.</li>
+<li>The kernel does allow an unprivileged user to create other namespaces <strong>together with</strong> a user namespace in one shot:</li>
+</ul>
+<pre class="hl"><code><span class="gp">liz@myhost:~$ </span>unshare<span class="w"> </span>--user<span class="w"> </span>--uts<span class="w"> </span>sleep<span class="w"> </span><span class="m">100</span>
+<span class="gp">liz@myhost:~$ </span>lsns<span class="w"> </span>-p<span class="w"> </span><span class="m">87982</span>
+<span class="go">NS TYPE NPROCS PID USER COMMAND</span>
+<span class="go">4026531834 time 4 15244 liz -bash</span>
+<span class="go">4026531835 cgroup 4 15244 liz -bash</span>
+<span class="go">4026531836 pid 4 15244 liz -bash</span>
+<span class="go">4026531839 ipc 4 15244 liz -bash</span>
+<span class="go">4026531840 net 4 15244 liz -bash</span>
+<span class="go">4026531841 mnt 4 15244 liz -bash</span>
+<span class="go">4026532267 user 1 87982 liz ├─sleep 100</span>
+<span class="go">4026532306 uts 1 87982 liz └─sleep 100</span>
+</code></pre>
+<ul>
+<li>Not very useful alone:
+<ul>
+<li>no extra capabilities, so <code>unshare --user --uts hostname hello</code> fails (&quot;you must be root&quot;). Even with <code>sudo</code>, the user inside is <code>nobody</code> until root is mapped</li>
+<li><code>--map-root-user</code> does that:</li>
+</ul>
+</li>
+</ul>
+<pre class="hl"><code><span class="gp">liz@myhost:~$ </span>sudo<span class="w"> </span>unshare<span class="w"> </span>--user<span class="w"> </span>--uts<span class="w"> </span>--map-root-user<span class="w"> </span>bash
+<span class="gp">root@myhost:/home/liz# </span>id
+<span class="go">uid=0(root) gid=65534(nogroup) groups=65534(nogroup)</span>
+<span class="gp">root@myhost:/home/liz# </span>cat<span class="w"> </span>/proc/<span class="nv">$$</span>/uid_map
+<span class="go">0 0 1</span>
+<span class="gp">root@myhost:/home/liz# </span>hostname<span class="w"> </span>new
+<span class="gp">root@myhost:/home/liz# </span>hostname
+<span class="go">new</span>
+</code></pre>
+<ul>
+<li>So fewer containers need to run as &quot;real&quot; (host) root. Running as an unprivileged host user with root inside is <strong>rootless containers</strong> (chapter 11).</li>
+</ul>
+<h2 id="ipc-namespace">IPC namespace</h2>
+<ul>
+<li>Processes share memory ranges or message queues only if they are in the same IPC namespace; containers get their own so they cannot read each other's shared memory.</li>
+</ul>
+<pre class="hl"><code><span class="gp">$ </span>ipcmk<span class="w"> </span>-M<span class="w"> </span><span class="m">1000</span>
+<span class="go">Shared memory id: 0</span>
+<span class="gp">$ </span>ipcs
+<span class="go">------ Shared Memory Segments --------</span>
+<span class="go">key shmid owner perms bytes nattch status</span>
+<span class="go">0x74e9655a 0 root 644 1000 0</span>
+<span class="gp">$ </span>sudo<span class="w"> </span>unshare<span class="w"> </span>--ipc<span class="w"> </span>sh
+<span class="gp">$ </span>ipcs
+<span class="go">------ Shared Memory Segments --------</span>
+<span class="go">key shmid owner perms bytes nattch status</span>
+</code></pre>
+<h2 id="cgroup-namespace">cgroup namespace</h2>
+<ul>
+<li>Like a <code>chroot</code> for the cgroup filesystem:
+<ul>
+<li>the process cannot see cgroup configuration above its own cgroup</li>
+<li>(The book's cross-reference here says chapter 2; cgroups are covered in chapter 3.)</li>
+</ul>
+</li>
+</ul>
+<pre class="hl"><code><span class="gp">liz@myhost:~$ </span>cat<span class="w"> </span>/proc/self/cgroup
+<span class="go">0::/user.slice/user-1001.slice/session-357.scope</span>
+<span class="gp">liz@myhost:~$ </span>sudo<span class="w"> </span>unshare<span class="w"> </span>--cgroup<span class="w"> </span>bash
+<span class="gp">root@myhost:/home/liz# </span>cat<span class="w"> </span>/proc/self/cgroup
+<span class="go">0::/</span>
+</code></pre>
+<ul>
+<li><code>/sys/fs/cgroup</code> still shows the host's hierarchy, so it needs a mount namespace, a new root and its own <code>cgroup2</code> mount, and a PID namespace so PIDs match:</li>
+</ul>
+<pre class="hl"><code><span class="gp">liz@myhost:~$ </span>sudo<span class="w"> </span>unshare<span class="w"> </span>--mount<span class="w"> </span>--pid<span class="w"> </span>--fork<span class="w"> </span>--cgroup<span class="w"> </span>bash
+<span class="gp">root@myhost:/home/liz# </span>mount<span class="w"> </span>-t<span class="w"> </span>proc<span class="w"> </span>proc<span class="w"> </span>alpine/proc
+<span class="gp">root@myhost:/home/liz# </span>mount<span class="w"> </span>-t<span class="w"> </span>cgroup2<span class="w"> </span>none<span class="w"> </span>alpine/sys/fs/cgroup
+<span class="gp">root@myhost:/home/liz# </span>chroot<span class="w"> </span>alpine<span class="w"> </span>sh
+<span class="gp"># </span>ps
+<span class="go">PID USER TIME COMMAND</span>
+<span class="go">1 root 0:00 bash</span>
+<span class="go">22 root 0:00 sh</span>
+<span class="go">23 root 0:00 ps</span>
+<span class="gp"># </span>cat<span class="w"> </span>/sys/fs/cgroup/cgroup.procs
+<span class="go">0</span>
+<span class="go">0</span>
+<span class="go">0</span>
+<span class="go">0</span>
+<span class="go">0</span>
+<span class="go">0</span>
+<span class="go">1</span>
+<span class="go">22</span>
+<span class="go">26</span>
+</code></pre>
+<ul>
+<li>The <code>0</code> entries are processes in the same cgroup but outside the PID namespace: the child has its own view but is still a member of its parent's cgroup
+<ul>
+<li>The parent can give it its own by creating a directory and writing the child's PID into <code>cgroup.procs</code>.</li>
+</ul>
+</li>
+</ul>
+<h2 id="time-namespace">Time namespace</h2>
+<ul>
+<li>Lets a process adjust its <code>CLOCK_MONOTONIC</code> and <code>CLOCK_BOOTTIME</code>, as if the system booted at another time.
+<ul>
+<li>Intended for migrating processes between systems so timers continue, and for reproducing time-dependent issues.</li>
+</ul>
+</li>
+<li>Containers with different views of time would make correlating logs and metrics hard, and could let an attacker disguise activity as past or future
+<ul>
+<li>Rice knows of no container system that uses it.</li>
+</ul>
+</li>
+</ul>
+<h2 id="kubernetes-pods-and-namespaces">Kubernetes pods and namespaces</h2>
+<ul>
+<li>A <strong>pod</strong> is one or more containers, each with its own root filesystem, but not fully isolated from each other:
+<ul>
+<li>they share a <strong>network</strong> namespace: one IP address, communication over <code>localhost</code>;</li>
+<li>they share an <strong>IPC</strong> namespace: UNIX domain sockets and shared memory;</li>
+<li>optionally they share the <strong>PID</strong> namespace, so they can see and signal each other's processes.</li>
+</ul>
+</li>
+</ul>
+<h2 id="container-processes-from-the-host">Container processes from the host</h2>
+<ul>
+<li>&quot;Containerised processes&quot; is the more accurate name: a process with a limited view, a filesystem subtree and cgroup-limited resources, sharing the <strong>host's kernel</strong>.</li>
+</ul>
+<p><img src="/book-digest/container-security/img/cs-04-shared-kernel.svg" alt="Containers share the host's kernel" loading="lazy" /></p>
+<pre class="hl"><code><span class="gp">$ </span>docker<span class="w"> </span>run<span class="w"> </span>--rm<span class="w"> </span>-it<span class="w"> </span>ubuntu<span class="w"> </span>bash
+<span class="gp">root@ab6ea36fce8e:/$ </span>sleep<span class="w"> </span><span class="m">1000</span>
+<span class="go">^Z</span>
+<span class="go">[1]+ Stopped sleep 1000</span>
+<span class="gp">root@ab6ea36fce8e:/$ bg %</span><span class="m">1</span>
+<span class="go">[1]+ sleep 1000 &amp;</span>
+<span class="gp">root@ab6ea36fce8e:/$ </span>ps
+<span class="go">PID TTY TIME CMD</span>
+<span class="go">1 pts/0 00:00:00 bash</span>
+<span class="go">10 pts/0 00:00:00 sleep</span>
+<span class="go">11 pts/0 00:00:00 ps</span>
+</code></pre>
+<pre class="hl"><code><span class="gp">$ </span>ps<span class="w"> </span>-C<span class="w"> </span>sleep
+<span class="go">PID TTY TIME CMD</span>
+<span class="go">30591 pts/0 00:00:00 sleep</span>
+</code></pre>
+<p><img src="/book-digest/container-security/img/cs-04-two-pids.svg" alt="One process, two PIDs" loading="lazy" /></p>
+<ul>
+<li>One process: PID 10 in the container, 30591 on the host. Container processes being visible from the host is a fundamental difference from VMs.</li>
+<li>An attacker on the host, especially as root, can observe and affect every container on it; chapter 11 shows easy ways to let an attacker move from a container to the host.</li>
+</ul>
+<h2 id="container-host-machines">Container host machines</h2>
+<ul>
+<li>A compromised host exposes all its containers, especially if the attacker is root or in the <code>docker</code> group.</li>
+<li>Run containers on <strong>dedicated hosts</strong> (VMs or bare metal), mainly for security:
+<ul>
+<li>with an orchestrator, humans need little or no host access, so few user identities, and unauthorised logins stand out;</li>
+<li><strong>Thin OS</strong> distributions built only to run containers (Flatcar, Talos, Bottlerocket) shrink the attack surface and the chance of vulnerabilities (chapter 8);</li>
+<li>identical hosts can be provisioned automatically and treated as <strong>immutable</strong>: replace rather than patch, which makes intrusions easier to detect (more in chapter 8).</li>
+</ul>
+</li>
+<li>Hosts still run a runtime (containerd) and orchestrator code (the kubelet) with security-relevant settings
+<ul>
+<li>the <strong>Center for Internet Security (CIS)</strong> publishes benchmarks for Docker, Kubernetes and Linux.</li>
+</ul>
+</li>
+<li>In an enterprise, choose a container security solution that also reports host vulnerabilities and risky settings, and log and alert on host logins and attempts.</li>
+</ul>
+<h2 id="summary-points">Summary points</h2>
+<ul>
+<li>Three mechanisms make a container: namespaces (what it sees), a changed root (which files), cgroups (what it uses).</li>
+<li>All containers on a host share its kernel. On a multiuser system administrators would restrict each user; containers by default all run as root and rely on these boundaries to keep apart.</li>
+<li>Chapter 10 covers strengthening the boundary; chapter 5 explains how VMs isolate.</li>
+</ul>
+<details class="callout c-note"><summary>Terms to carry forward</summary><div class="callout-body">
+<ul>
+<li><strong>Namespace</strong>: a kernel construct limiting what a process can see (eight types).</li>
+<li><strong>unshare</strong>: run a program with new namespaces; <code>--fork</code>, <code>--mount-proc</code>, <code>--map-root-user</code>.</li>
+<li><strong>chroot / pivot_root</strong>: change a process's root; <code>pivot_root</code> also unmounts the old root.</li>
+<li><strong>Bind mount</strong>: make a directory appear at another path (how <code>docker run -v</code> works).</li>
+<li><strong>veth pair</strong>: two linked virtual interfaces connecting namespaces.</li>
+<li><strong>uid_map</strong>: user namespace ID mapping (inside, outside, count).</li>
+<li><strong>Rootless containers</strong>: unprivileged on the host, root inside (chapter 11).</li>
+<li><strong>Thin OS</strong>: a minimal host distribution for running containers.</li>
+</ul>
+</div></details>
+<h2 id="q-a">Q&amp;A</h2>
+<h2 id="source">Source</h2>
+<ul>
+<li>Liz Rice, <em>Container Security</em>, 2nd edition (O'Reilly Media, 2025; ISBN 979-8-341-62770-3), chapter 4: <a href="https://learning.oreilly.com/library/view/container-security-2nd/9798341627697/ch04.html" target="_blank" rel="noopener noreferrer">https://learning.oreilly.com/library/view/container-security-2nd/9798341627697/ch04.html</a></li>
+<li>Containers from scratch (Go): <a href="https://github.com/lizrice/containers-from-scratch" target="_blank" rel="noopener noreferrer">https://github.com/lizrice/containers-from-scratch</a></li>
+<li>Alpine Linux downloads: <a href="https://dl-cdn.alpinelinux.org/alpine/latest-stable/releases/" target="_blank" rel="noopener noreferrer">https://dl-cdn.alpinelinux.org/alpine/latest-stable/releases/</a></li>
+<li>CVE-2019-5736: <a href="https://nvd.nist.gov/vuln/detail/CVE-2019-5736" target="_blank" rel="noopener noreferrer">https://nvd.nist.gov/vuln/detail/CVE-2019-5736</a></li>
+<li>CIS Benchmarks: <a href="https://www.cisecurity.org/cis-benchmarks" target="_blank" rel="noopener noreferrer">https://www.cisecurity.org/cis-benchmarks</a></li>
+</ul>
+<h2 id="related">Related</h2>
+<ul>
+<li><a href="/book-digest/container-security/cs-03-control-groups/">Container Security 3: Control Groups</a></li>
+<li>cs-05-virtual-machines</li>
+</ul>
+<nav class="pager"><a href="/book-digest/container-security/cs-03-control-groups/">&larr; Container Security 3: Control Groups</a><a href="/book-digest/container-security/">Contents</a><span></span></nav></main>
+<style>
+main img{cursor:zoom-in}
+#zb{position:fixed;inset:0;background:rgba(0,0,0,.92);z-index:9999;display:none;touch-action:none;overflow:hidden}
+#zb img{position:absolute;left:0;top:0;transform-origin:0 0;max-width:none;background:#fff;border-radius:6px;user-select:none;-webkit-user-drag:none;cursor:grab}
+#zx{position:fixed;top:10px;right:12px;z-index:10000;display:none;font:600 15px system-ui;color:#fff;background:rgba(255,255,255,.18);border:0;border-radius:20px;padding:8px 14px}
+</style>
+<div id="zb"></div><button id="zx" aria-label="Close">Close</button>
+<script>
+(function(){
+var zb=document.getElementById('zb'),zx=document.getElementById('zx'),im=null,s=1,x=0,y=0,mn=1,P={},d0=0,s0=1,last=0,moved=false;
+function ap(){im.style.transform='translate('+x+'px,'+y+'px) scale('+s+')';}
+function fit(){var W=zb.clientWidth,H=zb.clientHeight,w=im.naturalWidth||W,h=im.naturalHeight||H;mn=Math.min(W/w,H/h,1);im.style.width=w+'px';im.style.height=h+'px';s=mn;x=(W-w*s)/2;y=(H-h*s)/2;ap();}
+function clamp(){var W=zb.clientWidth,H=zb.clientHeight,w=im.naturalWidth*s,h=im.naturalHeight*s;x=w<=W?(W-w)/2:Math.min(0,Math.max(W-w,x));y=h<=H?(H-h)/2:Math.min(0,Math.max(H-h,y));}
+function zoomAt(cx,cy,ns){ns=Math.max(mn,Math.min(ns,mn*8));x=cx-(cx-x)*ns/s;y=cy-(cy-y)*ns/s;s=ns;clamp();ap();}
+function open(src,alt){im=new Image();im.alt=alt||'';im.draggable=false;zb.innerHTML='';zb.appendChild(im);zb.style.display='block';zx.style.display='block';document.body.style.overflow='hidden';im.onload=fit;im.src=src;if(im.complete&&im.naturalWidth)fit();}
+function close(){zb.style.display='none';zx.style.display='none';zb.innerHTML='';document.body.style.overflow='';P={};}
+document.addEventListener('click',function(e){var t=e.target;if(t.tagName==='IMG'&&t.closest('main')&&zb.style.display!=='block'){e.preventDefault();open(t.currentSrc||t.src,t.alt);}});
+zx.addEventListener('click',close);
+document.addEventListener('keydown',function(e){if(e.key==='Escape')close();});
+zb.addEventListener('wheel',function(e){e.preventDefault();zoomAt(e.clientX,e.clientY,s*(e.deltaY<0?1.15:1/1.15));},{passive:false});
+zb.addEventListener('pointerdown',function(e){zb.setPointerCapture(e.pointerId);P[e.pointerId]={x:e.clientX,y:e.clientY};moved=false;var k=Object.keys(P);if(k.length===2){var a=P[k[0]],b=P[k[1]];d0=Math.hypot(a.x-b.x,a.y-b.y);s0=s;}});
+zb.addEventListener('pointermove',function(e){if(!P[e.pointerId])return;var k=Object.keys(P),o=P[e.pointerId];if(k.length===1){x+=e.clientX-o.x;y+=e.clientY-o.y;if(Math.abs(e.clientX-o.x)+Math.abs(e.clientY-o.y)>2)moved=true;P[e.pointerId]={x:e.clientX,y:e.clientY};clamp();ap();}else if(k.length===2){P[e.pointerId]={x:e.clientX,y:e.clientY};var a=P[k[0]],b=P[k[1]];moved=true;zoomAt((a.x+b.x)/2,(a.y+b.y)/2,s0*Math.hypot(a.x-b.x,a.y-b.y)/d0);}});
+function up(e){if(!P[e.pointerId])return;var wasOne=Object.keys(P).length===1;delete P[e.pointerId];if(wasOne&&!moved){var n=Date.now();if(n-last<300){zoomAt(e.clientX,e.clientY,s>mn*1.5?mn:mn*3);last=0;}else last=n;}}
+zb.addEventListener('pointerup',up);zb.addEventListener('pointercancel',function(e){delete P[e.pointerId];});
+})();
+</script>
+<script>
+(function(){var d=document.documentElement,b=document.getElementById('th');if(!b)return;
+var mq=window.matchMedia?matchMedia('(prefers-color-scheme: dark)'):null;
+function cur(){return d.getAttribute('data-theme')||(mq&&mq.matches?'dark':'light');}
+function lab(){b.textContent=cur()==='dark'?'Light':'Dark';}
+b.addEventListener('click',function(){var n=cur()==='dark'?'light':'dark';d.setAttribute('data-theme',n);try{localStorage.setItem('theme',n);}catch(e){}lab();});
+if(mq&&mq.addEventListener)mq.addEventListener('change',lab);lab();})();
+</script>
+<script>
+(function(){
+var h=document.documentElement;
+if(!/(^|\s)k(\s|$)/.test(h.className))return;
+try{
+var main=document.querySelector('main');if(!main)return;
+var G=32,W=0,PH=0,pg=0,np=1,fs=1.25,KEY='kpg:'+location.pathname,tm=null;
+function ls(k,v){try{if(v===undefined)return localStorage.getItem(k);localStorage.setItem(k,v);}catch(e){}return null;}
+var s0=parseFloat(ls('kfs'));if(s0>0.8&&s0<2.6)fs=s0;
+var kpn=main.querySelector('#kpn'),dP=kpn?kpn.getAttribute('data-prev'):'',dN=kpn?kpn.getAttribute('data-next'):'',lP=kpn?kpn.getAttribute('data-pl'):'',lN=kpn?kpn.getAttribute('data-nl'):'';
+var kp=document.createElement('div');kp.id='kp';
+while(main.firstChild)kp.appendChild(main.firstChild);
+main.appendChild(kp);
+var f=document.createElement('div');f.id='kf';
+// One bar at the top, so the whole screen below it is for reading: the site's own links (Index, Contents) first, then the page controls
+var nav='',tl=document.querySelectorAll('.top a.btn');
+for(var t=0;t<tl.length;t++){if(tl[t].id==='kt'||tl[t].getAttribute('aria-label'))continue;nav+='<a href="'+tl[t].getAttribute('href')+'">'+(tl[t].textContent||'').replace(/^\s*\u2630\s*/,'')+'</a>';}
+f.innerHTML=nav+'<button id="kfm" type="button">A&minus;</button><button id="kfp" type="button">A+</button><button id="kpv" type="button">&lsaquo; Back</button><span id="kn">1 / 1</span><button id="knx" type="button">Next &rsaquo;</button><a href="?kindle=0">Exit</a>';
+main.parentNode.insertBefore(f,main);
+h.className+=' kp';
+var kn=document.getElementById('kn'),bp=document.getElementById('kpv'),bn=document.getElementById('knx');
+function lay(keep){
+  var fr=np>1?pg/(np-1):0;
+  document.body.style.height=window.innerHeight+'px';
+  document.body.style.fontSize=fs+'em';
+  var cs=getComputedStyle(main);
+  W=Math.floor(main.clientWidth-parseFloat(cs.paddingLeft)-parseFloat(cs.paddingRight));
+  PH=Math.floor(main.clientHeight-parseFloat(cs.paddingTop)-parseFloat(cs.paddingBottom));
+  if(W<100||PH<100)return;
+  kp.style.width=W+'px';kp.style.height=PH+'px';
+  kp.style.webkitColumnWidth=W+'px';kp.style.columnWidth=W+'px';
+  kp.style.webkitColumnGap=G+'px';kp.style.columnGap=G+'px';
+  var im=kp.getElementsByTagName('img');
+  for(var i=0;i<im.length;i++)im[i].style.maxHeight=(PH-12)+'px';
+  var r0=kp.getBoundingClientRect().left,le=kp.lastElementChild,rt=le?le.getBoundingClientRect().right-r0:0;
+  var w=Math.max(kp.scrollWidth,rt);
+  np=Math.max(1,Math.ceil((w+G-4)/(W+G)));
+  pg=keep===false?pg:Math.round(fr*(np-1));
+  pg=Math.max(0,Math.min(np-1,pg));
+}
+function show(){
+  var tx='translateX('+(-pg*(W+G))+'px)';
+  kp.style.webkitTransform=tx;kp.style.transform=tx;
+  kn.textContent=(pg+1)+' / '+np;
+  bp.disabled=pg<=0&&!dP;bn.disabled=pg>=np-1&&!dN;
+  bp.innerHTML=(pg<=0&&dP)?'&lsaquo; Previous '+lP:'&lsaquo; Back';
+  bn.innerHTML=(pg>=np-1&&dN)?'Next '+lN+' &rsaquo;':'Next &rsaquo;';
+  main.scrollLeft=0;main.scrollTop=0;window.scrollTo(0,0);
+  ls(KEY,np>1?String(pg/(np-1)):'0');
+}
+function go(n){pg=Math.max(0,Math.min(np-1,n));show();}
+// At the last page Next goes on to the next chapter (or the next book); at the first page Back goes to the end of the previous one
+function leave(href,toEnd){try{var u=document.createElement('a');u.href=href;ls('kpg:'+u.pathname,toEnd?'1':'0');}catch(e){}location.href=href;}
+function nextP(){if(pg<np-1)go(pg+1);else if(dN)leave(dN,false);}
+function prevP(){if(pg>0)go(pg-1);else if(dP)leave(dP,true);}
+function sched(){clearTimeout(tm);tm=setTimeout(function(){lay(true);show();},60);}
+function toId(id){
+  var el=id&&document.getElementById(id);if(!el)return false;
+  var d=el.getBoundingClientRect().left-kp.getBoundingClientRect().left;
+  go(Math.floor((d+2)/(W+G)));return true;
+}
+function closest(n,sel){
+  var m=Element.prototype.matches||Element.prototype.webkitMatchesSelector||Element.prototype.msMatchesSelector;
+  while(n&&n.nodeType===1){if(m.call(n,sel))return n;n=n.parentNode;}
+  return null;
+}
+lay(false);
+var hid=location.hash?decodeURIComponent(location.hash.slice(1)):'';
+if(!(hid&&toId(hid))){
+  var sv=parseFloat(ls(KEY));
+  if(sv>=0&&sv<=1)pg=Math.round(sv*(np-1));
+  show();
+}
+document.addEventListener('click',function(e){
+  var n=e.target,a=closest(n,'a[href^="#"]');
+  if(a&&closest(a,'#kp')){e.preventDefault();toId(decodeURIComponent(a.getAttribute('href').slice(1)));return;}
+  if(closest(n,'a,button,summary,input,#kf,#zb,#zx,.top')||n.tagName==='IMG')return;
+  if(e.clientX/window.innerWidth<0.3)prevP();else nextP();
+});
+bp.addEventListener('click',prevP);
+bn.addEventListener('click',nextP);
+document.getElementById('kfm').addEventListener('click',function(){fs=Math.max(0.9,Math.round((fs-0.1)*10)/10);ls('kfs',String(fs));lay(true);show();});
+document.getElementById('kfp').addEventListener('click',function(){fs=Math.min(2.4,Math.round((fs+0.1)*10)/10);ls('kfs',String(fs));lay(true);show();});
+document.addEventListener('keydown',function(e){
+  var k=e.key;
+  if(k==='ArrowRight'||k==='PageDown'||k===' ')nextP();
+  else if(k==='ArrowLeft'||k==='PageUp')prevP();
+});
+main.addEventListener('scroll',function(){main.scrollLeft=0;main.scrollTop=0;});
+window.addEventListener('resize',sched);window.addEventListener('orientationchange',sched);window.addEventListener('load',sched);
+document.addEventListener('toggle',sched,true);
+kp.addEventListener('load',function(e){if(e.target&&e.target.tagName==='IMG')sched();},true);
+}catch(err){h.className=h.className.replace(/(^|\s)kp(\s|$)/,' ');}
+})();
+</script></body></html>

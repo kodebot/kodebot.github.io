@@ -1,0 +1,474 @@
+<!doctype html>
+<html lang="en-GB"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex,nofollow,noarchive,nosnippet">
+<meta name="referrer" content="no-referrer">
+<title>Container Security 2: Linux System Calls, Permissions, and Capabilities</title>
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/book-digest/style.css">
+<script>
+(function(){var d=document.documentElement,q=location.search,m=null;
+try{var th=localStorage.getItem('theme');if(th=='dark'||th=='light')d.setAttribute('data-theme',th);}catch(e){}
+try{if(/[?&]kindle=1/.test(q)){localStorage.setItem('kmode','1');document.cookie='kmode=1;path=/book-digest;max-age=31536000';}
+else if(/[?&]kindle=0/.test(q)){localStorage.setItem('kmode','0');document.cookie='kmode=0;path=/book-digest;max-age=31536000';}}catch(e){}
+try{m=localStorage.getItem('kmode');}catch(e){}
+if(m===null){var c=document.cookie.match(/(?:^|; )kmode=(\d)/);if(c)m=c[1];}
+if(/[?&]kindle=1/.test(q))m='1';else if(/[?&]kindle=0/.test(q))m='0';
+if(m==='1'||(m!=='0'&&/Kindle|Silk|KF[A-Z]{2,}|Kobo/i.test(navigator.userAgent))){d.className+=' k';d.setAttribute('data-theme','light');}})();
+</script></head><body>
+<div class="top"><a class="btn" href="/book-digest/">&#9776; Index</a><a class="btn" href="/book-digest/container-security/">Contents</a><span class="ttl">Container Security</span><span class="sp"></span><a class="btn" href="/book-digest/container-security/cs-01-container-security-threats/" aria-label="Previous">&lsaquo; Prev</a><a class="btn" href="/book-digest/container-security/cs-03-control-groups/" aria-label="Next">Next &rsaquo;</a><button class="btn" id="th" type="button" title="Switch between light and dark theme">Dark</button><a class="btn" id="kt" href="?kindle=1" title="Page-turning view for e-readers">Kindle</a></div>
+<main>
+<div id="kpn" hidden data-prev="/book-digest/container-security/cs-01-container-security-threats/" data-pl="chapter" data-next="/book-digest/container-security/cs-03-control-groups/" data-nl="chapter"></div><h1 id="container-security-2-linux-system-calls-permissions-and-capabilities">Container Security 2: Linux System Calls, Permissions, and Capabilities</h1>
+<p>Source: Liz Rice, <em>Container Security</em>, 2nd edition (O'Reilly, 2025), chapter 2. Previous: <a href="/book-digest/container-security/cs-01-container-security-threats/">Container Security 1: Container Security Threats</a>. Next: <a href="/book-digest/container-security/cs-03-control-groups/">Container Security 3: Control Groups</a>.</p>
+<div class="callout c-abstract"><div class="callout-title">Takeaways</div><div class="callout-body">
+<ul>
+<li>Containers run ordinary Linux processes, visible from the host, using system calls, file permissions and privileges just like any process; containers add new ways to set those at build and run time.</li>
+<li>Every container on a host makes system calls to the <strong>same kernel</strong>.</li>
+<li>File permissions (discretionary access control) are the cornerstone of Linux security; <strong>setuid</strong> lets a process take the file owner's identity, a classic escalation path.</li>
+<li><strong>Capabilities</strong> (40+) split root's power into pieces; least privilege means granting only those a process needs.</li>
+<li>Containers run as root by default, so an attacker who escapes one is root on the host with no further escalation needed.</li>
+</ul>
+</div></div>
+<h2 id="why-these-basics-matter">Why these basics matter</h2>
+<ul>
+<li>A containerised process uses system calls and needs permissions in the same way as a regular process.</li>
+<li>Containers give new ways to control those permissions, at runtime or during the image build, with a big effect on security.</li>
+<li>Readers who know these concepts can skip to chapter 3.</li>
+</ul>
+<h2 id="system-calls">System calls</h2>
+<ul>
+<li>Applications run in <strong>user space</strong>, with less privilege than the kernel.
+<ul>
+<li>To read a file, use the network, or even get the time, an application asks the kernel through the <strong>system call (syscall) interface</strong>.</li>
+</ul>
+</li>
+<li>There are 400+ syscalls, depending on the kernel version. Examples:</li>
+</ul>
+<table>
+<thead>
+<tr>
+<th>Syscall</th>
+<th>Does</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>read</code></td>
+<td>read data from a file</td>
+</tr>
+<tr>
+<td><code>write</code></td>
+<td>write data to a file</td>
+</tr>
+<tr>
+<td><code>open</code></td>
+<td>open a file for reading or writing</td>
+</tr>
+<tr>
+<td><code>execve</code></td>
+<td>run an executable program</td>
+</tr>
+<tr>
+<td><code>chown</code></td>
+<td>change a file's owner</td>
+</tr>
+<tr>
+<td><code>clone</code></td>
+<td>create a new process</td>
+</tr>
+</tbody>
+</table>
+<ul>
+<li>Developers rarely call these directly: they are wrapped by glibc, musl or Go's <code>syscall</code> package, which are wrapped again by higher layers.</li>
+<li>Rice's talk &quot;A Beginner's Guide to Syscalls&quot; is on the O'Reilly platform.</li>
+</ul>
+<p><img src="/book-digest/container-security/img/cs-02-syscalls.svg" alt="Applications ask the kernel through system calls" loading="lazy" /></p>
+<ul>
+<li>Code makes syscalls the same way inside a container or not; the security issue is that <strong>all containers on a host share one kernel</strong>.</li>
+<li>Not every program needs every syscall, so Linux can restrict the set a program may use (applied to containers in chapter 10). User space versus kernel privilege returns in chapter 5.</li>
+</ul>
+<h2 id="file-permissions">File permissions</h2>
+<ul>
+<li>In Linux &quot;everything is a file&quot;: code, data, configuration, logs, even devices such as screens and printers.</li>
+<li>File permissions decide who may do what to each file; they are also called <strong>discretionary access control (DAC)</strong>.</li>
+</ul>
+<p><img src="/book-digest/container-security/img/cs-02-permissions.svg" alt="Reading ls -l permissions" loading="lazy" /></p>
+<ul>
+<li>Figure 2-1 shows <code>ls -l</code> for a file <code>myapp</code>, owned by user <code>liz</code>, group <code>staff</code>. The nine permission characters form three groups of three:
+<ol>
+<li>the owner's permissions (<code>liz</code>);</li>
+<li>the group's (<code>staff</code>);</li>
+<li>everyone else's.</li>
+</ol>
+</li>
+<li>Each group holds <code>r</code>, <code>w</code>, <code>x</code> bits (read, write, execute); a dash means unset.
+<ul>
+<li>In the example only the owner can write, the owner and <code>staff</code> can execute, and anyone can read. (The diagram's permission string is reconstructed from this description.)</li>
+</ul>
+</li>
+<li>A <em>Linux Journal</em> article covers permissions and <code>chmod</code> in more detail.</li>
+<li><strong>setuid</strong>, <strong>setgid</strong> and the <strong>sticky</strong> bit also affect permissions; the first two matter for security because they can give a process extra permissions an attacker might use.</li>
+</ul>
+<h3 id="setuid-and-setgid">setuid and setgid</h3>
+<ul>
+<li>Normally a process inherits your user ID; with <strong>setuid</strong> set, it takes the <strong>file owner's</strong> ID instead.</li>
+<li>Rice's demonstration with a copy of <code>sleep</code>:</li>
+</ul>
+<pre class="hl"><code><span class="gp">$ </span>ls<span class="w"> </span>-l<span class="w"> </span><span class="k">$(</span>which<span class="w"> </span>sleep<span class="k">)</span>
+<span class="go">-rwxr-xr-x 1 root root 35336 Apr 5 2024 /usr/bin/sleep</span>
+<span class="gp">$ </span>cp<span class="w"> </span>/usr/bin/sleep<span class="w"> </span>./mysleep
+<span class="gp">$ </span>ls<span class="w"> </span>-l<span class="w"> </span>mysleep
+<span class="go">-rwxr-xr-x 1 liz liz 35336 May 7 10:50 mysleep</span>
+</code></pre>
+<ul>
+<li>Running <code>./mysleep 10</code> and checking from a second terminal shows it running as <code>liz</code>:</li>
+</ul>
+<pre class="hl"><code><span class="gp">$ </span>ps<span class="w"> </span>-fC<span class="w"> </span>mysleep
+<span class="go">UID PID PPID C STIME TTY TIME CMD</span>
+<span class="go">liz 37920 37876 0 06:07 pts/0 00:00:00 ./mysleep 10</span>
+</code></pre>
+<ul>
+<li>Make root the owner and set setuid, then run it again as the ordinary user:</li>
+</ul>
+<pre class="hl"><code><span class="gp">$ </span>sudo<span class="w"> </span>chown<span class="w"> </span>root<span class="w"> </span>./mysleep
+<span class="gp">$ </span>sudo<span class="w"> </span>chmod<span class="w"> </span>+s<span class="w"> </span>./mysleep
+<span class="gp">$ </span>ls<span class="w"> </span>-l<span class="w"> </span>mysleep
+<span class="go">-rwsr-sr-x 1 root liz 35336 May 7 10:50 mysleep</span>
+<span class="gp">$ </span>ps<span class="w"> </span>-fC<span class="w"> </span>mysleep
+<span class="go">UID PID PPID C STIME TTY TIME CMD</span>
+<span class="go">root 37940 37876 0 06:09 pts/0 00:00:00 ./mysleep 10</span>
+</code></pre>
+<ul>
+<li>The process now runs as <strong>root</strong>, with all root's privileges. setuid thus grants a program privileges not normally given to regular users.</li>
+</ul>
+<p><img src="/book-digest/container-security/img/cs-02-setuid.svg" alt="setuid takes the owner's identity" loading="lazy" /></p>
+<div class="callout c-info"><div class="callout-title">ping and setuid</div><div class="callout-body">
+<ul>
+<li><code>ping</code> needs raw network sockets to send ICMP messages; administrators wanted users to run ping without letting them open raw sockets for anything else.</li>
+<li>So <code>ping</code> was traditionally setuid and owned by root.</li>
+<li>Kernel 5.6 added <strong>ICMP sockets</strong>, which unprivileged processes may open, so ping no longer needs special privileges.</li>
+<li>At the time of writing most distributions instead give ping the <strong>CAP_NET_RAW</strong> capability.</li>
+</ul>
+</div></div>
+<ul>
+<li><code>sudo</code> is itself setuid root:</li>
+</ul>
+<pre class="hl"><code><span class="gp">$ </span>ls<span class="w"> </span>-l<span class="w"> </span><span class="k">$(</span>which<span class="w"> </span>sudo<span class="k">)</span>
+<span class="go">-rwsr-xr-x 1 root root 277936 Apr 8 2024 /usr/bin/sudo</span>
+</code></pre>
+<ul>
+<li>Once running, <code>sudo</code> checks that the real user may use it (the sudoers file or another configured policy; see <code>man sudo</code>).</li>
+<li>A setuid copy of <code>bash</code> behaves unexpectedly:</li>
+</ul>
+<pre class="hl"><code><span class="gp">$ </span>cp<span class="w"> </span><span class="k">$(</span>which<span class="w"> </span>bash<span class="k">)</span><span class="w"> </span>./mybash
+<span class="gp">$ </span>sudo<span class="w"> </span>chown<span class="w"> </span>root<span class="w"> </span>./mybash
+<span class="gp">$ </span>sudo<span class="w"> </span>chmod<span class="w"> </span>+s<span class="w"> </span>./mybash
+<span class="gp">$ </span>ls<span class="w"> </span>-l<span class="w"> </span>mybash
+<span class="go">-rwsr-sr-x 1 root liz 1446024 May 7 15:33 mybash</span>
+<span class="gp">$ </span>./mybash
+<span class="go">mybash-5.2$ whoami</span>
+<span class="go">liz</span>
+</code></pre>
+<ul>
+<li>Modern <code>bash</code>, and interpreters such as <code>python</code>, <code>node</code> and <code>ruby</code>, may start as root but explicitly reset the user ID to the original user, to prevent privilege escalation.
+<ul>
+<li>Watch it happen with <code>strace</code>, from a second terminal, on your shell's PID (<code>echo $$</code>); look for <code>setresuid()</code> or <code>setuid()</code>:</li>
+</ul>
+</li>
+</ul>
+<pre class="hl"><code><span class="gp">$ </span>sudo<span class="w"> </span>strace<span class="w"> </span>-f<span class="w"> </span>-p<span class="w"> </span>&lt;shell<span class="w"> </span>process<span class="w"> </span>ID&gt;<span class="w"> </span><span class="se">\</span>
+<span class="w">    </span>-e<span class="w"> </span><span class="nv">trace</span><span class="o">=</span>execve,getuid,setresuid,setuid
+</code></pre>
+<ul>
+<li>Only a few executables do this; normal setuid behaviour is simply to adopt the owner's ID, as with <code>mysleep</code>.</li>
+</ul>
+<h3 id="security-implications-of-setuid">Security implications of setuid</h3>
+<ul>
+<li>setuid lets someone act as another user, reaching files, executables and privileges they should not have, so some image scanners (chapter 8) report files with setuid set.</li>
+<li><code>docker run --security-opt no-new-privileges</code> prevents setuid from being used inside a container (chapter 4).
+<ul>
+<li>It does not stop an attacker writing a root-owned setuid executable onto a host directory mounted into the container
+<ul>
+<li>the book's repository has an example in <code>chapter2/setuid</code>, and chapter 11 covers host-mount attacks.</li>
+</ul>
+</li>
+</ul>
+</li>
+<li>setuid dates from when privilege was all or nothing (root or not). Kernel 2.2 introduced finer control: capabilities.</li>
+</ul>
+<h2 id="linux-capabilities">Linux capabilities</h2>
+<ul>
+<li>Today's kernel has 40+ capabilities, assigned per thread, each allowing certain actions:</li>
+</ul>
+<table>
+<thead>
+<tr>
+<th>Capability</th>
+<th>Needed to</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>CAP_NET_BIND_SERVICE</code></td>
+<td>bind to a port below 1024</td>
+</tr>
+<tr>
+<td><code>CAP_SYS_BOOT</code></td>
+<td>reboot the system (so arbitrary executables cannot)</td>
+</tr>
+<tr>
+<td><code>CAP_SYS_MODULE</code></td>
+<td>load or unload kernel modules</td>
+</tr>
+<tr>
+<td><code>CAP_BPF</code></td>
+<td>load eBPF programs</td>
+</tr>
+<tr>
+<td><code>CAP_NET_RAW</code></td>
+<td>open raw network sockets (ping)</td>
+</tr>
+</tbody>
+</table>
+<ul>
+<li><code>man capabilities</code> describes each one.</li>
+<li>Capabilities attach to <strong>files</strong> and to <strong>processes</strong>:</li>
+</ul>
+<pre class="hl"><code><span class="gp">$ </span>getcap<span class="w"> </span><span class="k">$(</span>which<span class="w"> </span>ping<span class="k">)</span>
+<span class="go">/usr/bin/ping cap_net_raw=ep</span>
+<span class="gp">$ </span>getpcaps<span class="w"> </span><span class="k">$(</span>pgrep<span class="w"> </span>journal<span class="k">)</span>
+<span class="go">307: cap_chown,cap_dac_override,cap_dac_read_search,cap_fowner,cap_setgid,</span>
+<span class="go">cap_setuid,cap_sys_ptrace,cap_sys_admin,cap_audit_control,cap_mac_override,</span>
+<span class="go">cap_syslog,cap_audit_read=ep</span>
+<span class="gp">$ </span>getpcaps<span class="w"> </span><span class="nv">$$</span>
+<span class="go">22355: =</span>
+</code></pre>
+<ul>
+<li>Many processes, such as Rice's shell, have none.</li>
+<li><code>getpcaps</code> once assumed a root process had every capability and listed them all; today's tools do not, so root processes typically show none.</li>
+</ul>
+<h3 id="why-a-running-ping-shows-no-capabilities">Why a running ping shows no capabilities</h3>
+<pre class="hl"><code><span class="gp">$ </span>ping<span class="w"> </span><span class="m">127</span>.0.0.1
+<span class="go">PING 127.0.0.1 (127.0.0.1) 56(84) bytes of data.</span>
+<span class="go">64 bytes from 127.0.0.1: icmp_seq=1 ttl=64 time=0.162 ms</span>
+<span class="go">...</span>
+<span class="gp">$ </span>getpcaps<span class="w"> </span><span class="k">$(</span>pgrep<span class="w"> </span>ping<span class="k">)</span>
+<span class="go">50394: =</span>
+</code></pre>
+<ul>
+<li>The file has <code>CAP_NET_RAW</code>, yet the process shows none. Tracing explains it:</li>
+</ul>
+<pre class="hl"><code><span class="gp">$ </span>sudo<span class="w"> </span>strace<span class="w"> </span>-f<span class="w"> </span>-p<span class="w"> </span>&lt;shell<span class="w"> </span>process<span class="w"> </span>ID&gt;<span class="w"> </span><span class="se">\</span>
+<span class="w">    </span>-e<span class="w"> </span><span class="nv">trace</span><span class="o">=</span>capget,capset,socket
+</code></pre>
+<pre class="hl"><code>capget({version=_LINUX_CAPABILITY_VERSION_3, pid=0},
+{effective=0, permitted=1&lt;&lt;CAP_NET_RAW, inheritable=0}) = 0
+capset({version=_LINUX_CAPABILITY_VERSION_3, pid=0},
+{effective=1&lt;&lt;CAP_NET_RAW, permitted=1&lt;&lt;CAP_NET_RAW, inheritable=0}) = 0
+socket(AF_INET, SOCK_RAW, IPPROTO_ICMP) = 3
+socket(AF_INET6, SOCK_RAW, IPPROTO_ICMPV6) = 4
+capget({version=_LINUX_CAPABILITY_VERSION_3, pid=0}, {effective=1&lt;&lt;CAP_NET_RAW,
+permitted=1&lt;&lt;CAP_NET_RAW, inheritable=0}) = 0
+capset({version=_LINUX_CAPABILITY_VERSION_3, pid=0},
+{effective=0, permitted=1&lt;&lt;CAP_NET_RAW, inheritable=0})
+</code></pre>
+<p><img src="/book-digest/container-security/img/cs-02-ping-caps.svg" alt="ping raises CAP_NET_RAW only while opening sockets" loading="lazy" /></p>
+<ol>
+<li><code>capget</code> checks that <code>CAP_NET_RAW</code> is in the <strong>permitted</strong> set (return 0: it is).</li>
+<li><code>capset</code> makes it <strong>effective</strong>.</li>
+<li>It opens raw sockets for IPv4 and IPv6.</li>
+<li><code>capset</code> removes it from the effective set, since it is no longer needed.</li>
+</ol>
+<ul>
+<li>So by the time <code>getpcaps</code> looked, the capability was no longer in effect. Adrian Mouat's post on Linux capabilities in practice goes deeper.</li>
+<li>Least privilege: grant a process only the capabilities it needs; chapter 11 shows how to control a container's capabilities.</li>
+</ul>
+<h2 id="privilege-escalation">Privilege escalation</h2>
+<ul>
+<li><strong>Privilege escalation</strong> means gaining privileges beyond those you should have, by exploiting a vulnerability or poor configuration.</li>
+<li>A common route: start unprivileged, find software already running as root, exploit a known vulnerability in it.
+<ul>
+<li>A remote code execution flaw in web server software (Rice cites the Struts vulnerabilities) runs the attacker's code as root if the server runs as root
+<ul>
+<li>so run software as non-root where possible.</li>
+</ul>
+</li>
+<li>Rice's footnote: the first edition referred to a 2018 critical Struts RCE; more serious Struts vulnerabilities have followed, a reminder to keep dependencies updated.</li>
+</ul>
+</li>
+</ul>
+<p><img src="/book-digest/container-security/img/cs-02-escalation.svg" alt="Why containers running as root raise the stakes" loading="lazy" /></p>
+<ul>
+<li>Containers run as <strong>root by default</strong>, so containerised applications are far more likely to run as root than on a traditional machine.
+<ul>
+<li>An attacker in a container must still escape, but then they are root on the host with no further escalation (chapter 11).</li>
+</ul>
+</li>
+<li>Even non-root containers can be escalated through:
+<ul>
+<li>executables with setuid in the image;</li>
+<li>extra capabilities granted to the container.</li>
+</ul>
+</li>
+</ul>
+<h2 id="summary-points">Summary points</h2>
+<ul>
+<li>Containers are Linux processes using the shared host kernel through syscalls; restricting syscalls applies least privilege.</li>
+<li><code>ls -l</code> permissions (owner, group, others; r, w, x) are discretionary access control.</li>
+<li>setuid runs a program as its owner; a root-owned setuid file is an escalation path, which is why scanners flag them and <code>no-new-privileges</code> exists.</li>
+<li>Capabilities split root's power; capability-aware programs like ping raise one only while needed.</li>
+<li>Container root and host root are one and the same, the theme chapter 3 onwards builds on.</li>
+</ul>
+<details class="callout c-note"><summary>Terms to carry forward</summary><div class="callout-body">
+<ul>
+<li><strong>User space / kernel</strong>: where applications run / the privileged core they ask via syscalls.</li>
+<li><strong>Syscall</strong>: the interface for asking the kernel to act.</li>
+<li><strong>DAC</strong>: discretionary access control, the rwx file permissions.</li>
+<li><strong>setuid / setgid</strong>: run as the file's owner / group.</li>
+<li><strong>Capability</strong>: one slice of root's privilege (<code>CAP_NET_RAW</code>, <code>CAP_SYS_ADMIN</code>...).</li>
+<li><strong>Permitted / effective set</strong>: capabilities a process may use / is using now.</li>
+<li><strong>Privilege escalation</strong>: gaining privileges beyond those granted.</li>
+</ul>
+</div></details>
+<h2 id="q-a">Q&amp;A</h2>
+<h2 id="source">Source</h2>
+<ul>
+<li>Liz Rice, <em>Container Security</em>, 2nd edition (O'Reilly Media, 2025; ISBN 979-8-341-62770-3), chapter 2: <a href="https://learning.oreilly.com/library/view/container-security-2nd/9798341627697/ch02.html" target="_blank" rel="noopener noreferrer">https://learning.oreilly.com/library/view/container-security-2nd/9798341627697/ch02.html</a></li>
+<li><code>capabilities(7)</code> manual page: <a href="https://man7.org/linux/man-pages/man7/capabilities.7.html" target="_blank" rel="noopener noreferrer">https://man7.org/linux/man-pages/man7/capabilities.7.html</a></li>
+<li>Companion code (<code>chapter2/setuid</code>): <a href="https://containersecurity.tech" target="_blank" rel="noopener noreferrer">https://containersecurity.tech</a> (unverified repository path)</li>
+</ul>
+<h2 id="related">Related</h2>
+<ul>
+<li><a href="/book-digest/container-security/cs-01-container-security-threats/">Container Security 1: Container Security Threats</a></li>
+<li><a href="/book-digest/container-security/cs-03-control-groups/">Container Security 3: Control Groups</a></li>
+</ul>
+<nav class="pager"><a href="/book-digest/container-security/cs-01-container-security-threats/">&larr; Container Security 1: Container Security Threats</a><a href="/book-digest/container-security/">Contents</a><a href="/book-digest/container-security/cs-03-control-groups/">Container Security 3: Control Groups &rarr;</a></nav></main>
+<style>
+main img{cursor:zoom-in}
+#zb{position:fixed;inset:0;background:rgba(0,0,0,.92);z-index:9999;display:none;touch-action:none;overflow:hidden}
+#zb img{position:absolute;left:0;top:0;transform-origin:0 0;max-width:none;background:#fff;border-radius:6px;user-select:none;-webkit-user-drag:none;cursor:grab}
+#zx{position:fixed;top:10px;right:12px;z-index:10000;display:none;font:600 15px system-ui;color:#fff;background:rgba(255,255,255,.18);border:0;border-radius:20px;padding:8px 14px}
+</style>
+<div id="zb"></div><button id="zx" aria-label="Close">Close</button>
+<script>
+(function(){
+var zb=document.getElementById('zb'),zx=document.getElementById('zx'),im=null,s=1,x=0,y=0,mn=1,P={},d0=0,s0=1,last=0,moved=false;
+function ap(){im.style.transform='translate('+x+'px,'+y+'px) scale('+s+')';}
+function fit(){var W=zb.clientWidth,H=zb.clientHeight,w=im.naturalWidth||W,h=im.naturalHeight||H;mn=Math.min(W/w,H/h,1);im.style.width=w+'px';im.style.height=h+'px';s=mn;x=(W-w*s)/2;y=(H-h*s)/2;ap();}
+function clamp(){var W=zb.clientWidth,H=zb.clientHeight,w=im.naturalWidth*s,h=im.naturalHeight*s;x=w<=W?(W-w)/2:Math.min(0,Math.max(W-w,x));y=h<=H?(H-h)/2:Math.min(0,Math.max(H-h,y));}
+function zoomAt(cx,cy,ns){ns=Math.max(mn,Math.min(ns,mn*8));x=cx-(cx-x)*ns/s;y=cy-(cy-y)*ns/s;s=ns;clamp();ap();}
+function open(src,alt){im=new Image();im.alt=alt||'';im.draggable=false;zb.innerHTML='';zb.appendChild(im);zb.style.display='block';zx.style.display='block';document.body.style.overflow='hidden';im.onload=fit;im.src=src;if(im.complete&&im.naturalWidth)fit();}
+function close(){zb.style.display='none';zx.style.display='none';zb.innerHTML='';document.body.style.overflow='';P={};}
+document.addEventListener('click',function(e){var t=e.target;if(t.tagName==='IMG'&&t.closest('main')&&zb.style.display!=='block'){e.preventDefault();open(t.currentSrc||t.src,t.alt);}});
+zx.addEventListener('click',close);
+document.addEventListener('keydown',function(e){if(e.key==='Escape')close();});
+zb.addEventListener('wheel',function(e){e.preventDefault();zoomAt(e.clientX,e.clientY,s*(e.deltaY<0?1.15:1/1.15));},{passive:false});
+zb.addEventListener('pointerdown',function(e){zb.setPointerCapture(e.pointerId);P[e.pointerId]={x:e.clientX,y:e.clientY};moved=false;var k=Object.keys(P);if(k.length===2){var a=P[k[0]],b=P[k[1]];d0=Math.hypot(a.x-b.x,a.y-b.y);s0=s;}});
+zb.addEventListener('pointermove',function(e){if(!P[e.pointerId])return;var k=Object.keys(P),o=P[e.pointerId];if(k.length===1){x+=e.clientX-o.x;y+=e.clientY-o.y;if(Math.abs(e.clientX-o.x)+Math.abs(e.clientY-o.y)>2)moved=true;P[e.pointerId]={x:e.clientX,y:e.clientY};clamp();ap();}else if(k.length===2){P[e.pointerId]={x:e.clientX,y:e.clientY};var a=P[k[0]],b=P[k[1]];moved=true;zoomAt((a.x+b.x)/2,(a.y+b.y)/2,s0*Math.hypot(a.x-b.x,a.y-b.y)/d0);}});
+function up(e){if(!P[e.pointerId])return;var wasOne=Object.keys(P).length===1;delete P[e.pointerId];if(wasOne&&!moved){var n=Date.now();if(n-last<300){zoomAt(e.clientX,e.clientY,s>mn*1.5?mn:mn*3);last=0;}else last=n;}}
+zb.addEventListener('pointerup',up);zb.addEventListener('pointercancel',function(e){delete P[e.pointerId];});
+})();
+</script>
+<script>
+(function(){var d=document.documentElement,b=document.getElementById('th');if(!b)return;
+var mq=window.matchMedia?matchMedia('(prefers-color-scheme: dark)'):null;
+function cur(){return d.getAttribute('data-theme')||(mq&&mq.matches?'dark':'light');}
+function lab(){b.textContent=cur()==='dark'?'Light':'Dark';}
+b.addEventListener('click',function(){var n=cur()==='dark'?'light':'dark';d.setAttribute('data-theme',n);try{localStorage.setItem('theme',n);}catch(e){}lab();});
+if(mq&&mq.addEventListener)mq.addEventListener('change',lab);lab();})();
+</script>
+<script>
+(function(){
+var h=document.documentElement;
+if(!/(^|\s)k(\s|$)/.test(h.className))return;
+try{
+var main=document.querySelector('main');if(!main)return;
+var G=32,W=0,PH=0,pg=0,np=1,fs=1.25,KEY='kpg:'+location.pathname,tm=null;
+function ls(k,v){try{if(v===undefined)return localStorage.getItem(k);localStorage.setItem(k,v);}catch(e){}return null;}
+var s0=parseFloat(ls('kfs'));if(s0>0.8&&s0<2.6)fs=s0;
+var kpn=main.querySelector('#kpn'),dP=kpn?kpn.getAttribute('data-prev'):'',dN=kpn?kpn.getAttribute('data-next'):'',lP=kpn?kpn.getAttribute('data-pl'):'',lN=kpn?kpn.getAttribute('data-nl'):'';
+var kp=document.createElement('div');kp.id='kp';
+while(main.firstChild)kp.appendChild(main.firstChild);
+main.appendChild(kp);
+var f=document.createElement('div');f.id='kf';
+// One bar at the top, so the whole screen below it is for reading: the site's own links (Index, Contents) first, then the page controls
+var nav='',tl=document.querySelectorAll('.top a.btn');
+for(var t=0;t<tl.length;t++){if(tl[t].id==='kt'||tl[t].getAttribute('aria-label'))continue;nav+='<a href="'+tl[t].getAttribute('href')+'">'+(tl[t].textContent||'').replace(/^\s*\u2630\s*/,'')+'</a>';}
+f.innerHTML=nav+'<button id="kfm" type="button">A&minus;</button><button id="kfp" type="button">A+</button><button id="kpv" type="button">&lsaquo; Back</button><span id="kn">1 / 1</span><button id="knx" type="button">Next &rsaquo;</button><a href="?kindle=0">Exit</a>';
+main.parentNode.insertBefore(f,main);
+h.className+=' kp';
+var kn=document.getElementById('kn'),bp=document.getElementById('kpv'),bn=document.getElementById('knx');
+function lay(keep){
+  var fr=np>1?pg/(np-1):0;
+  document.body.style.height=window.innerHeight+'px';
+  document.body.style.fontSize=fs+'em';
+  var cs=getComputedStyle(main);
+  W=Math.floor(main.clientWidth-parseFloat(cs.paddingLeft)-parseFloat(cs.paddingRight));
+  PH=Math.floor(main.clientHeight-parseFloat(cs.paddingTop)-parseFloat(cs.paddingBottom));
+  if(W<100||PH<100)return;
+  kp.style.width=W+'px';kp.style.height=PH+'px';
+  kp.style.webkitColumnWidth=W+'px';kp.style.columnWidth=W+'px';
+  kp.style.webkitColumnGap=G+'px';kp.style.columnGap=G+'px';
+  var im=kp.getElementsByTagName('img');
+  for(var i=0;i<im.length;i++)im[i].style.maxHeight=(PH-12)+'px';
+  var r0=kp.getBoundingClientRect().left,le=kp.lastElementChild,rt=le?le.getBoundingClientRect().right-r0:0;
+  var w=Math.max(kp.scrollWidth,rt);
+  np=Math.max(1,Math.ceil((w+G-4)/(W+G)));
+  pg=keep===false?pg:Math.round(fr*(np-1));
+  pg=Math.max(0,Math.min(np-1,pg));
+}
+function show(){
+  var tx='translateX('+(-pg*(W+G))+'px)';
+  kp.style.webkitTransform=tx;kp.style.transform=tx;
+  kn.textContent=(pg+1)+' / '+np;
+  bp.disabled=pg<=0&&!dP;bn.disabled=pg>=np-1&&!dN;
+  bp.innerHTML=(pg<=0&&dP)?'&lsaquo; Previous '+lP:'&lsaquo; Back';
+  bn.innerHTML=(pg>=np-1&&dN)?'Next '+lN+' &rsaquo;':'Next &rsaquo;';
+  main.scrollLeft=0;main.scrollTop=0;window.scrollTo(0,0);
+  ls(KEY,np>1?String(pg/(np-1)):'0');
+}
+function go(n){pg=Math.max(0,Math.min(np-1,n));show();}
+// At the last page Next goes on to the next chapter (or the next book); at the first page Back goes to the end of the previous one
+function leave(href,toEnd){try{var u=document.createElement('a');u.href=href;ls('kpg:'+u.pathname,toEnd?'1':'0');}catch(e){}location.href=href;}
+function nextP(){if(pg<np-1)go(pg+1);else if(dN)leave(dN,false);}
+function prevP(){if(pg>0)go(pg-1);else if(dP)leave(dP,true);}
+function sched(){clearTimeout(tm);tm=setTimeout(function(){lay(true);show();},60);}
+function toId(id){
+  var el=id&&document.getElementById(id);if(!el)return false;
+  var d=el.getBoundingClientRect().left-kp.getBoundingClientRect().left;
+  go(Math.floor((d+2)/(W+G)));return true;
+}
+function closest(n,sel){
+  var m=Element.prototype.matches||Element.prototype.webkitMatchesSelector||Element.prototype.msMatchesSelector;
+  while(n&&n.nodeType===1){if(m.call(n,sel))return n;n=n.parentNode;}
+  return null;
+}
+lay(false);
+var hid=location.hash?decodeURIComponent(location.hash.slice(1)):'';
+if(!(hid&&toId(hid))){
+  var sv=parseFloat(ls(KEY));
+  if(sv>=0&&sv<=1)pg=Math.round(sv*(np-1));
+  show();
+}
+document.addEventListener('click',function(e){
+  var n=e.target,a=closest(n,'a[href^="#"]');
+  if(a&&closest(a,'#kp')){e.preventDefault();toId(decodeURIComponent(a.getAttribute('href').slice(1)));return;}
+  if(closest(n,'a,button,summary,input,#kf,#zb,#zx,.top')||n.tagName==='IMG')return;
+  if(e.clientX/window.innerWidth<0.3)prevP();else nextP();
+});
+bp.addEventListener('click',prevP);
+bn.addEventListener('click',nextP);
+document.getElementById('kfm').addEventListener('click',function(){fs=Math.max(0.9,Math.round((fs-0.1)*10)/10);ls('kfs',String(fs));lay(true);show();});
+document.getElementById('kfp').addEventListener('click',function(){fs=Math.min(2.4,Math.round((fs+0.1)*10)/10);ls('kfs',String(fs));lay(true);show();});
+document.addEventListener('keydown',function(e){
+  var k=e.key;
+  if(k==='ArrowRight'||k==='PageDown'||k===' ')nextP();
+  else if(k==='ArrowLeft'||k==='PageUp')prevP();
+});
+main.addEventListener('scroll',function(){main.scrollLeft=0;main.scrollTop=0;});
+window.addEventListener('resize',sched);window.addEventListener('orientationchange',sched);window.addEventListener('load',sched);
+document.addEventListener('toggle',sched,true);
+kp.addEventListener('load',function(e){if(e.target&&e.target.tagName==='IMG')sched();},true);
+}catch(err){h.className=h.className.replace(/(^|\s)kp(\s|$)/,' ');}
+})();
+</script></body></html>

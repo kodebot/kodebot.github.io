@@ -1,5 +1,8 @@
 ---
 title: "Books"
+# Unlisted: no menu entry or home-page link, noindex in the head, and left out of the sitemap.
+build:
+  list: never
 books:
   - title: "One Server, Three Languages"
     home: true

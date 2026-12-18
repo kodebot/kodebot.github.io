@@ -36,8 +36,11 @@ With the sidebar hidden, the text may be wider by the sidebar's width: the scrip
 for `main` and `.ch` from its styles and adds `--sidebar` to each, so the right edge of the text stays where it was.
 Each book remembers in the browser whether its sidebar was hidden. Below 860px wide the buttons are not shown,
 as the book's own Contents button already opens and closes the sidebar there.
-The Books page lists them all from the `books` front matter in `content/books/_index.md`.
-The home page lists only the entries marked `home: true`, beside an "All books" link to the Books page.
+The books are unlisted: the site menu, home page and 404 page do not link to them, `/books/` and every book carry
+`<meta name="robots" content="noindex, nofollow">` (`layouts/_partials/head.html` for the Books page, `book-head.html` for the books),
+and the Books page is left out of the sitemap (`build: list: never` in its front matter). The Books page at `/books/` still lists
+them all from the `books` front matter in `content/books/_index.md`, for readers who know the address. The repo is public,
+so this hides the books from search and browsing; it does not make them private.
 
 To update *Leading a Java Team: The Yard* (unlisted: served at `/books/java-team-lead/` but deliberately absent from
 `content/books/_index.md`, so it appears on neither the Books page nor the home page, and the book template keeps it out
@@ -110,7 +113,6 @@ To update *Computer Networks: The Sorting Office*:
 
 To add another book, put its HTML at `static/books/<slug>/index.html` with a cover image beside it,
 and add an entry to `books` in `content/books/_index.md`.
-Add `home: true` to the entry only if the book should also appear on the home page.
 
 
 ## Videos

@@ -1,0 +1,370 @@
+<!doctype html>
+<html lang="en-GB"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex,nofollow,noarchive,nosnippet">
+<meta name="referrer" content="no-referrer">
+<title>Chapter 39: Enterprise Identity: SSO, SAML and Active Directory</title>
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/book-digest/style.css">
+<script>
+(function(){var d=document.documentElement,q=location.search,m=null;
+try{var th=localStorage.getItem('theme');if(th=='dark'||th=='light')d.setAttribute('data-theme',th);}catch(e){}
+try{if(/[?&]kindle=1/.test(q)){localStorage.setItem('kmode','1');document.cookie='kmode=1;path=/book-digest;max-age=31536000';}
+else if(/[?&]kindle=0/.test(q)){localStorage.setItem('kmode','0');document.cookie='kmode=0;path=/book-digest;max-age=31536000';}}catch(e){}
+try{m=localStorage.getItem('kmode');}catch(e){}
+if(m===null){var c=document.cookie.match(/(?:^|; )kmode=(\d)/);if(c)m=c[1];}
+if(/[?&]kindle=1/.test(q))m='1';else if(/[?&]kindle=0/.test(q))m='0';
+if(m==='1'||(m!=='0'&&/Kindle|Silk|KF[A-Z]{2,}|Kobo/i.test(navigator.userAgent))){d.className+=' k';d.setAttribute('data-theme','light');}})();
+</script></head><body>
+<div class="top"><a class="btn" href="/book-digest/">&#9776; Index</a><a class="btn" href="/book-digest/cybersecurity-engineered/">Contents</a><span class="ttl">Cybersecurity, Engineered</span><span class="sp"></span><a class="btn" href="/book-digest/cybersecurity-engineered/ce-38-mobile-app-security/" aria-label="Previous">&lsaquo; Prev</a><button class="btn" id="th" type="button" title="Switch between light and dark theme">Dark</button><a class="btn" id="kt" href="?kindle=1" title="Page-turning view for e-readers">Kindle</a></div>
+<main>
+<div id="kpn" hidden data-prev="/book-digest/cybersecurity-engineered/ce-38-mobile-app-security/" data-pl="chapter" data-next="/book-digest/learning-domain-driven-design/ldd-01-analyzing-business-domains/" data-nl="book"></div><h1 id="chapter-39-enterprise-identity-sso-saml-and-active-directory">Chapter 39: Enterprise Identity: SSO, SAML and Active Directory</h1>
+<blockquote>
+<p><strong>In this chapter</strong></p>
+<ul>
+<li>Single sign-on and federation: one corporate identity provider vouching for staff to every tool they use.</li>
+<li>How a SAML login works, and the checks a service provider must make before it believes an assertion.</li>
+<li>Active Directory, Entra ID and Kerberos at concept level, and the attacks that turn a directory into a master key.</li>
+<li>Joiners, movers and leavers with SCIM, staff access to AWS and EKS without IAM users, and break-glass accounts for when the identity provider is down.</li>
+</ul>
+</blockquote>
+<h2 id="the-incident">The incident</h2>
+<p><em>(Illustrative.)</em> Savings platform staff use the support console, AWS, <code>kubectl</code> on EKS, and CI. An access review finds:</p>
+<ol>
+<li><strong>The support console's SAML login is hand-written.</strong> It finds the assertion by tag name, verifies the first signature it meets, skips the check when there is none, and never checks audience or recipient.</li>
+<li><strong>Several engineers still have IAM users with access keys</strong> from before the central identity provider. One left the company; the keys still work.</li>
+<li><strong>Cluster admin is granted to those IAM users</strong> by name, so the leaver can still reach Kubernetes.</li>
+<li><strong>Offboarding disables the directory account</strong> only. The console and CI keep local accounts.</li>
+<li><strong>There is no emergency path.</strong> If the identity provider fails, only the root user can sign in to AWS.</li>
+</ol>
+<h2 id="how-it-works">How it works</h2>
+<h3 id="single-sign-on-and-federation">Single sign-on and federation</h3>
+<p>Cookies are never sent between DNS domains, so a login at one site cannot carry over to another by itself. SAML gives &quot;a standard vendor-independent grammar and protocol&quot; for passing facts about a user between web servers, and <strong>federation</strong> is the agreement behind it: partners settle on a shared identifier for the user (OASIS, <em>SAML V2.0 Technical Overview</em>, section 2.1; <a href="https://docs.oasis-open.org/security/saml/Post2.0/sstc-saml-tech-overview-2.0.html" target="_blank" rel="noopener noreferrer">https://docs.oasis-open.org/security/saml/Post2.0/sstc-saml-tech-overview-2.0.html</a>). The <strong>identity provider</strong> (IdP) authenticates the user and makes signed <strong>assertions</strong> (authentication, attributes such as group membership, authorisation decisions); the <strong>service provider</strong> (SP) relies on them because it trusts the IdP (section 3.1).</p>
+<p>The AWS Security Pillar's case is that one IdP lets you create, assign, revoke and audit access from a single place; it calls &quot;separate user accounts per application with no federation or single sign-on&quot; an anti-pattern (SEC02-BP04; <a href="/book-digest/aws-security-pillar/awsp-02-identity-management/">AWS Security Pillar 2: Identity Management</a>). Findings 2 and 4 are that anti-pattern. The cost is concentration: the IdP becomes the most valuable system in the company.</p>
+<h3 id="a-saml-login-step-by-step">A SAML login, step by step</h3>
+<p>The common flow is <strong>SP-initiated SSO</strong> with the Redirect and POST bindings (Technical Overview, section 5.1.2):</p>
+<ol>
+<li>A staff member opens the support console without a session; it redirects the browser to the IdP with an <code>&lt;AuthnRequest&gt;</code> in the <code>SAMLRequest</code> parameter.</li>
+<li>The IdP authenticates the user (with phishing-resistant MFA, chapter 9) unless they already have a session there.</li>
+<li>The IdP <strong>signs</strong> an assertion, wraps it in a <code>&lt;Response&gt;</code>, and returns a form the browser auto-posts to the console's <strong>Assertion Consumer Service</strong> (ACS) URL.</li>
+<li>The console validates the response and creates its own session.</li>
+</ol>
+<p>The assertion travels <strong>through the browser</strong>, where it can be read, altered or replayed, so the signature and the checks below are all that stop a forged login.</p>
+<p><img src="/book-digest/cybersecurity-engineered/img/ch39-saml-flow.svg" alt="SP-initiated SAML login and the checks the service provider makes" loading="lazy" /></p>
+<h3 id="what-the-service-provider-must-check">What the service provider must check</h3>
+<p>The OWASP <em>SAML Security Cheat Sheet</em> lists the service provider's duties (&quot;Service Provider (SP) Considerations&quot;; <a href="https://cheatsheetseries.owasp.org/cheatsheets/SAML_Security_Cheat_Sheet.html" target="_blank" rel="noopener noreferrer">https://cheatsheetseries.owasp.org/cheatsheets/SAML_Security_Cheat_Sheet.html</a>):</p>
+<table>
+<thead>
+<tr>
+<th>Check</th>
+<th>What it stops</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>The response or each assertion is <strong>signed</strong>, with a key obtained from the IdP directly, never from <code>KeyInfo</code> in the message</td>
+<td>forged and unsigned assertions</td>
+</tr>
+<tr>
+<td>The signature's reference points at <strong>the assertion you actually use</strong></td>
+<td>signature wrapping (below)</td>
+</tr>
+<tr>
+<td><code>Issuer</code> is the IdP you trust</td>
+<td>assertions from another IdP</td>
+</tr>
+<tr>
+<td><code>Destination</code> and <code>Recipient</code> equal <strong>your</strong> ACS URL; <code>Audience</code> equals <strong>your</strong> entity ID</td>
+<td>an assertion issued to another SP being replayed at yours</td>
+</tr>
+<tr>
+<td><code>InResponseTo</code> matches a request <strong>you</strong> sent</td>
+<td>unsolicited or injected responses</td>
+</tr>
+<tr>
+<td><code>NotBefore</code> and <code>NotOnOrAfter</code> hold</td>
+<td>replay of an old response</td>
+</tr>
+<tr>
+<td>SHA-1 signature and digest algorithms are rejected</td>
+<td>weak signatures</td>
+</tr>
+</tbody>
+</table>
+<p><strong>XML signature wrapping</strong> is why the second row exists. An XML signature covers only the element its reference names. If the signature check and the code that reads the identity select elements differently, the genuinely signed assertion can sit where the verifier looks while a forged, unsigned one sits where the reader looks. OWASP traces this to the 2012 paper &quot;On Breaking SAML: Be Whoever You Want to Be&quot;; its defences are schema validation against local schemas, keys configured locally rather than taken from the message, and never selecting security elements with <code>getElementsByTagName</code> (&quot;Validate Signatures&quot;). Finding 1 does exactly that. OWASP also calls IdP-initiated login &quot;inherently less secure by design&quot;, since the SP cannot tell whether the user meant to sign in, and calls disallowing it best practice (&quot;Unsolicited Response&quot;; &quot;SP Signing&quot;).</p>
+<h3 id="oidc-as-the-modern-alternative">OIDC as the modern alternative</h3>
+<p>OpenID Connect (chapter 10) solves the same problem for newer applications. Its ID token is a JWT (<em>OpenID Connect Core 1.0</em>, sections 1 and 2; <a href="https://openid.net/specs/openid-connect-core-1_0.html" target="_blank" rel="noopener noreferrer">https://openid.net/specs/openid-connect-core-1_0.html</a>), so there is no XML signature processing, but there are JWT checks (<code>iss</code>, <code>aud</code>, <code>exp</code>, <code>nonce</code>) with their own pitfalls (Madden, <em>API Security in Action</em>, ch. 7; <a href="/book-digest/api-security-in-action/asia-07-oauth2-and-openid-connect/">API Security in Action 7: OAuth2 and OpenID Connect</a>). SAML still matters because enterprise tools speak it: IAM Identity Center federates with an external IdP over SAML 2.0 (AWS, <em>IAM Identity Center User Guide</em>, &quot;What is IAM Identity Center?&quot;; <a href="https://docs.aws.amazon.com/singlesignon/latest/userguide/what-is.html" target="_blank" rel="noopener noreferrer">https://docs.aws.amazon.com/singlesignon/latest/userguide/what-is.html</a>).</p>
+<h3 id="active-directory-entra-id-and-kerberos">Active Directory, Entra ID and Kerberos</h3>
+<p>The savings platform's IdP draws its staff from <strong>Active Directory Domain Services</strong> (AD DS) <em>(illustrative)</em>: a directory of users, computers and groups, replicated so that every domain controller (DC) holds a full copy of its domain (Microsoft Learn, &quot;Active Directory Domain Services overview&quot;; <a href="https://learn.microsoft.com/en-us/windows-server/identity/ad-ds/get-started/virtual-dc/active-directory-domain-services-overview" target="_blank" rel="noopener noreferrer">https://learn.microsoft.com/en-us/windows-server/identity/ad-ds/get-started/virtual-dc/active-directory-domain-services-overview</a>). <strong>Microsoft Entra ID</strong> is Microsoft's cloud identity and access management service (Microsoft Learn, &quot;What is Microsoft Entra?&quot;; <a href="https://learn.microsoft.com/en-us/entra/fundamentals/what-is-entra" target="_blank" rel="noopener noreferrer">https://learn.microsoft.com/en-us/entra/fundamentals/what-is-entra</a>), and some organisations federate AD to it through AD FS or a similar IdP (Microsoft Learn, &quot;Manage emergency access admin accounts&quot;).</p>
+<p>Inside the domain, staff authenticate with <strong>Kerberos</strong>, which has three parties: the client, the service, and the <strong>Key Distribution Center</strong> (KDC) on every DC. At sign-in the client receives a <strong>ticket-granting ticket</strong> (TGT); it presents the TGT to get a <strong>service ticket</strong> for each service, which the service accepts without contacting a DC (Microsoft Learn, &quot;Kerberos authentication overview&quot;; <a href="https://learn.microsoft.com/en-us/windows-server/security/kerberos/kerberos-authentication-overview" target="_blank" rel="noopener noreferrer">https://learn.microsoft.com/en-us/windows-server/security/kerberos/kerberos-authentication-overview</a>). Tickets are protected with keys derived from account secrets: the KDC's own account, <strong>KRBTGT</strong>, encrypts and signs Kerberos tickets, and a service ticket is partly encrypted with the key of the account that runs the service (MITRE ATT&amp;CK, T1558.001 and T1558.003; <a href="https://attack.mitre.org/techniques/T1558/001/" target="_blank" rel="noopener noreferrer">https://attack.mitre.org/techniques/T1558/001/</a> ; <a href="https://attack.mitre.org/techniques/T1558/003/" target="_blank" rel="noopener noreferrer">https://attack.mitre.org/techniques/T1558/003/</a>).</p>
+<h3 id="joiners-movers-and-leavers">Joiners, movers and leavers</h3>
+<p>Federation decides who can sign in; <strong>provisioning</strong> decides which accounts exist in each tool. The Security Pillar wants access to follow the employee lifecycle: granted on joining, changed on moving, removed on leaving (SEC03-BP06; <a href="/book-digest/aws-security-pillar/awsp-03-permissions-management/">AWS Security Pillar 3: Permissions Management</a>). <strong>SCIM</strong> (System for Cross-domain Identity Management) is the IETF's HTTP protocol for this, in RFC 7643 and RFC 7644 (September 2015; <a href="https://www.rfc-editor.org/rfc/rfc7644" target="_blank" rel="noopener noreferrer">https://www.rfc-editor.org/rfc/rfc7644</a>). The IdP calls each tool's <code>/Users</code> and <code>/Groups</code> endpoints: create on joining, <code>PATCH</code> groups on moving, and on leaving set <code>active</code> to false, which typically means suspended (RFC 7643, section 4.1.1), or <code>DELETE</code> the user (RFC 7644, section 3.6). IAM Identity Center accepts SCIM v2.0 (<em>IAM Identity Center User Guide</em>, &quot;Provision users and groups from an external identity provider using SCIM&quot;; <a href="https://docs.aws.amazon.com/singlesignon/latest/userguide/provision-automatically.html" target="_blank" rel="noopener noreferrer">https://docs.aws.amazon.com/singlesignon/latest/userguide/provision-automatically.html</a>).</p>
+<p><img src="/book-digest/cybersecurity-engineered/img/ch39-jml.svg" alt="Joiner, mover, leaver: the HR change flows through the IdP to each tool over SCIM" loading="lazy" /></p>
+<p>Two limits matter. Disabling an account does not end existing sessions: in IAM Identity Center, new sign-ins stop immediately, but existing AWS role sessions run until the permission set's session duration ends, at most 12 hours (&quot;Understanding authentication sessions&quot;; <a href="https://docs.aws.amazon.com/singlesignon/latest/userguide/authconcept.html" target="_blank" rel="noopener noreferrer">https://docs.aws.amazon.com/singlesignon/latest/userguide/authconcept.html</a>). And SCIM reaches only tools that implement it, which is why finding 4's local accounts survived.</p>
+<h3 id="staff-into-aws-and-eks">Staff into AWS and EKS</h3>
+<p>The Security Pillar's aim is <strong>no long-term credentials</strong>: federate staff and remove the IAM users they replace (SEC02-BP04; awsp-02). In Identity Center, a <strong>permission set</strong> describes a job function; assigning it in an account creates a role named <code>AWSReservedSSO_&lt;set&gt;_&lt;suffix&gt;</code>, whose temporary credentials staff receive (<em>IAM Identity Center User Guide</em>, &quot;Referencing permission sets&quot;; <a href="https://docs.aws.amazon.com/singlesignon/latest/userguide/referencingpermissionsets.html" target="_blank" rel="noopener noreferrer">https://docs.aws.amazon.com/singlesignon/latest/userguide/referencingpermissionsets.html</a>).</p>
+<p>EKS then maps that role to Kubernetes permissions with an <strong>access entry</strong> and an <strong>access policy</strong> such as <code>AmazonEKSViewPolicy</code>, optionally scoped to namespaces (<em>Amazon EKS User Guide</em>, &quot;Grant IAM users access to Kubernetes with EKS access entries&quot;; <a href="https://docs.aws.amazon.com/eks/latest/userguide/access-entries.html" target="_blank" rel="noopener noreferrer">https://docs.aws.amazon.com/eks/latest/userguide/access-entries.html</a>). One trap: if every assignment of a permission set is removed and later re-added, the role returns with a new suffix and anything naming the old ARN breaks; AWS names the older <code>aws-auth</code> ConfigMap as one such place and recommends access entries (Referencing permission sets). CI should hold no AWS keys either: GitHub Actions can exchange a per-job OIDC token for short-lived cloud credentials, trusted only for named repositories and environments (GitHub Docs, &quot;OpenID Connect&quot;; <a href="https://docs.github.com/en/actions/concepts/security/openid-connect" target="_blank" rel="noopener noreferrer">https://docs.github.com/en/actions/concepts/security/openid-connect</a>).</p>
+<h3 id="break-glass">Break-glass</h3>
+<p>Central identity is a single point of failure. The Security Pillar asks for a documented, regularly tested emergency process for when the IdP or federation fails: a dedicated emergency account with pre-created roles, SCPs that stop anyone altering them, and CloudTrail on all of it (SEC03-BP03; awsp-03). Microsoft's Entra ID guidance is similar (Microsoft Learn, &quot;Manage emergency access admin accounts&quot;; <a href="https://learn.microsoft.com/en-us/entra/identity/role-based-access-control/security-emergency-access" target="_blank" rel="noopener noreferrer">https://learn.microsoft.com/en-us/entra/identity/role-based-access-control/security-emergency-access</a>):</p>
+<ul>
+<li>two or more cloud-only accounts, <strong>not federated</strong> or synchronised;</li>
+<li>phishing-resistant authentication (FIDO2 keys or certificates) unlike normal admins';</li>
+<li>credentials in separate secure locations, tied to no one's phone;</li>
+<li>alerts on every sign-in, and regular tests (for example, quarterly).</li>
+</ul>
+<h2 id="the-attack">The attack</h2>
+<p><em>(Illustrative, concept level.)</em> Against finding 1, an attacker holding any genuine signed response, for instance one for a low-privilege test account, adds a second, unsigned assertion naming a support supervisor where the console reads the user. The signature verifies and the wrong person is logged in. Simpler still, stripping the signature works, because the console skips the check when none is present.</p>
+<p>The directory behind the IdP has its own well-documented attack classes:</p>
+<table>
+<thead>
+<tr>
+<th>Technique (MITRE ATT&amp;CK)</th>
+<th>Needs</th>
+<th>Gains</th>
+<th>Main defences</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><strong>Kerberoasting</strong> (T1558.003)</td>
+<td>any valid domain account</td>
+<td>service tickets cracked offline for service-account passwords (easiest with RC4)</td>
+<td>AES, not RC4; long passwords or group Managed Service Accounts; least privilege</td>
+</tr>
+<tr>
+<td><strong>Golden ticket</strong> (T1558.001)</td>
+<td>the KRBTGT key (privileged access to a DC)</td>
+<td>forged TGTs for any domain account</td>
+<td>protect DCs; reset KRBTGT twice</td>
+</tr>
+<tr>
+<td><strong>Golden SAML</strong> (T1606.002)</td>
+<td>the IdP's token-signing key</td>
+<td>forged SAML tokens with any claims and lifetime, possibly bypassing MFA</td>
+<td>key in an HSM; rotate it twice; match SP sign-ins to IdP events</td>
+</tr>
+</tbody>
+</table>
+<p>Sources: the three MITRE ATT&amp;CK pages (<a href="https://attack.mitre.org/techniques/T1558/003/" target="_blank" rel="noopener noreferrer">https://attack.mitre.org/techniques/T1558/003/</a> ; <a href="https://attack.mitre.org/techniques/T1558/001/" target="_blank" rel="noopener noreferrer">https://attack.mitre.org/techniques/T1558/001/</a> ; <a href="https://attack.mitre.org/techniques/T1606/002/" target="_blank" rel="noopener noreferrer">https://attack.mitre.org/techniques/T1606/002/</a>), which cite a 2017 write-up by Shaked Reiner for the name &quot;Golden SAML&quot;. OWASP puts the last row plainly: with the IdP's signing key an attacker &quot;can mint SAML responses containing any assertion they wish&quot; (&quot;X.509 Certificate Considerations&quot;). MITRE's AWS detection hint is worth adopting: an <code>AssumeRole</code> from a SAML sign-in with no matching assertion in the IdP's logs.</p>
+<h2 id="the-fix">The fix</h2>
+<p><strong>Use the framework's SAML support, unweakened.</strong> Spring Security's <code>spring-security-saml2-service-provider</code> module, built on OpenSAML, verifies signatures, fails if &quot;neither the response nor the assertions have signatures&quot;, checks <code>Issuer</code> and <code>Destination</code> against the registration, and validates timestamps, subject and audience (Spring Security Reference, &quot;SAML 2.0 Login Overview&quot;; <a href="https://docs.spring.io/spring-security/reference/servlet/saml2/login/overview.html" target="_blank" rel="noopener noreferrer">https://docs.spring.io/spring-security/reference/servlet/saml2/login/overview.html</a>). Take the IdP's certificate from its metadata URL over TLS, as OWASP recommends <em>(illustrative)</em>:</p>
+<pre class="hl"><code><span class="c1"># application.yml</span>
+<span class="nt">spring</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">security</span><span class="p">:</span>
+<span class="w">    </span><span class="nt">saml2</span><span class="p">:</span>
+<span class="w">      </span><span class="nt">relyingparty</span><span class="p">:</span>
+<span class="w">        </span><span class="nt">registration</span><span class="p">:</span>
+<span class="w">          </span><span class="nt">corporate</span><span class="p">:</span>
+<span class="w">            </span><span class="nt">entity-id</span><span class="p">:</span><span class="w"> </span><span class="s">"https://support.savings.example/saml2/sp"</span>
+<span class="w">            </span><span class="nt">assertingparty</span><span class="p">:</span>
+<span class="w">              </span><span class="nt">metadata-uri</span><span class="p">:</span><span class="w"> </span><span class="s">"https://idp.corp.example/federationmetadata.xml"</span>
+</code></pre>
+<pre class="hl"><code><span class="c1">// StaffConsoleSecurityConfig.java</span>
+<span class="nd">@Configuration</span>
+<span class="kd">public</span><span class="w"> </span><span class="kd">class</span> <span class="nc">StaffConsoleSecurityConfig</span>
+<span class="p">{</span>
+<span class="w">    </span><span class="nd">@Bean</span>
+<span class="w">    </span><span class="n">SecurityFilterChain</span><span class="w"> </span><span class="nf">staffConsole</span><span class="p">(</span><span class="n">HttpSecurity</span><span class="w"> </span><span class="n">http</span><span class="p">)</span><span class="w"> </span><span class="kd">throws</span><span class="w"> </span><span class="n">Exception</span>
+<span class="w">    </span><span class="p">{</span>
+<span class="w">        </span><span class="n">http</span>
+<span class="w">            </span><span class="p">.</span><span class="na">authorizeHttpRequests</span><span class="p">(</span><span class="n">authorize</span><span class="w"> </span><span class="o">-&gt;</span><span class="w"> </span><span class="n">authorize</span>
+<span class="w">                </span><span class="p">.</span><span class="na">anyRequest</span><span class="p">().</span><span class="na">authenticated</span><span class="p">())</span>
+<span class="w">            </span><span class="p">.</span><span class="na">saml2Login</span><span class="p">(</span><span class="n">withDefaults</span><span class="p">());</span>
+<span class="w">        </span><span class="k">return</span><span class="w"> </span><span class="n">http</span><span class="p">.</span><span class="na">build</span><span class="p">();</span>
+<span class="w">    </span><span class="p">}</span>
+<span class="p">}</span>
+</code></pre>
+<p>The ACS URL is then <code>/login/saml2/sso/corporate</code>. The reference shows how to customise validation, including dropping the <code>InResponseTo</code> validator or widening the clock skew; treat any such change as a review item (Spring Security Reference, &quot;SAML 2.0 Authentication&quot;).</p>
+<p><strong>Delete the IAM users.</strong> Staff use IAM Identity Center permission sets assigned to SCIM-synchronised IdP groups, and Kubernetes access follows the group <em>(illustrative)</em>:</p>
+<pre class="hl"><code><span class="c1"># eks-staff-access.tf</span>
+<span class="kr">data</span><span class="w"> </span><span class="nc">"aws_iam_roles"</span><span class="w"> </span><span class="nv">"platform_readers"</span><span class="w"> </span><span class="p">{</span>
+<span class="w">  </span><span class="na">name_regex</span><span class="w">  </span><span class="o">=</span><span class="w"> </span><span class="s2">"AWSReservedSSO_PlatformReadOnly_.*"</span>
+<span class="w">  </span><span class="na">path_prefix</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">"/aws-reserved/sso.amazonaws.com/"</span>
+<span class="p">}</span>
+
+<span class="kr">resource</span><span class="w"> </span><span class="nc">"aws_eks_access_entry"</span><span class="w"> </span><span class="nv">"platform_readers"</span><span class="w"> </span><span class="p">{</span>
+<span class="w">  </span><span class="na">cluster_name</span><span class="w">  </span><span class="o">=</span><span class="w"> </span><span class="nv">aws_eks_cluster.savings.name</span>
+<span class="w">  </span><span class="na">principal_arn</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="err">one</span><span class="p">(</span><span class="nv">data.aws_iam_roles.platform_readers.arns</span><span class="p">)</span>
+<span class="p">}</span>
+
+<span class="kr">resource</span><span class="w"> </span><span class="nc">"aws_eks_access_policy_association"</span><span class="w"> </span><span class="nv">"platform_readers"</span><span class="w"> </span><span class="p">{</span>
+<span class="w">  </span><span class="na">cluster_name</span><span class="w">  </span><span class="o">=</span><span class="w"> </span><span class="nv">aws_eks_cluster.savings.name</span>
+<span class="w">  </span><span class="na">principal_arn</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="err">one</span><span class="p">(</span><span class="nv">data.aws_iam_roles.platform_readers.arns</span><span class="p">)</span>
+<span class="w">  </span><span class="na">policy_arn</span><span class="w">    </span><span class="o">=</span><span class="w"> </span><span class="s2">"arn:aws:eks::aws:cluster-access-policy/AmazonEKSViewPolicy"</span>
+
+<span class="w">  </span><span class="nb">access_scope</span><span class="w"> </span><span class="p">{</span>
+<span class="w">    </span><span class="na">type</span><span class="w">       </span><span class="o">=</span><span class="w"> </span><span class="s2">"namespace"</span>
+<span class="w">    </span><span class="na">namespaces</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="p">[</span><span class="s2">"ledger", "statements"</span><span class="p">]</span>
+<span class="w">  </span><span class="p">}</span>
+<span class="p">}</span>
+</code></pre>
+<p><strong>Drive leavers from one place.</strong> The HR change disables the IdP account, SCIM deactivates it downstream, and the console and CI drop local accounts for SSO. Keep privileged permission sets' session durations short, since that is how long a leaver's sessions survive.</p>
+<p><strong>Move CI to OIDC federation</strong>, <strong>create and test break-glass access</strong>, and <strong>guard the IdP and directory hardest</strong>: the signing key in an HSM, as OWASP advises; no RC4 for Kerberos; managed service accounts; few paths to a DC.</p>
+<p>What these choices cost:</p>
+<ul>
+<li><strong>The IdP becomes a single point of failure and the top target.</strong> Break-glass covers the first; the second needs the company's strongest protection.</li>
+<li><strong>SCIM tokens expire.</strong> Identity Center's are valid for one year; when one lapses, synchronisation stops, deletions included (SCIM provisioning page).</li>
+<li><strong>Break-glass accounts are standing, powerful credentials</strong>, safe only with offline storage, alerting and rehearsal.</li>
+</ul>
+<h2 id="reviewing-for-it">Reviewing for it</h2>
+<ul>
+<li>Which staff tools have their own passwords instead of SSO, and which receive SCIM?</li>
+<li>Does any service validate SAML itself, or weaken its library's validators?</li>
+<li>Is IdP-initiated login enabled anywhere, and why?</li>
+<li>Where is the IdP's signing key, who can export it, and when was it rotated?</li>
+<li>Are there IAM users with access keys, or Kubernetes access granted to named people?</li>
+<li>On a leaver's last day, what happens, and how long do their sessions last?</li>
+<li>When was break-glass last tested, and who is alerted when it is used?</li>
+</ul>
+<h2 id="try-it">Try it</h2>
+<ol>
+<li>On paper, mark which field of the example response in section 5.1.2 of the SAML Technical Overview each row of the checklist reads.</li>
+<li>On your own machine, run a Spring Boot app with <code>saml2Login</code> against a local test IdP, then replay a response with its signature removed and confirm it is rejected.</li>
+<li>In a sandbox AWS account, enable IAM Identity Center with its built-in directory, create a permission set, and map its role to a test EKS cluster with an access entry.</li>
+<li>Write down your organisation's leaver steps and mark which ones depend on a person remembering.</li>
+</ol>
+<h2 id="sources">Sources</h2>
+<ul>
+<li>OASIS, <em>Security Assertion Markup Language (SAML) V2.0 Technical Overview</em>, Committee Draft 02 (25 March 2008): sections 2.1 (SSO, federated identity), 3.1 (asserting and relying parties, statements), 5.1.2 (SP-initiated SSO with Redirect/POST bindings and example response). <a href="https://docs.oasis-open.org/security/saml/Post2.0/sstc-saml-tech-overview-2.0.html" target="_blank" rel="noopener noreferrer">https://docs.oasis-open.org/security/saml/Post2.0/sstc-saml-tech-overview-2.0.html</a></li>
+<li>OWASP Cheat Sheet Series, <em>SAML Security Cheat Sheet</em>: &quot;Validate Signatures&quot; (signature wrapping, local keys, schema validation), &quot;Unsolicited Response&quot;, &quot;X.509 Certificate Considerations&quot;, &quot;Signing Key Protection&quot;, &quot;Service Provider (SP) Considerations&quot;. <a href="https://cheatsheetseries.owasp.org/cheatsheets/SAML_Security_Cheat_Sheet.html" target="_blank" rel="noopener noreferrer">https://cheatsheetseries.owasp.org/cheatsheets/SAML_Security_Cheat_Sheet.html</a></li>
+<li>OpenID Foundation, <em>OpenID Connect Core 1.0</em>, sections 1 and 2 (ID token as a JWT). <a href="https://openid.net/specs/openid-connect-core-1_0.html" target="_blank" rel="noopener noreferrer">https://openid.net/specs/openid-connect-core-1_0.html</a></li>
+<li>Neil Madden, <em>API Security in Action</em> (Manning, 2021), chapter 7: SSO and OpenID Connect. Reading notes: <a href="/book-digest/api-security-in-action/asia-07-oauth2-and-openid-connect/">API Security in Action 7: OAuth2 and OpenID Connect</a>.</li>
+<li>Spring Security Reference, &quot;SAML 2.0 Login Overview&quot; and &quot;SAML 2.0 Authentication&quot; (OpenSaml5AuthenticationProvider, validation steps, <code>saml2Login</code>). <a href="https://docs.spring.io/spring-security/reference/servlet/saml2/login/overview.html" target="_blank" rel="noopener noreferrer">https://docs.spring.io/spring-security/reference/servlet/saml2/login/overview.html</a> ; <a href="https://docs.spring.io/spring-security/reference/servlet/saml2/login/authentication.html" target="_blank" rel="noopener noreferrer">https://docs.spring.io/spring-security/reference/servlet/saml2/login/authentication.html</a> . Spring Boot <code>Saml2RelyingPartyProperties</code> (<code>entity-id</code>, <code>assertingparty.metadata-uri</code>), <a href="https://github.com/spring-projects/spring-boot" target="_blank" rel="noopener noreferrer">https://github.com/spring-projects/spring-boot</a></li>
+<li>Microsoft Learn: &quot;Active Directory Domain Services overview&quot;, <a href="https://learn.microsoft.com/en-us/windows-server/identity/ad-ds/get-started/virtual-dc/active-directory-domain-services-overview" target="_blank" rel="noopener noreferrer">https://learn.microsoft.com/en-us/windows-server/identity/ad-ds/get-started/virtual-dc/active-directory-domain-services-overview</a> ; &quot;Kerberos authentication overview&quot;, <a href="https://learn.microsoft.com/en-us/windows-server/security/kerberos/kerberos-authentication-overview" target="_blank" rel="noopener noreferrer">https://learn.microsoft.com/en-us/windows-server/security/kerberos/kerberos-authentication-overview</a> ; &quot;What is Microsoft Entra?&quot;, <a href="https://learn.microsoft.com/en-us/entra/fundamentals/what-is-entra" target="_blank" rel="noopener noreferrer">https://learn.microsoft.com/en-us/entra/fundamentals/what-is-entra</a> ; &quot;Manage emergency access admin accounts&quot;, <a href="https://learn.microsoft.com/en-us/entra/identity/role-based-access-control/security-emergency-access" target="_blank" rel="noopener noreferrer">https://learn.microsoft.com/en-us/entra/identity/role-based-access-control/security-emergency-access</a></li>
+<li>MITRE ATT&amp;CK: T1558.003 Kerberoasting, <a href="https://attack.mitre.org/techniques/T1558/003/" target="_blank" rel="noopener noreferrer">https://attack.mitre.org/techniques/T1558/003/</a> ; T1558.001 Golden Ticket, <a href="https://attack.mitre.org/techniques/T1558/001/" target="_blank" rel="noopener noreferrer">https://attack.mitre.org/techniques/T1558/001/</a> ; T1606.002 Forge Web Credentials: SAML Tokens, <a href="https://attack.mitre.org/techniques/T1606/002/" target="_blank" rel="noopener noreferrer">https://attack.mitre.org/techniques/T1606/002/</a></li>
+<li>IETF, RFC 7643 <em>SCIM: Core Schema</em> and RFC 7644 <em>SCIM: Protocol</em> (September 2015). <a href="https://www.rfc-editor.org/rfc/rfc7643" target="_blank" rel="noopener noreferrer">https://www.rfc-editor.org/rfc/rfc7643</a> ; <a href="https://www.rfc-editor.org/rfc/rfc7644" target="_blank" rel="noopener noreferrer">https://www.rfc-editor.org/rfc/rfc7644</a></li>
+<li>AWS, <em>IAM Identity Center User Guide</em>: &quot;What is IAM Identity Center?&quot;, &quot;Provision users and groups from an external identity provider using SCIM&quot;, &quot;Understanding authentication sessions&quot;, &quot;Referencing permission sets&quot;. <a href="https://docs.aws.amazon.com/singlesignon/latest/userguide/what-is.html" target="_blank" rel="noopener noreferrer">https://docs.aws.amazon.com/singlesignon/latest/userguide/what-is.html</a> ; <a href="https://docs.aws.amazon.com/singlesignon/latest/userguide/provision-automatically.html" target="_blank" rel="noopener noreferrer">https://docs.aws.amazon.com/singlesignon/latest/userguide/provision-automatically.html</a> ; <a href="https://docs.aws.amazon.com/singlesignon/latest/userguide/authconcept.html" target="_blank" rel="noopener noreferrer">https://docs.aws.amazon.com/singlesignon/latest/userguide/authconcept.html</a> ; <a href="https://docs.aws.amazon.com/singlesignon/latest/userguide/referencingpermissionsets.html" target="_blank" rel="noopener noreferrer">https://docs.aws.amazon.com/singlesignon/latest/userguide/referencingpermissionsets.html</a></li>
+<li>AWS, <em>Amazon EKS User Guide</em>: access entries and access policies. <a href="https://docs.aws.amazon.com/eks/latest/userguide/access-entries.html" target="_blank" rel="noopener noreferrer">https://docs.aws.amazon.com/eks/latest/userguide/access-entries.html</a> ; <a href="https://docs.aws.amazon.com/eks/latest/userguide/access-policies.html" target="_blank" rel="noopener noreferrer">https://docs.aws.amazon.com/eks/latest/userguide/access-policies.html</a> . Terraform AWS provider docs for <code>aws_eks_access_entry</code>, <code>aws_eks_access_policy_association</code> and <code>aws_iam_roles</code>, <a href="https://registry.terraform.io/providers/hashicorp/aws/latest/docs" target="_blank" rel="noopener noreferrer">https://registry.terraform.io/providers/hashicorp/aws/latest/docs</a></li>
+<li>AWS, <em>Well-Architected Framework, Security Pillar</em>: SEC02-BP04 (centralised identity provider), SEC03-BP03 (emergency access), SEC03-BP06 (lifecycle). Reading notes: <a href="/book-digest/aws-security-pillar/awsp-02-identity-management/">AWS Security Pillar 2: Identity Management</a>, <a href="/book-digest/aws-security-pillar/awsp-03-permissions-management/">AWS Security Pillar 3: Permissions Management</a>. <a href="https://docs.aws.amazon.com/wellarchitected/latest/security-pillar/welcome.html" target="_blank" rel="noopener noreferrer">https://docs.aws.amazon.com/wellarchitected/latest/security-pillar/welcome.html</a></li>
+<li>GitHub Docs, &quot;OpenID Connect&quot; (Actions). <a href="https://docs.github.com/en/actions/concepts/security/openid-connect" target="_blank" rel="noopener noreferrer">https://docs.github.com/en/actions/concepts/security/openid-connect</a></li>
+</ul>
+<nav class="pager"><a href="/book-digest/cybersecurity-engineered/ce-38-mobile-app-security/">&larr; Chapter 38: Mobile App Security</a><a href="/book-digest/cybersecurity-engineered/">Contents</a><span></span></nav></main>
+<style>
+main img{cursor:zoom-in}
+#zb{position:fixed;inset:0;background:rgba(0,0,0,.92);z-index:9999;display:none;touch-action:none;overflow:hidden}
+#zb img{position:absolute;left:0;top:0;transform-origin:0 0;max-width:none;background:#fff;border-radius:6px;user-select:none;-webkit-user-drag:none;cursor:grab}
+#zx{position:fixed;top:10px;right:12px;z-index:10000;display:none;font:600 15px system-ui;color:#fff;background:rgba(255,255,255,.18);border:0;border-radius:20px;padding:8px 14px}
+</style>
+<div id="zb"></div><button id="zx" aria-label="Close">Close</button>
+<script>
+(function(){
+var zb=document.getElementById('zb'),zx=document.getElementById('zx'),im=null,s=1,x=0,y=0,mn=1,P={},d0=0,s0=1,last=0,moved=false;
+function ap(){im.style.transform='translate('+x+'px,'+y+'px) scale('+s+')';}
+function fit(){var W=zb.clientWidth,H=zb.clientHeight,w=im.naturalWidth||W,h=im.naturalHeight||H;mn=Math.min(W/w,H/h,1);im.style.width=w+'px';im.style.height=h+'px';s=mn;x=(W-w*s)/2;y=(H-h*s)/2;ap();}
+function clamp(){var W=zb.clientWidth,H=zb.clientHeight,w=im.naturalWidth*s,h=im.naturalHeight*s;x=w<=W?(W-w)/2:Math.min(0,Math.max(W-w,x));y=h<=H?(H-h)/2:Math.min(0,Math.max(H-h,y));}
+function zoomAt(cx,cy,ns){ns=Math.max(mn,Math.min(ns,mn*8));x=cx-(cx-x)*ns/s;y=cy-(cy-y)*ns/s;s=ns;clamp();ap();}
+function open(src,alt){im=new Image();im.alt=alt||'';im.draggable=false;zb.innerHTML='';zb.appendChild(im);zb.style.display='block';zx.style.display='block';document.body.style.overflow='hidden';im.onload=fit;im.src=src;if(im.complete&&im.naturalWidth)fit();}
+function close(){zb.style.display='none';zx.style.display='none';zb.innerHTML='';document.body.style.overflow='';P={};}
+document.addEventListener('click',function(e){var t=e.target;if(t.tagName==='IMG'&&t.closest('main')&&zb.style.display!=='block'){e.preventDefault();open(t.currentSrc||t.src,t.alt);}});
+zx.addEventListener('click',close);
+document.addEventListener('keydown',function(e){if(e.key==='Escape')close();});
+zb.addEventListener('wheel',function(e){e.preventDefault();zoomAt(e.clientX,e.clientY,s*(e.deltaY<0?1.15:1/1.15));},{passive:false});
+zb.addEventListener('pointerdown',function(e){zb.setPointerCapture(e.pointerId);P[e.pointerId]={x:e.clientX,y:e.clientY};moved=false;var k=Object.keys(P);if(k.length===2){var a=P[k[0]],b=P[k[1]];d0=Math.hypot(a.x-b.x,a.y-b.y);s0=s;}});
+zb.addEventListener('pointermove',function(e){if(!P[e.pointerId])return;var k=Object.keys(P),o=P[e.pointerId];if(k.length===1){x+=e.clientX-o.x;y+=e.clientY-o.y;if(Math.abs(e.clientX-o.x)+Math.abs(e.clientY-o.y)>2)moved=true;P[e.pointerId]={x:e.clientX,y:e.clientY};clamp();ap();}else if(k.length===2){P[e.pointerId]={x:e.clientX,y:e.clientY};var a=P[k[0]],b=P[k[1]];moved=true;zoomAt((a.x+b.x)/2,(a.y+b.y)/2,s0*Math.hypot(a.x-b.x,a.y-b.y)/d0);}});
+function up(e){if(!P[e.pointerId])return;var wasOne=Object.keys(P).length===1;delete P[e.pointerId];if(wasOne&&!moved){var n=Date.now();if(n-last<300){zoomAt(e.clientX,e.clientY,s>mn*1.5?mn:mn*3);last=0;}else last=n;}}
+zb.addEventListener('pointerup',up);zb.addEventListener('pointercancel',function(e){delete P[e.pointerId];});
+})();
+</script>
+<script>
+(function(){var d=document.documentElement,b=document.getElementById('th');if(!b)return;
+var mq=window.matchMedia?matchMedia('(prefers-color-scheme: dark)'):null;
+function cur(){return d.getAttribute('data-theme')||(mq&&mq.matches?'dark':'light');}
+function lab(){b.textContent=cur()==='dark'?'Light':'Dark';}
+b.addEventListener('click',function(){var n=cur()==='dark'?'light':'dark';d.setAttribute('data-theme',n);try{localStorage.setItem('theme',n);}catch(e){}lab();});
+if(mq&&mq.addEventListener)mq.addEventListener('change',lab);lab();})();
+</script>
+<script>
+(function(){
+var h=document.documentElement;
+if(!/(^|\s)k(\s|$)/.test(h.className))return;
+try{
+var main=document.querySelector('main');if(!main)return;
+var G=32,W=0,PH=0,pg=0,np=1,fs=1.25,KEY='kpg:'+location.pathname,tm=null;
+function ls(k,v){try{if(v===undefined)return localStorage.getItem(k);localStorage.setItem(k,v);}catch(e){}return null;}
+var s0=parseFloat(ls('kfs'));if(s0>0.8&&s0<2.6)fs=s0;
+var kpn=main.querySelector('#kpn'),dP=kpn?kpn.getAttribute('data-prev'):'',dN=kpn?kpn.getAttribute('data-next'):'',lP=kpn?kpn.getAttribute('data-pl'):'',lN=kpn?kpn.getAttribute('data-nl'):'';
+var kp=document.createElement('div');kp.id='kp';
+while(main.firstChild)kp.appendChild(main.firstChild);
+main.appendChild(kp);
+var f=document.createElement('div');f.id='kf';
+// One bar at the top, so the whole screen below it is for reading: the site's own links (Index, Contents) first, then the page controls
+var nav='',tl=document.querySelectorAll('.top a.btn');
+for(var t=0;t<tl.length;t++){if(tl[t].id==='kt'||tl[t].getAttribute('aria-label'))continue;nav+='<a href="'+tl[t].getAttribute('href')+'">'+(tl[t].textContent||'').replace(/^\s*\u2630\s*/,'')+'</a>';}
+f.innerHTML=nav+'<button id="kfm" type="button">A&minus;</button><button id="kfp" type="button">A+</button><button id="kpv" type="button">&lsaquo; Back</button><span id="kn">1 / 1</span><button id="knx" type="button">Next &rsaquo;</button><a href="?kindle=0">Exit</a>';
+main.parentNode.insertBefore(f,main);
+h.className+=' kp';
+var kn=document.getElementById('kn'),bp=document.getElementById('kpv'),bn=document.getElementById('knx');
+function lay(keep){
+  var fr=np>1?pg/(np-1):0;
+  document.body.style.height=window.innerHeight+'px';
+  document.body.style.fontSize=fs+'em';
+  var cs=getComputedStyle(main);
+  W=Math.floor(main.clientWidth-parseFloat(cs.paddingLeft)-parseFloat(cs.paddingRight));
+  PH=Math.floor(main.clientHeight-parseFloat(cs.paddingTop)-parseFloat(cs.paddingBottom));
+  if(W<100||PH<100)return;
+  kp.style.width=W+'px';kp.style.height=PH+'px';
+  kp.style.webkitColumnWidth=W+'px';kp.style.columnWidth=W+'px';
+  kp.style.webkitColumnGap=G+'px';kp.style.columnGap=G+'px';
+  var im=kp.getElementsByTagName('img');
+  for(var i=0;i<im.length;i++)im[i].style.maxHeight=(PH-12)+'px';
+  var r0=kp.getBoundingClientRect().left,le=kp.lastElementChild,rt=le?le.getBoundingClientRect().right-r0:0;
+  var w=Math.max(kp.scrollWidth,rt);
+  np=Math.max(1,Math.ceil((w+G-4)/(W+G)));
+  pg=keep===false?pg:Math.round(fr*(np-1));
+  pg=Math.max(0,Math.min(np-1,pg));
+}
+function show(){
+  var tx='translateX('+(-pg*(W+G))+'px)';
+  kp.style.webkitTransform=tx;kp.style.transform=tx;
+  kn.textContent=(pg+1)+' / '+np;
+  bp.disabled=pg<=0&&!dP;bn.disabled=pg>=np-1&&!dN;
+  bp.innerHTML=(pg<=0&&dP)?'&lsaquo; Previous '+lP:'&lsaquo; Back';
+  bn.innerHTML=(pg>=np-1&&dN)?'Next '+lN+' &rsaquo;':'Next &rsaquo;';
+  main.scrollLeft=0;main.scrollTop=0;window.scrollTo(0,0);
+  ls(KEY,np>1?String(pg/(np-1)):'0');
+}
+function go(n){pg=Math.max(0,Math.min(np-1,n));show();}
+// At the last page Next goes on to the next chapter (or the next book); at the first page Back goes to the end of the previous one
+function leave(href,toEnd){try{var u=document.createElement('a');u.href=href;ls('kpg:'+u.pathname,toEnd?'1':'0');}catch(e){}location.href=href;}
+function nextP(){if(pg<np-1)go(pg+1);else if(dN)leave(dN,false);}
+function prevP(){if(pg>0)go(pg-1);else if(dP)leave(dP,true);}
+function sched(){clearTimeout(tm);tm=setTimeout(function(){lay(true);show();},60);}
+function toId(id){
+  var el=id&&document.getElementById(id);if(!el)return false;
+  var d=el.getBoundingClientRect().left-kp.getBoundingClientRect().left;
+  go(Math.floor((d+2)/(W+G)));return true;
+}
+function closest(n,sel){
+  var m=Element.prototype.matches||Element.prototype.webkitMatchesSelector||Element.prototype.msMatchesSelector;
+  while(n&&n.nodeType===1){if(m.call(n,sel))return n;n=n.parentNode;}
+  return null;
+}
+lay(false);
+var hid=location.hash?decodeURIComponent(location.hash.slice(1)):'';
+if(!(hid&&toId(hid))){
+  var sv=parseFloat(ls(KEY));
+  if(sv>=0&&sv<=1)pg=Math.round(sv*(np-1));
+  show();
+}
+document.addEventListener('click',function(e){
+  var n=e.target,a=closest(n,'a[href^="#"]');
+  if(a&&closest(a,'#kp')){e.preventDefault();toId(decodeURIComponent(a.getAttribute('href').slice(1)));return;}
+  if(closest(n,'a,button,summary,input,#kf,#zb,#zx,.top')||n.tagName==='IMG')return;
+  if(e.clientX/window.innerWidth<0.3)prevP();else nextP();
+});
+bp.addEventListener('click',prevP);
+bn.addEventListener('click',nextP);
+document.getElementById('kfm').addEventListener('click',function(){fs=Math.max(0.9,Math.round((fs-0.1)*10)/10);ls('kfs',String(fs));lay(true);show();});
+document.getElementById('kfp').addEventListener('click',function(){fs=Math.min(2.4,Math.round((fs+0.1)*10)/10);ls('kfs',String(fs));lay(true);show();});
+document.addEventListener('keydown',function(e){
+  var k=e.key;
+  if(k==='ArrowRight'||k==='PageDown'||k===' ')nextP();
+  else if(k==='ArrowLeft'||k==='PageUp')prevP();
+});
+main.addEventListener('scroll',function(){main.scrollLeft=0;main.scrollTop=0;});
+window.addEventListener('resize',sched);window.addEventListener('orientationchange',sched);window.addEventListener('load',sched);
+document.addEventListener('toggle',sched,true);
+kp.addEventListener('load',function(e){if(e.target&&e.target.tagName==='IMG')sched();},true);
+}catch(err){h.className=h.className.replace(/(^|\s)kp(\s|$)/,' ');}
+})();
+</script></body></html>

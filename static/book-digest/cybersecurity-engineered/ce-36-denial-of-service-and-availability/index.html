@@ -1,0 +1,357 @@
+<!doctype html>
+<html lang="en-GB"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex,nofollow,noarchive,nosnippet">
+<meta name="referrer" content="no-referrer">
+<title>Chapter 36: Denial of Service and Availability</title>
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/book-digest/style.css">
+<script>
+(function(){var d=document.documentElement,q=location.search,m=null;
+try{var th=localStorage.getItem('theme');if(th=='dark'||th=='light')d.setAttribute('data-theme',th);}catch(e){}
+try{if(/[?&]kindle=1/.test(q)){localStorage.setItem('kmode','1');document.cookie='kmode=1;path=/book-digest;max-age=31536000';}
+else if(/[?&]kindle=0/.test(q)){localStorage.setItem('kmode','0');document.cookie='kmode=0;path=/book-digest;max-age=31536000';}}catch(e){}
+try{m=localStorage.getItem('kmode');}catch(e){}
+if(m===null){var c=document.cookie.match(/(?:^|; )kmode=(\d)/);if(c)m=c[1];}
+if(/[?&]kindle=1/.test(q))m='1';else if(/[?&]kindle=0/.test(q))m='0';
+if(m==='1'||(m!=='0'&&/Kindle|Silk|KF[A-Z]{2,}|Kobo/i.test(navigator.userAgent))){d.className+=' k';d.setAttribute('data-theme','light');}})();
+</script></head><body>
+<div class="top"><a class="btn" href="/book-digest/">&#9776; Index</a><a class="btn" href="/book-digest/cybersecurity-engineered/">Contents</a><span class="ttl">Cybersecurity, Engineered</span><span class="sp"></span><a class="btn" href="/book-digest/cybersecurity-engineered/ce-35-phishing-social-engineering-and-account-takeover/" aria-label="Previous">&lsaquo; Prev</a><a class="btn" href="/book-digest/cybersecurity-engineered/ce-37-privacy-and-data-protection/" aria-label="Next">Next &rsaquo;</a><button class="btn" id="th" type="button" title="Switch between light and dark theme">Dark</button><a class="btn" id="kt" href="?kindle=1" title="Page-turning view for e-readers">Kindle</a></div>
+<main>
+<div id="kpn" hidden data-prev="/book-digest/cybersecurity-engineered/ce-35-phishing-social-engineering-and-account-takeover/" data-pl="chapter" data-next="/book-digest/cybersecurity-engineered/ce-37-privacy-and-data-protection/" data-nl="chapter"></div><h1 id="chapter-36-denial-of-service-and-availability">Chapter 36: Denial of Service and Availability</h1>
+<blockquote>
+<p><strong>In this chapter</strong></p>
+<ul>
+<li>Availability as a security property, and denial of service as an argument about supply and demand.</li>
+<li>Volumetric, protocol and application-layer attacks, and which layer of an AWS deployment absorbs each.</li>
+<li>What the application must bound itself: expensive endpoints, unbounded queries, ReDoS, large bodies and slow clients.</li>
+<li>Cost as a target (&quot;denial of wallet&quot;), and why autoscaling needs a ceiling.</li>
+<li>Load shedding and graceful degradation: failing part of the service on purpose so the rest survives.</li>
+</ul>
+</blockquote>
+<h2 id="the-incident">The incident</h2>
+<p><em>(Illustrative.)</em> A tabletop exercise asks a simple question: what would it take to make the savings platform unusable? The team expects the answer to be &quot;a botnet&quot;. The review finds four cheaper answers:</p>
+<ol>
+<li><strong>The statement export takes any date range.</strong> One request for twenty years of transactions keeps a DocumentDB query busy for a long time, and a few dozen such requests in parallel slow every other service that shares the cluster.</li>
+<li><strong>Transaction search compiles the customer's search text as a regular expression</strong>, so a customer chooses the pattern the server runs.</li>
+<li><strong>The support console is published through a Network Load Balancer with a plain TCP listener</strong>, bypassing CloudFront and the Application Load Balancer that front everything else.</li>
+<li><strong>The API's HorizontalPodAutoscaler has <code>maxReplicas: 200</code></strong>, set high &quot;so we never run out&quot;, and nothing alerts on the bill.</li>
+</ol>
+<p>None of these needs a large attack, and the first two need no attack traffic at all beyond ordinary-looking requests.</p>
+<h2 id="how-it-works">How it works</h2>
+<h3 id="availability-is-a-security-property">Availability is a security property</h3>
+<p>Chapter 1 defined availability as authorised actors being able to use functions and data when they need to, and showed that an adversary is what turns a slow service into a security incident (<em>Threat Modeling</em>, Introduction, <a href="/book-digest/threat-modeling-practical-guide/tmpg-00-introduction/">Threat Modeling (Tarandach, Coles) 0: Introduction</a>; <em>Building Secure and Reliable Systems</em>, ch. 1, <a href="/book-digest/building-secure-and-reliable-systems/bsrs-01-the-intersection-of-security-and-reliability/">Building Secure and Reliable Systems, 1: The Intersection of Security and Reliability</a>). Menscher frames denial of service as economics: the adversary pushes demand above the supply of capacity, and the defender chooses between paying to absorb it and going down. The ideal attack focuses on one constrained resource, such as bandwidth, CPU or a database, and the deeper in the system that resource sits, the costlier the traffic is to stop (<em>Building Secure and Reliable Systems</em>, ch. 10; <a href="/book-digest/building-secure-and-reliable-systems/bsrs-10-mitigating-denial-of-service-attacks/">Building Secure and Reliable Systems, 10: Mitigating Denial-of-Service Attacks</a>).</p>
+<h3 id="three-kinds-of-attack">Three kinds of attack</h3>
+<p>This chapter uses the terms as follows, after AWS's <em>Best Practices for DDoS Resiliency</em> (August 2026) and Menscher.</p>
+<table>
+<thead>
+<tr>
+<th>Kind</th>
+<th>What it exhausts</th>
+<th>Examples</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Volumetric</td>
+<td>network bandwidth</td>
+<td>UDP reflection and amplification</td>
+</tr>
+<tr>
+<td>Protocol (infrastructure layer)</td>
+<td>connection state in servers, firewalls, load balancers</td>
+<td>SYN floods, state-exhaustion of a stateful firewall</td>
+</tr>
+<tr>
+<td>Application layer (layer 7)</td>
+<td>CPU, memory, threads or a backend behind a specific function</td>
+<td>HTTP floods, cache-busting query strings, expensive searches</td>
+</tr>
+</tbody>
+</table>
+<p>AWS calls UDP reflection and SYN floods &quot;the most common DDoS attacks&quot;: easy to identify, but they need capacity that scales faster than the flood (whitepaper, &quot;Infrastructure layer attacks&quot;). Application-layer attacks are the opposite. The attacker tries &quot;to overload specific functions of an application&quot;, sometimes with very low request volumes, and the more sophisticated HTTP floods imitate human interaction, which defeats simple rate limiting (whitepaper, &quot;Application layer attacks&quot;).</p>
+<h3 id="what-the-aws-layers-absorb">What the AWS layers absorb</h3>
+<p>The savings platform's public path runs CloudFront, then AWS WAF, then an Application Load Balancer, then the pods on EKS. Each layer stops a different part of the problem.</p>
+<ul>
+<li><strong>Shield Standard</strong> is on for every AWS customer &quot;at no additional charge&quot; and defends against &quot;the most common, frequently occurring network and transport layer DDoS attacks&quot;, with particular benefit for CloudFront, Route 53 and Global Accelerator (AWS WAF Developer Guide, &quot;AWS Shield Standard overview&quot;).</li>
+<li><strong>CloudFront</strong> requires every request to complete a TCP or QUIC session, a TLS handshake and a well-formed HTTP request before anything reaches the origin; it &quot;automatically closes connections from slow reading or slow writing attackers&quot;, Slowloris being the named example; and its caching and request collapsing mean only a fraction of requests reach the origin (whitepaper, &quot;Amazon CloudFront&quot;). AWS does not charge for requests that CloudFront or WAF reject (whitepaper, &quot;Mitigation techniques&quot;).</li>
+<li><strong>AWS WAF rate-based rules</strong> count requests per aggregation key (an IP address, a header, a path) over a window of 60, 120, 300 or 600 seconds, with a lowest limit of 10 (AWS WAF Developer Guide, &quot;Rate-based rule high-level settings&quot;).</li>
+<li><strong>The Application Load Balancer</strong> accepts &quot;only well-formed web requests&quot; and blocks SYN floods and UDP reflection (whitepaper, &quot;Elastic Load Balancing (BP6)&quot;).</li>
+<li><strong>Shield Advanced</strong> is a paid subscription (&quot;starting at $3,000/month with a one-year commitment&quot;, AWS Shield pricing page) that adds automatic layer-7 mitigation through WAF rules, a response team, and &quot;some cost protection&quot; for attack-driven bill spikes, paid as service credits (AWS WAF Developer Guide, &quot;AWS Shield Advanced capabilities and options&quot;).</li>
+</ul>
+<p>The limits matter as much as the list. AWS says of WAF rate limiting: &quot;It's not intended for precise request-rate limiting&quot;, and that a flood can run &quot;for up to several minutes&quot; before a rule engages, &quot;usually&quot; under 30 seconds (AWS WAF Developer Guide, &quot;Rate-based rule caveats&quot;). A Network Load Balancer with a TCP listener routes traffic to the targets rather than absorbing it (whitepaper, BP6), which is why finding 3 matters: the console sits outside every layer above. And none of these layers can tell that one well-formed request for twenty years of statements costs far more than a balance check.</p>
+<p><img src="/book-digest/cybersecurity-engineered/img/ch36-layers.svg" alt="Each layer stops a different attack; expensive valid requests reach the application" loading="lazy" /></p>
+<h3 id="what-the-application-must-bound">What the application must bound</h3>
+<p>OWASP's API4:2023, <strong>Unrestricted Resource Consumption</strong>, lists the limits whose absence makes an API vulnerable: execution timeouts, allocable memory, upload size, records per page, operations per request and third-party spending limits (OWASP API Security Top 10 2023, API4; <a href="/book-digest/owasp-api-security-top-10/owasp-api-top-10/">OWASP API Security Top 10 (2023)</a>).</p>
+<p><strong>Expensive endpoints and unbounded queries.</strong> A query with no limit and no time budget fails two of those at once. AWS's DocumentDB guide warns that long-running queries &quot;can cascade into cluster-wide performance issues&quot; by blocking garbage collection, describes its two-hour server-side timeout as a safety mechanism, and tells you to &quot;implement query time-outs in the application&quot; (Amazon DocumentDB Developer Guide, &quot;Long running queries&quot;). Spring Data MongoDB's <code>Query</code> has <code>limit(int)</code> and <code>maxTime(Duration)</code> for exactly this.</p>
+<p><strong>ReDoS.</strong> A backtracking regular-expression engine, when a match fails, goes back and tries other paths. OWASP's example <code>^(a+)+$</code> has 65,536 paths on an input of 17 characters, and the count doubles with each extra character; an &quot;evil regex&quot; is a repeated group containing repetition or overlapping alternation (OWASP, &quot;Regular expression Denial of Service&quot;, Adar Weidman). Finding 2 is worse than an evil regex in the code: OWASP notes that letting user input become the pattern hands the attacker the choice.</p>
+<p><strong>Large bodies.</strong> Spring Boot 4.2 ships limits for some bodies and not others. <code>spring.servlet.multipart.max-file-size</code> (1MB default), <code>spring.servlet.multipart.max-request-size</code> (10MB), <code>server.tomcat.max-http-form-post-size</code> (2MB) and <code>server.max-http-request-header-size</code> (8KB) bound multipart, form and header data (Spring Boot, &quot;Common Application Properties&quot;). A JSON body is bounded only by the parser, which in Spring Boot 4 is Jackson 3 by default (Spring blog, &quot;Introducing Jackson 3 support in Spring&quot;, October 2025): its <code>StreamReadConstraints</code> caps nesting depth at 500 and strings at 100,000,000 characters by default, and leaves total document length unlimited (<code>DEFAULT_MAX_DOC_LEN = -1L</code>, jackson-core 3.x source).</p>
+<p><strong>Threads and connections.</strong> Tomcat's defaults are <code>server.tomcat.threads.max</code> 200, <code>server.tomcat.max-connections</code> 8192 and <code>server.tomcat.accept-count</code> 100; <code>server.tomcat.connection-timeout</code> bounds how long Tomcat waits for the request line after accepting a connection (Spring Boot, &quot;Common Application Properties&quot;). The thread limit &quot;doesn't have an effect if virtual threads are enabled&quot;, so a service that turns on <code>spring.threads.virtual.enabled</code> loses that implicit cap on concurrent work and needs an explicit one.</p>
+<p><strong>Pods.</strong> Kubernetes enforces CPU limits &quot;by CPU throttling&quot; and memory limits with out-of-memory kills (Kubernetes docs, &quot;Resource Management for Pods and Containers&quot;). Limits protect a pod's neighbours on the node, not the service itself: a throttled pod is slow and a killed pod restarts.</p>
+<h3 id="denial-of-wallet">Denial of wallet</h3>
+<p>On a platform that scales, an attack can succeed without an outage. <em>Hacking Kubernetes</em> names <strong>denial of wallet</strong> as a common variant of denial of service (Martin and Hausenblas, ch. 2; <a href="/book-digest/hacking-kubernetes/hk-02-pod-level-resources/">Hacking Kubernetes 2: Pod-Level Resources</a>), and AWS's whitepaper states its aim as avoiding &quot;unnecessary direct costs when your infrastructure must scale in response to an attack&quot;. The HorizontalPodAutoscaler computes <code>desiredReplicas = ceil(currentReplicas × currentMetricValue / desiredMetricValue)</code> and stops only at <code>maxReplicas</code>, &quot;the upper limit for the number of replicas to which the autoscaler can scale up&quot; (Kubernetes docs, &quot;Horizontal Pod Autoscaling&quot; and the <code>autoscaling/v2</code> API reference). An application-layer flood that raises CPU therefore buys pods until that ceiling (finding 4). OWASP's API4 prescribes spending limits for every paid integration and billing alerts where limits are impossible; chapter 20's SMS bill is the same failure at a third party.</p>
+<h3 id="load-shedding-and-graceful-degradation">Load shedding and graceful degradation</h3>
+<p>Capacity runs out somewhere; the question is what happens next. Ulrich defines a <strong>cascading failure</strong> as one that &quot;grows over time as a result of positive feedback&quot;: an overloaded replica fails, the survivors take its load, and they fail in turn (<em>Site Reliability Engineering</em>, ch. 22, &quot;Addressing Cascading Failures&quot;). Nygard describes the mechanism inside one process: threads wait on a pooled resource, extra threads consume RAM and CPU, response times stretch until callers time out, and from outside &quot;really, really slow&quot; looks the same as down (<em>Release It!</em>, ch. 5, &quot;Shed Load&quot;; <a href="/book-digest/release-it/rit-05-stability-patterns/">Release It! 5: Stability Patterns</a>).</p>
+<p>The answer has three parts.</p>
+<ol>
+<li><strong>Load shedding</strong> &quot;drops some proportion of load&quot; as a server approaches overload, typically returning HTTP 503 once too many requests are in flight (SRE ch. 22). Nygard suggests a semaphore that caps concurrent requests (rit-05).</li>
+<li><strong>Criticality.</strong> Forero Cuervo's chapter tags each request CRITICAL_PLUS, CRITICAL, SHEDDABLE_PLUS or SHEDDABLE and sheds the lowest first, and argues for per-customer limits so that errors go only to the customers causing the load (<em>Site Reliability Engineering</em>, ch. 21, &quot;Handling Overload&quot;).</li>
+<li><strong>Graceful degradation</strong> goes further by &quot;reducing the amount of work that needs to be performed&quot;, for example answering from a smaller data set (SRE ch. 22). Menscher's examples are Blogger serving read-only without comments and Web Search serving with fewer features (bsrs-10).</li>
+</ol>
+<p>Retries feed the loop, so the SRE book recommends randomised exponential backoff, at most three attempts per request and a per-client retry budget that keeps retries below 10% of requests (ch. 21, ch. 22). A degraded mode that never runs also rots, so Ulrich advises exercising it regularly and to &quot;load test components until they break&quot; (ch. 22).</p>
+<p><img src="/book-digest/cybersecurity-engineered/img/ch36-shedding.svg" alt="Without shedding, queues grow and every request times out; with it, excess is refused early" loading="lazy" /></p>
+<h2 id="the-attack">The attack</h2>
+<p><em>(Illustrative, concept level.)</em> The adversary signs up for an ordinary account. Using only the web app's own requests, they ask for statement exports with the widest date range the form allows, a few at a time, from a handful of addresses. Each request is well-formed, authenticated and far below any WAF rate limit, so CloudFront, WAF and the load balancer pass it through. The statements service's threads wait on DocumentDB, other services on the shared cluster slow down, and mobile-app retries add to the queue. The autoscaler adds pods that wait on the same database and add only cost.</p>
+<h2 id="the-fix">The fix</h2>
+<p><strong>Bound the work per request</strong> <em>(illustrative)</em>:</p>
+<pre class="hl"><code><span class="c1">// StatementQueries.java</span>
+<span class="kd">public</span><span class="w"> </span><span class="kd">class</span> <span class="nc">StatementQueries</span>
+<span class="p">{</span>
+<span class="w">    </span><span class="kd">private</span><span class="w"> </span><span class="kd">static</span><span class="w"> </span><span class="kd">final</span><span class="w"> </span><span class="kt">int</span><span class="w"> </span><span class="n">MAX_ROWS</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="mi">500</span><span class="p">;</span>
+<span class="w">    </span><span class="kd">private</span><span class="w"> </span><span class="kd">static</span><span class="w"> </span><span class="kd">final</span><span class="w"> </span><span class="n">Duration</span><span class="w"> </span><span class="n">MAX_QUERY_TIME</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">Duration</span><span class="p">.</span><span class="na">ofSeconds</span><span class="p">(</span><span class="mi">2</span><span class="p">);</span>
+<span class="w">    </span><span class="kd">private</span><span class="w"> </span><span class="kd">static</span><span class="w"> </span><span class="kd">final</span><span class="w"> </span><span class="n">Period</span><span class="w"> </span><span class="n">MAX_RANGE</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">Period</span><span class="p">.</span><span class="na">ofMonths</span><span class="p">(</span><span class="mi">12</span><span class="p">);</span>
+
+<span class="w">    </span><span class="kd">private</span><span class="w"> </span><span class="kd">final</span><span class="w"> </span><span class="n">MongoTemplate</span><span class="w"> </span><span class="n">mongo</span><span class="p">;</span>
+
+<span class="w">    </span><span class="kd">public</span><span class="w"> </span><span class="nf">StatementQueries</span><span class="p">(</span><span class="n">MongoTemplate</span><span class="w"> </span><span class="n">mongo</span><span class="p">)</span>
+<span class="w">    </span><span class="p">{</span>
+<span class="w">        </span><span class="k">this</span><span class="p">.</span><span class="na">mongo</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">mongo</span><span class="p">;</span>
+<span class="w">    </span><span class="p">}</span>
+
+<span class="w">    </span><span class="kd">public</span><span class="w"> </span><span class="n">List</span><span class="o">&lt;</span><span class="n">Transaction</span><span class="o">&gt;</span><span class="w"> </span><span class="nf">page</span><span class="p">(</span><span class="n">CustomerId</span><span class="w"> </span><span class="n">owner</span><span class="p">,</span><span class="w"> </span><span class="n">LocalDate</span><span class="w"> </span><span class="n">from</span><span class="p">,</span><span class="w"> </span><span class="n">LocalDate</span><span class="w"> </span><span class="kd">to</span><span class="p">)</span>
+<span class="w">    </span><span class="p">{</span>
+<span class="w">        </span><span class="k">if</span><span class="w"> </span><span class="p">(</span><span class="n">from</span><span class="p">.</span><span class="na">plus</span><span class="p">(</span><span class="n">MAX_RANGE</span><span class="p">).</span><span class="na">isBefore</span><span class="p">(</span><span class="kd">to</span><span class="p">))</span>
+<span class="w">        </span><span class="p">{</span>
+<span class="w">            </span><span class="k">throw</span><span class="w"> </span><span class="k">new</span><span class="w"> </span><span class="n">RangeTooLargeException</span><span class="p">(</span><span class="n">MAX_RANGE</span><span class="p">);</span>
+<span class="w">        </span><span class="p">}</span>
+<span class="w">        </span><span class="n">Query</span><span class="w"> </span><span class="n">query</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">Query</span><span class="p">.</span><span class="na">query</span><span class="p">(</span><span class="n">Criteria</span><span class="p">.</span><span class="na">where</span><span class="p">(</span><span class="s">"ownerId"</span><span class="p">).</span><span class="na">is</span><span class="p">(</span><span class="n">owner</span><span class="p">.</span><span class="na">value</span><span class="p">())</span>
+<span class="w">                </span><span class="p">.</span><span class="na">and</span><span class="p">(</span><span class="s">"date"</span><span class="p">).</span><span class="na">gte</span><span class="p">(</span><span class="n">from</span><span class="p">).</span><span class="na">lt</span><span class="p">(</span><span class="kd">to</span><span class="p">))</span>
+<span class="w">            </span><span class="p">.</span><span class="na">limit</span><span class="p">(</span><span class="n">MAX_ROWS</span><span class="p">)</span>
+<span class="w">            </span><span class="p">.</span><span class="na">maxTime</span><span class="p">(</span><span class="n">MAX_QUERY_TIME</span><span class="p">);</span>
+<span class="w">        </span><span class="k">return</span><span class="w"> </span><span class="n">mongo</span><span class="p">.</span><span class="na">find</span><span class="p">(</span><span class="n">query</span><span class="p">,</span><span class="w"> </span><span class="n">Transaction</span><span class="p">.</span><span class="na">class</span><span class="p">);</span>
+<span class="w">    </span><span class="p">}</span>
+<span class="p">}</span>
+</code></pre>
+<p>Exports larger than one page become an asynchronous job, queued per customer, which the statements service runs at its own pace.</p>
+<p><strong>Never compile customer text as a pattern.</strong> Transaction search uses a plain substring match on a length-capped string; any regular expression in the code is a fixed literal, reviewed for nested repetition.</p>
+<p><strong>Set the container limits deliberately</strong> <em>(illustrative)</em>:</p>
+<pre class="hl"><code><span class="c1"># application.yaml</span>
+<span class="nt">server</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">max-http-request-header-size</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">8KB</span>
+<span class="w">  </span><span class="nt">tomcat</span><span class="p">:</span>
+<span class="w">    </span><span class="nt">max-connections</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">2000</span>
+<span class="w">    </span><span class="nt">accept-count</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">50</span>
+<span class="w">    </span><span class="nt">connection-timeout</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">5s</span>
+<span class="w">    </span><span class="nt">max-http-form-post-size</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">64KB</span>
+<span class="nt">spring</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">servlet</span><span class="p">:</span>
+<span class="w">    </span><span class="nt">multipart</span><span class="p">:</span>
+<span class="w">      </span><span class="nt">max-file-size</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">1MB</span>
+<span class="w">      </span><span class="nt">max-request-size</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">2MB</span>
+</code></pre>
+<p>The numbers are placeholders: real ones come from a load test of the service. JSON bodies need their own cap, through Jackson's <code>maxDocumentLength</code> constraint or a size rule at the edge.</p>
+<p><strong>Shed load before the queue forms</strong> <em>(illustrative)</em>:</p>
+<pre class="hl"><code><span class="c1">// LoadSheddingFilter.java</span>
+<span class="kd">public</span><span class="w"> </span><span class="kd">class</span> <span class="nc">LoadSheddingFilter</span><span class="w"> </span><span class="kd">extends</span><span class="w"> </span><span class="n">OncePerRequestFilter</span>
+<span class="p">{</span>
+<span class="w">    </span><span class="kd">private</span><span class="w"> </span><span class="kd">final</span><span class="w"> </span><span class="n">Semaphore</span><span class="w"> </span><span class="n">inFlight</span><span class="p">;</span>
+
+<span class="w">    </span><span class="kd">public</span><span class="w"> </span><span class="nf">LoadSheddingFilter</span><span class="p">(</span><span class="kt">int</span><span class="w"> </span><span class="n">maxConcurrentRequests</span><span class="p">)</span>
+<span class="w">    </span><span class="p">{</span>
+<span class="w">        </span><span class="k">this</span><span class="p">.</span><span class="na">inFlight</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="k">new</span><span class="w"> </span><span class="n">Semaphore</span><span class="p">(</span><span class="n">maxConcurrentRequests</span><span class="p">);</span>
+<span class="w">    </span><span class="p">}</span>
+
+<span class="w">    </span><span class="nd">@Override</span>
+<span class="w">    </span><span class="kd">protected</span><span class="w"> </span><span class="kt">void</span><span class="w"> </span><span class="nf">doFilterInternal</span><span class="p">(</span><span class="n">HttpServletRequest</span><span class="w"> </span><span class="n">request</span><span class="p">,</span><span class="w"> </span><span class="n">HttpServletResponse</span><span class="w"> </span><span class="n">response</span><span class="p">,</span><span class="w"> </span><span class="n">FilterChain</span><span class="w"> </span><span class="n">chain</span><span class="p">)</span>
+<span class="w">        </span><span class="kd">throws</span><span class="w"> </span><span class="n">ServletException</span><span class="p">,</span><span class="w"> </span><span class="n">IOException</span>
+<span class="w">    </span><span class="p">{</span>
+<span class="w">        </span><span class="k">if</span><span class="w"> </span><span class="p">(</span><span class="o">!</span><span class="n">inFlight</span><span class="p">.</span><span class="na">tryAcquire</span><span class="p">())</span>
+<span class="w">        </span><span class="p">{</span>
+<span class="w">            </span><span class="n">response</span><span class="p">.</span><span class="na">setStatus</span><span class="p">(</span><span class="n">HttpStatus</span><span class="p">.</span><span class="na">SERVICE_UNAVAILABLE</span><span class="p">.</span><span class="na">value</span><span class="p">());</span>
+<span class="w">            </span><span class="n">response</span><span class="p">.</span><span class="na">setHeader</span><span class="p">(</span><span class="n">HttpHeaders</span><span class="p">.</span><span class="na">RETRY_AFTER</span><span class="p">,</span><span class="w"> </span><span class="s">"2"</span><span class="p">);</span>
+<span class="w">            </span><span class="k">return</span><span class="p">;</span>
+<span class="w">        </span><span class="p">}</span>
+<span class="w">        </span><span class="k">try</span>
+<span class="w">        </span><span class="p">{</span>
+<span class="w">            </span><span class="n">chain</span><span class="p">.</span><span class="na">doFilter</span><span class="p">(</span><span class="n">request</span><span class="p">,</span><span class="w"> </span><span class="n">response</span><span class="p">);</span>
+<span class="w">        </span><span class="p">}</span><span class="w"> </span><span class="k">finally</span><span class="w"> </span><span class="p">{</span>
+<span class="w">            </span><span class="n">inFlight</span><span class="p">.</span><span class="na">release</span><span class="p">();</span>
+<span class="w">        </span><span class="p">}</span>
+<span class="w">    </span><span class="p">}</span>
+<span class="p">}</span>
+</code></pre>
+<p>The statements service registers it with a cap below the point where its load test showed latency climbing; the balance and login paths get their own, larger cap, so exports are shed before logins (SRE ch. 21's criticality, applied by path).</p>
+<p><strong>Cap the autoscaler and watch the bill.</strong> Set <code>maxReplicas</code> from a cost you are willing to pay in an attack, alert when the HPA reaches it, and set AWS billing alerts and third-party spending limits (OWASP API4).</p>
+<p><strong>Put every public entry behind the edge.</strong> Move the support console behind CloudFront and the ALB (finding 3), and add a scoped-down WAF rate-based rule on expensive paths with a lower limit than the site-wide rule, as the whitepaper recommends for dynamic endpoints. Per-customer limits for the export belong in the service, as chapter 20 describes.</p>
+<p>What these fixes cost:</p>
+<ul>
+<li><strong>Caps refuse real customers</strong> at the peak; a 503 on export is a worse experience than a slow one, until it is the alternative to an outage.</li>
+<li><strong>Every limit needs a load test</strong> to choose and a review when the service changes; a limit set from a guess sheds too early or too late.</li>
+<li><strong>A low <code>maxReplicas</code> trades cost for availability</strong>: an attacker who reaches it causes errors instead of a bill.</li>
+<li><strong>Shield Advanced is a fixed annual cost</strong>, worth weighing against how much you expect to use its response team and cost protection.</li>
+</ul>
+<h2 id="reviewing-for-it">Reviewing for it</h2>
+<ul>
+<li>Which endpoints cost far more than the median request? What bounds their rows, time and concurrency?</li>
+<li>Does any query run without a limit or a time budget?</li>
+<li>Does any user input reach a regular expression, a sort key or a page size without a cap?</li>
+<li>Which body types (JSON, XML, multipart, form) have a size limit, and where is it enforced?</li>
+<li>Is there any public entry point that bypasses CloudFront, WAF or the ALB?</li>
+<li>What is each autoscaler's <code>maxReplicas</code>, and who is alerted when it is reached?</li>
+<li>What does the service do when it is overloaded: which requests are shed first, and has that mode been tested?</li>
+</ul>
+<h2 id="try-it">Try it</h2>
+<ol>
+<li>On your own machine, time <code>Pattern.matches(&quot;(a+)+$&quot;, input)</code> in a JShell session for inputs of 20, 22, 24 and 26 <code>a</code> characters followed by <code>!</code>, and plot the times. Then time <code>&quot;(a)+$&quot;</code> on the same inputs.</li>
+<li>Start a Spring Boot application locally with <code>server.tomcat.threads.max: 4</code> and an endpoint that sleeps for one second. Send 20 concurrent requests and watch the latency; add the shedding filter with a cap of 4 and repeat.</li>
+<li>On paper, list the savings platform's endpoints by cost per request and mark which ones a site-wide WAF rate limit of, say, 1,000 requests per five minutes per IP <em>(illustrative)</em> would not protect.</li>
+</ol>
+<h2 id="sources">Sources</h2>
+<ul>
+<li>AWS WAF, AWS Firewall Manager and AWS Shield Developer Guide: &quot;AWS Shield Standard overview&quot;, &quot;AWS Shield Advanced overview&quot;, &quot;AWS Shield Advanced capabilities and options&quot;, &quot;Using rate-based rule statements&quot;, &quot;Rate-based rule high-level settings&quot;, &quot;Rate-based rule caveats&quot;. <a href="https://docs.aws.amazon.com/waf/latest/developerguide/ddos-standard-summary.html" target="_blank" rel="noopener noreferrer">https://docs.aws.amazon.com/waf/latest/developerguide/ddos-standard-summary.html</a> ; <a href="https://docs.aws.amazon.com/waf/latest/developerguide/ddos-advanced-summary-capabilities.html" target="_blank" rel="noopener noreferrer">https://docs.aws.amazon.com/waf/latest/developerguide/ddos-advanced-summary-capabilities.html</a> ; <a href="https://docs.aws.amazon.com/waf/latest/developerguide/waf-rule-statement-type-rate-based-high-level-settings.html" target="_blank" rel="noopener noreferrer">https://docs.aws.amazon.com/waf/latest/developerguide/waf-rule-statement-type-rate-based-high-level-settings.html</a> ; <a href="https://docs.aws.amazon.com/waf/latest/developerguide/waf-rule-statement-type-rate-based-caveats.html" target="_blank" rel="noopener noreferrer">https://docs.aws.amazon.com/waf/latest/developerguide/waf-rule-statement-type-rate-based-caveats.html</a></li>
+<li>AWS Shield pricing: <a href="https://aws.amazon.com/shield/pricing/" target="_blank" rel="noopener noreferrer">https://aws.amazon.com/shield/pricing/</a></li>
+<li>Amazon DocumentDB Developer Guide, &quot;Long running queries&quot;: <a href="https://docs.aws.amazon.com/documentdb/latest/developerguide/anti-pattern-long-running-queries.html" target="_blank" rel="noopener noreferrer">https://docs.aws.amazon.com/documentdb/latest/developerguide/anti-pattern-long-running-queries.html</a></li>
+<li>Spring Boot 4.2.0 reference, &quot;Common Application Properties&quot; (server, Tomcat, multipart, virtual threads): <a href="https://docs.spring.io/spring-boot/appendix/application-properties/index.html" target="_blank" rel="noopener noreferrer">https://docs.spring.io/spring-boot/appendix/application-properties/index.html</a></li>
+<li>Spring Data MongoDB API, <code>Query</code> (<code>limit</code>, <code>maxTime</code>): <a href="https://docs.spring.io/spring-data/mongodb/docs/current/api/org/springframework/data/mongodb/core/query/Query.html" target="_blank" rel="noopener noreferrer">https://docs.spring.io/spring-data/mongodb/docs/current/api/org/springframework/data/mongodb/core/query/Query.html</a></li>
+<li>Spring blog, &quot;Introducing Jackson 3 support in Spring&quot; (7 October 2025): <a href="https://spring.io/blog/2025/10/07/introducing-jackson-3-support-in-spring/" target="_blank" rel="noopener noreferrer">https://spring.io/blog/2025/10/07/introducing-jackson-3-support-in-spring/</a></li>
+<li>FasterXML jackson-core 3.x, <code>StreamReadConstraints</code> defaults: <a href="https://github.com/FasterXML/jackson-core/blob/3.x/src/main/java/tools/jackson/core/StreamReadConstraints.java" target="_blank" rel="noopener noreferrer">https://github.com/FasterXML/jackson-core/blob/3.x/src/main/java/tools/jackson/core/StreamReadConstraints.java</a></li>
+<li>Kubernetes documentation, &quot;Resource Management for Pods and Containers&quot;, &quot;Horizontal Pod Autoscaling&quot; and the <code>HorizontalPodAutoscaler</code> v2 API reference: <a href="https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/" target="_blank" rel="noopener noreferrer">https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/</a> ; <a href="https://kubernetes.io/docs/concepts/workloads/autoscaling/horizontal-pod-autoscale/" target="_blank" rel="noopener noreferrer">https://kubernetes.io/docs/concepts/workloads/autoscaling/horizontal-pod-autoscale/</a> ; <a href="https://kubernetes.io/docs/reference/kubernetes-api/workload-resources/horizontal-pod-autoscaler-v2/" target="_blank" rel="noopener noreferrer">https://kubernetes.io/docs/reference/kubernetes-api/workload-resources/horizontal-pod-autoscaler-v2/</a></li>
+<li>OWASP, &quot;Regular expression Denial of Service - ReDoS&quot; (Adar Weidman): <a href="https://owasp.org/www-community/attacks/Regular_expression_Denial_of_Service_-_ReDoS" target="_blank" rel="noopener noreferrer">https://owasp.org/www-community/attacks/Regular_expression_Denial_of_Service_-_ReDoS</a></li>
+<li>OWASP API Security Top 10 (2023), API4 Unrestricted Resource Consumption. Reading notes: <a href="/book-digest/owasp-api-security-top-10/owasp-api-top-10/">OWASP API Security Top 10 (2023)</a>. <a href="https://api-security.owasp.org/editions/2023/en/0xa4-unrestricted-resource-consumption" target="_blank" rel="noopener noreferrer">https://api-security.owasp.org/editions/2023/en/0xa4-unrestricted-resource-consumption</a></li>
+<li>Betsy Beyer, Chris Jones, Jennifer Petoff and Niall Richard Murphy (eds.), <em>Site Reliability Engineering</em> (O'Reilly, 2016): ch. 21 &quot;Handling Overload&quot; (Alejandro Forero Cuervo), <a href="https://sre.google/sre-book/handling-overload/" target="_blank" rel="noopener noreferrer">https://sre.google/sre-book/handling-overload/</a> ; ch. 22 &quot;Addressing Cascading Failures&quot; (Mike Ulrich), <a href="https://sre.google/sre-book/addressing-cascading-failures/" target="_blank" rel="noopener noreferrer">https://sre.google/sre-book/addressing-cascading-failures/</a></li>
+<li>Damian Menscher, with Vitaliy Shipitsyn and Betsy Beyer, &quot;Mitigating Denial-of-Service Attacks&quot;, ch. 10 of <em>Building Secure and Reliable Systems</em> (O'Reilly, 2020). Reading notes: <a href="/book-digest/building-secure-and-reliable-systems/bsrs-10-mitigating-denial-of-service-attacks/">Building Secure and Reliable Systems, 10: Mitigating Denial-of-Service Attacks</a>. <a href="https://google.github.io/building-secure-and-reliable-systems/raw/ch10.html" target="_blank" rel="noopener noreferrer">https://google.github.io/building-secure-and-reliable-systems/raw/ch10.html</a></li>
+<li>Adam Stubblefield, Massimiliano Poletto and Piotr Lewandowski, with David Huska and Betsy Beyer, &quot;The Intersection of Security and Reliability&quot;, ch. 1 of <em>Building Secure and Reliable Systems</em> (O'Reilly, 2020). Reading notes: <a href="/book-digest/building-secure-and-reliable-systems/bsrs-01-the-intersection-of-security-and-reliability/">Building Secure and Reliable Systems, 1: The Intersection of Security and Reliability</a>.</li>
+<li>Izar Tarandach and Matthew J. Coles, <em>Threat Modeling</em> (O'Reilly, 2020), Introduction. Reading notes: <a href="/book-digest/threat-modeling-practical-guide/tmpg-00-introduction/">Threat Modeling (Tarandach, Coles) 0: Introduction</a>.</li>
+<li>Michael T. Nygard, <em>Release It!</em>, 2nd edition (Pragmatic Bookshelf, 2018), ch. 5 &quot;Stability Patterns&quot;, &quot;Shed Load&quot;. Reading notes: <a href="/book-digest/release-it/rit-05-stability-patterns/">Release It! 5: Stability Patterns</a>.</li>
+<li>Andrew Martin and Michael Hausenblas, <em>Hacking Kubernetes</em> (O'Reilly, 2021), ch. 2. Reading notes: <a href="/book-digest/hacking-kubernetes/hk-02-pod-level-resources/">Hacking Kubernetes 2: Pod-Level Resources</a>.</li>
+</ul>
+<nav class="pager"><a href="/book-digest/cybersecurity-engineered/ce-35-phishing-social-engineering-and-account-takeover/">&larr; Chapter 35: Phishing, Social Engineering and Account Takeover</a><a href="/book-digest/cybersecurity-engineered/">Contents</a><a href="/book-digest/cybersecurity-engineered/ce-37-privacy-and-data-protection/">Chapter 37: Privacy and Data Protection &rarr;</a></nav></main>
+<style>
+main img{cursor:zoom-in}
+#zb{position:fixed;inset:0;background:rgba(0,0,0,.92);z-index:9999;display:none;touch-action:none;overflow:hidden}
+#zb img{position:absolute;left:0;top:0;transform-origin:0 0;max-width:none;background:#fff;border-radius:6px;user-select:none;-webkit-user-drag:none;cursor:grab}
+#zx{position:fixed;top:10px;right:12px;z-index:10000;display:none;font:600 15px system-ui;color:#fff;background:rgba(255,255,255,.18);border:0;border-radius:20px;padding:8px 14px}
+</style>
+<div id="zb"></div><button id="zx" aria-label="Close">Close</button>
+<script>
+(function(){
+var zb=document.getElementById('zb'),zx=document.getElementById('zx'),im=null,s=1,x=0,y=0,mn=1,P={},d0=0,s0=1,last=0,moved=false;
+function ap(){im.style.transform='translate('+x+'px,'+y+'px) scale('+s+')';}
+function fit(){var W=zb.clientWidth,H=zb.clientHeight,w=im.naturalWidth||W,h=im.naturalHeight||H;mn=Math.min(W/w,H/h,1);im.style.width=w+'px';im.style.height=h+'px';s=mn;x=(W-w*s)/2;y=(H-h*s)/2;ap();}
+function clamp(){var W=zb.clientWidth,H=zb.clientHeight,w=im.naturalWidth*s,h=im.naturalHeight*s;x=w<=W?(W-w)/2:Math.min(0,Math.max(W-w,x));y=h<=H?(H-h)/2:Math.min(0,Math.max(H-h,y));}
+function zoomAt(cx,cy,ns){ns=Math.max(mn,Math.min(ns,mn*8));x=cx-(cx-x)*ns/s;y=cy-(cy-y)*ns/s;s=ns;clamp();ap();}
+function open(src,alt){im=new Image();im.alt=alt||'';im.draggable=false;zb.innerHTML='';zb.appendChild(im);zb.style.display='block';zx.style.display='block';document.body.style.overflow='hidden';im.onload=fit;im.src=src;if(im.complete&&im.naturalWidth)fit();}
+function close(){zb.style.display='none';zx.style.display='none';zb.innerHTML='';document.body.style.overflow='';P={};}
+document.addEventListener('click',function(e){var t=e.target;if(t.tagName==='IMG'&&t.closest('main')&&zb.style.display!=='block'){e.preventDefault();open(t.currentSrc||t.src,t.alt);}});
+zx.addEventListener('click',close);
+document.addEventListener('keydown',function(e){if(e.key==='Escape')close();});
+zb.addEventListener('wheel',function(e){e.preventDefault();zoomAt(e.clientX,e.clientY,s*(e.deltaY<0?1.15:1/1.15));},{passive:false});
+zb.addEventListener('pointerdown',function(e){zb.setPointerCapture(e.pointerId);P[e.pointerId]={x:e.clientX,y:e.clientY};moved=false;var k=Object.keys(P);if(k.length===2){var a=P[k[0]],b=P[k[1]];d0=Math.hypot(a.x-b.x,a.y-b.y);s0=s;}});
+zb.addEventListener('pointermove',function(e){if(!P[e.pointerId])return;var k=Object.keys(P),o=P[e.pointerId];if(k.length===1){x+=e.clientX-o.x;y+=e.clientY-o.y;if(Math.abs(e.clientX-o.x)+Math.abs(e.clientY-o.y)>2)moved=true;P[e.pointerId]={x:e.clientX,y:e.clientY};clamp();ap();}else if(k.length===2){P[e.pointerId]={x:e.clientX,y:e.clientY};var a=P[k[0]],b=P[k[1]];moved=true;zoomAt((a.x+b.x)/2,(a.y+b.y)/2,s0*Math.hypot(a.x-b.x,a.y-b.y)/d0);}});
+function up(e){if(!P[e.pointerId])return;var wasOne=Object.keys(P).length===1;delete P[e.pointerId];if(wasOne&&!moved){var n=Date.now();if(n-last<300){zoomAt(e.clientX,e.clientY,s>mn*1.5?mn:mn*3);last=0;}else last=n;}}
+zb.addEventListener('pointerup',up);zb.addEventListener('pointercancel',function(e){delete P[e.pointerId];});
+})();
+</script>
+<script>
+(function(){var d=document.documentElement,b=document.getElementById('th');if(!b)return;
+var mq=window.matchMedia?matchMedia('(prefers-color-scheme: dark)'):null;
+function cur(){return d.getAttribute('data-theme')||(mq&&mq.matches?'dark':'light');}
+function lab(){b.textContent=cur()==='dark'?'Light':'Dark';}
+b.addEventListener('click',function(){var n=cur()==='dark'?'light':'dark';d.setAttribute('data-theme',n);try{localStorage.setItem('theme',n);}catch(e){}lab();});
+if(mq&&mq.addEventListener)mq.addEventListener('change',lab);lab();})();
+</script>
+<script>
+(function(){
+var h=document.documentElement;
+if(!/(^|\s)k(\s|$)/.test(h.className))return;
+try{
+var main=document.querySelector('main');if(!main)return;
+var G=32,W=0,PH=0,pg=0,np=1,fs=1.25,KEY='kpg:'+location.pathname,tm=null;
+function ls(k,v){try{if(v===undefined)return localStorage.getItem(k);localStorage.setItem(k,v);}catch(e){}return null;}
+var s0=parseFloat(ls('kfs'));if(s0>0.8&&s0<2.6)fs=s0;
+var kpn=main.querySelector('#kpn'),dP=kpn?kpn.getAttribute('data-prev'):'',dN=kpn?kpn.getAttribute('data-next'):'',lP=kpn?kpn.getAttribute('data-pl'):'',lN=kpn?kpn.getAttribute('data-nl'):'';
+var kp=document.createElement('div');kp.id='kp';
+while(main.firstChild)kp.appendChild(main.firstChild);
+main.appendChild(kp);
+var f=document.createElement('div');f.id='kf';
+// One bar at the top, so the whole screen below it is for reading: the site's own links (Index, Contents) first, then the page controls
+var nav='',tl=document.querySelectorAll('.top a.btn');
+for(var t=0;t<tl.length;t++){if(tl[t].id==='kt'||tl[t].getAttribute('aria-label'))continue;nav+='<a href="'+tl[t].getAttribute('href')+'">'+(tl[t].textContent||'').replace(/^\s*\u2630\s*/,'')+'</a>';}
+f.innerHTML=nav+'<button id="kfm" type="button">A&minus;</button><button id="kfp" type="button">A+</button><button id="kpv" type="button">&lsaquo; Back</button><span id="kn">1 / 1</span><button id="knx" type="button">Next &rsaquo;</button><a href="?kindle=0">Exit</a>';
+main.parentNode.insertBefore(f,main);
+h.className+=' kp';
+var kn=document.getElementById('kn'),bp=document.getElementById('kpv'),bn=document.getElementById('knx');
+function lay(keep){
+  var fr=np>1?pg/(np-1):0;
+  document.body.style.height=window.innerHeight+'px';
+  document.body.style.fontSize=fs+'em';
+  var cs=getComputedStyle(main);
+  W=Math.floor(main.clientWidth-parseFloat(cs.paddingLeft)-parseFloat(cs.paddingRight));
+  PH=Math.floor(main.clientHeight-parseFloat(cs.paddingTop)-parseFloat(cs.paddingBottom));
+  if(W<100||PH<100)return;
+  kp.style.width=W+'px';kp.style.height=PH+'px';
+  kp.style.webkitColumnWidth=W+'px';kp.style.columnWidth=W+'px';
+  kp.style.webkitColumnGap=G+'px';kp.style.columnGap=G+'px';
+  var im=kp.getElementsByTagName('img');
+  for(var i=0;i<im.length;i++)im[i].style.maxHeight=(PH-12)+'px';
+  var r0=kp.getBoundingClientRect().left,le=kp.lastElementChild,rt=le?le.getBoundingClientRect().right-r0:0;
+  var w=Math.max(kp.scrollWidth,rt);
+  np=Math.max(1,Math.ceil((w+G-4)/(W+G)));
+  pg=keep===false?pg:Math.round(fr*(np-1));
+  pg=Math.max(0,Math.min(np-1,pg));
+}
+function show(){
+  var tx='translateX('+(-pg*(W+G))+'px)';
+  kp.style.webkitTransform=tx;kp.style.transform=tx;
+  kn.textContent=(pg+1)+' / '+np;
+  bp.disabled=pg<=0&&!dP;bn.disabled=pg>=np-1&&!dN;
+  bp.innerHTML=(pg<=0&&dP)?'&lsaquo; Previous '+lP:'&lsaquo; Back';
+  bn.innerHTML=(pg>=np-1&&dN)?'Next '+lN+' &rsaquo;':'Next &rsaquo;';
+  main.scrollLeft=0;main.scrollTop=0;window.scrollTo(0,0);
+  ls(KEY,np>1?String(pg/(np-1)):'0');
+}
+function go(n){pg=Math.max(0,Math.min(np-1,n));show();}
+// At the last page Next goes on to the next chapter (or the next book); at the first page Back goes to the end of the previous one
+function leave(href,toEnd){try{var u=document.createElement('a');u.href=href;ls('kpg:'+u.pathname,toEnd?'1':'0');}catch(e){}location.href=href;}
+function nextP(){if(pg<np-1)go(pg+1);else if(dN)leave(dN,false);}
+function prevP(){if(pg>0)go(pg-1);else if(dP)leave(dP,true);}
+function sched(){clearTimeout(tm);tm=setTimeout(function(){lay(true);show();},60);}
+function toId(id){
+  var el=id&&document.getElementById(id);if(!el)return false;
+  var d=el.getBoundingClientRect().left-kp.getBoundingClientRect().left;
+  go(Math.floor((d+2)/(W+G)));return true;
+}
+function closest(n,sel){
+  var m=Element.prototype.matches||Element.prototype.webkitMatchesSelector||Element.prototype.msMatchesSelector;
+  while(n&&n.nodeType===1){if(m.call(n,sel))return n;n=n.parentNode;}
+  return null;
+}
+lay(false);
+var hid=location.hash?decodeURIComponent(location.hash.slice(1)):'';
+if(!(hid&&toId(hid))){
+  var sv=parseFloat(ls(KEY));
+  if(sv>=0&&sv<=1)pg=Math.round(sv*(np-1));
+  show();
+}
+document.addEventListener('click',function(e){
+  var n=e.target,a=closest(n,'a[href^="#"]');
+  if(a&&closest(a,'#kp')){e.preventDefault();toId(decodeURIComponent(a.getAttribute('href').slice(1)));return;}
+  if(closest(n,'a,button,summary,input,#kf,#zb,#zx,.top')||n.tagName==='IMG')return;
+  if(e.clientX/window.innerWidth<0.3)prevP();else nextP();
+});
+bp.addEventListener('click',prevP);
+bn.addEventListener('click',nextP);
+document.getElementById('kfm').addEventListener('click',function(){fs=Math.max(0.9,Math.round((fs-0.1)*10)/10);ls('kfs',String(fs));lay(true);show();});
+document.getElementById('kfp').addEventListener('click',function(){fs=Math.min(2.4,Math.round((fs+0.1)*10)/10);ls('kfs',String(fs));lay(true);show();});
+document.addEventListener('keydown',function(e){
+  var k=e.key;
+  if(k==='ArrowRight'||k==='PageDown'||k===' ')nextP();
+  else if(k==='ArrowLeft'||k==='PageUp')prevP();
+});
+main.addEventListener('scroll',function(){main.scrollLeft=0;main.scrollTop=0;});
+window.addEventListener('resize',sched);window.addEventListener('orientationchange',sched);window.addEventListener('load',sched);
+document.addEventListener('toggle',sched,true);
+kp.addEventListener('load',function(e){if(e.target&&e.target.tagName==='IMG')sched();},true);
+}catch(err){h.className=h.className.replace(/(^|\s)kp(\s|$)/,' ');}
+})();
+</script></body></html>

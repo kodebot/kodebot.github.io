@@ -1,0 +1,610 @@
+<!doctype html>
+<html lang="en-GB"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex,nofollow,noarchive,nosnippet">
+<meta name="referrer" content="no-referrer">
+<title>Container Security 11: Breaking Container Isolation</title>
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/book-digest/style.css">
+<script>
+(function(){var d=document.documentElement,q=location.search,m=null;
+try{var th=localStorage.getItem('theme');if(th=='dark'||th=='light')d.setAttribute('data-theme',th);}catch(e){}
+try{if(/[?&]kindle=1/.test(q)){localStorage.setItem('kmode','1');document.cookie='kmode=1;path=/book-digest;max-age=31536000';}
+else if(/[?&]kindle=0/.test(q)){localStorage.setItem('kmode','0');document.cookie='kmode=0;path=/book-digest;max-age=31536000';}}catch(e){}
+try{m=localStorage.getItem('kmode');}catch(e){}
+if(m===null){var c=document.cookie.match(/(?:^|; )kmode=(\d)/);if(c)m=c[1];}
+if(/[?&]kindle=1/.test(q))m='1';else if(/[?&]kindle=0/.test(q))m='0';
+if(m==='1'||(m!=='0'&&/Kindle|Silk|KF[A-Z]{2,}|Kobo/i.test(navigator.userAgent))){d.className+=' k';d.setAttribute('data-theme','light');}})();
+</script></head><body>
+<div class="top"><a class="btn" href="/book-digest/">&#9776; Index</a><a class="btn" href="/book-digest/container-security/">Contents</a><span class="ttl">Container Security</span><span class="sp"></span><a class="btn" href="/book-digest/container-security/cs-10-strengthening-container-isolation/" aria-label="Previous">&lsaquo; Prev</a><a class="btn" href="/book-digest/container-security/cs-12-container-network-security/" aria-label="Next">Next &rsaquo;</a><button class="btn" id="th" type="button" title="Switch between light and dark theme">Dark</button><a class="btn" id="kt" href="?kindle=1" title="Page-turning view for e-readers">Kindle</a></div>
+<main>
+<div id="kpn" hidden data-prev="/book-digest/container-security/cs-10-strengthening-container-isolation/" data-pl="chapter" data-next="/book-digest/container-security/cs-12-container-network-security/" data-nl="chapter"></div><h1 id="container-security-11-breaking-container-isolation">Container Security 11: Breaking Container Isolation</h1>
+<p>Source: Liz Rice, <em>Container Security</em>, 2nd edition (O'Reilly, 2025), chapter 11. Previous: <a href="/book-digest/container-security/cs-10-strengthening-container-isolation/">Container Security 10: Strengthening Container Isolation</a>. Next: <a href="/book-digest/container-security/cs-12-container-network-security/">Container Security 12: Container Network Security</a>.</p>
+<div class="callout c-abstract"><div class="callout-title">Takeaways</div><div class="callout-body">
+<ul>
+<li>Containers <strong>run as root by default</strong>, and without user namespaces that is root on the host; an escape then means host takeover.</li>
+<li>Set a non-root user (<code>USER</code>, <code>--user</code>, <code>runAsNonRoot</code>), block setuid escalation with <strong>no-new-privileges</strong> (<code>allowPrivilegeEscalation: false</code>), or use <strong>rootless containers</strong>.</li>
+<li><strong><code>--privileged</code></strong> grants every capability, including <code>CAP_SYS_ADMIN</code>; instead drop all capabilities and add back only those needed.</li>
+<li>Mounting sensitive host directories (<code>/</code>, <code>/etc</code>, <code>/bin</code>, <code>/var/log</code>) or the <strong>Docker socket</strong> hands a container the host.</li>
+<li>Sharing namespaces (<code>--pid=host</code>), sidecars and debug containers have legitimate uses but weaken isolation: minimise, control and audit them.</li>
+</ul>
+</div></div>
+<h2 id="containers-run-as-root-by-default">Containers run as root by default</h2>
+<ul>
+<li>Unless the image or the run command names a non-root user, the container runs as root, and without user namespaces that is <strong>root on the host</strong>.
+<ul>
+<li>The example uses Docker's <code>docker</code>; podman behaves differently (rootless, below), so do not alias <code>docker</code> to podman here.</li>
+</ul>
+</li>
+</ul>
+<pre class="hl"><code><span class="gp">$ </span>whoami
+<span class="go">liz</span>
+<span class="gp">$ </span>docker<span class="w"> </span>run<span class="w"> </span>-it<span class="w"> </span>alpine<span class="w"> </span>sh
+<span class="go">/ $ whoami</span>
+<span class="go">root</span>
+<span class="go">/ $ sleep 100</span>
+</code></pre>
+<pre class="hl"><code><span class="gp">$ </span>ps<span class="w"> </span>-fC<span class="w"> </span>sleep
+<span class="go">UID PID PPID C STIME TTY TIME CMD</span>
+<span class="go">root 30619 30557 0 16:44 pts/0 00:00:00 sleep 100</span>
+</code></pre>
+<p><img src="/book-digest/container-security/img/cs-11-root.svg" alt="Root in a container is root on the host" loading="lazy" /></p>
+<ul>
+<li>With runc you must be root to create a container anyway (only root can generally create namespaces)
+<ul>
+<li>with Docker, the root daemon does it for you, so a non-root user getting root containers is itself a form of <strong>privilege escalation</strong>.</li>
+</ul>
+</li>
+<li>Root in a container is not a problem by itself, but escape from a root container gives full root on the host, including every other container: one line of defence from takeover.</li>
+</ul>
+<h3 id="override-the-user-id">Override the user ID</h3>
+<ul>
+<li>In runc, set <code>process.user.uid</code> in the bundle's <code>config.json</code>:</li>
+</ul>
+<pre class="hl"><code><span class="p">{</span>
+<span class="w">  </span><span class="nt">"process"</span><span class="p">:</span><span class="w"> </span><span class="p">{</span>
+<span class="w">    </span><span class="nt">"terminal"</span><span class="p">:</span><span class="w"> </span><span class="kc">true</span><span class="p">,</span>
+<span class="w">    </span><span class="nt">"user"</span><span class="p">:</span><span class="w"> </span><span class="p">{</span>
+<span class="w">      </span><span class="nt">"uid"</span><span class="p">:</span><span class="w"> </span><span class="mi">5000</span>
+<span class="w">    </span><span class="p">}</span>
+<span class="w">  </span><span class="p">}</span>
+<span class="p">}</span>
+</code></pre>
+<pre class="hl"><code><span class="gp">$ </span>sudo<span class="w"> </span>runc<span class="w"> </span>run<span class="w"> </span>sh
+<span class="gp">$ </span>whoami
+<span class="go">whoami: unknown uid 5000</span>
+<span class="gp">$ </span>sleep<span class="w"> </span><span class="m">100</span>
+</code></pre>
+<pre class="hl"><code><span class="gp">$ </span>ps<span class="w"> </span>-fC<span class="w"> </span>sleep
+<span class="go">UID PID PPID C STIME TTY TIME CMD</span>
+<span class="go">5000 26909 26893 0 16:16 pts/0 00:00:00 sleep 50</span>
+</code></pre>
+<ul>
+<li>(The book's output shows <code>sleep 50</code> after running <code>sleep 100</code>.) Despite <code>sudo</code>, the process runs as UID 5000.</li>
+<li>In Docker, <code>--user</code> overrides the image config, and the Dockerfile's <code>USER</code> changes the default:</li>
+</ul>
+<pre class="hl"><code><span class="gp">$ </span>docker<span class="w"> </span>run<span class="w"> </span>-it<span class="w"> </span>--user<span class="w"> </span><span class="m">5000</span><span class="w"> </span>ubuntu<span class="w"> </span>bash
+<span class="go">I have no name!@b7ca6ec82aa4:/$</span>
+</code></pre>
+<ul>
+<li>Most public images have no <code>USER</code>, so they run as root.</li>
+</ul>
+<h3 id="no-new-privileges">No new privileges</h3>
+<ul>
+<li>A setuid executable can defeat <code>USER</code>:</li>
+</ul>
+<pre class="hl"><code><span class="k">FROM</span><span class="w"> </span><span class="s">ubuntu:24.04</span>
+<span class="k">RUN</span><span class="w"> </span>cp<span class="w"> </span>/usr/bin/bash<span class="w"> </span>/tmp/mybash
+<span class="k">RUN</span><span class="w"> </span>chmod<span class="w"> </span><span class="m">4755</span><span class="w"> </span>/tmp/mybash
+<span class="k">RUN</span><span class="w"> </span>useradd<span class="w"> </span>-ms<span class="w"> </span>/tmp/mybash<span class="w"> </span>myuser
+<span class="k">USER</span><span class="w"> </span><span class="s">myuser</span>
+<span class="k">ENTRYPOINT</span><span class="w"> </span><span class="p">[</span><span class="s2">"/tmp/mybash"</span><span class="p">]</span>
+</code></pre>
+<ol>
+<li>Copy bash to <code>/tmp/mybash</code>.</li>
+<li><code>4</code> sets setuid; <code>755</code> lets anyone read and execute, only the owner write.</li>
+<li>Create <code>myuser</code>.</li>
+<li>Run as <code>myuser</code>.</li>
+<li>Start the setuid copy of bash.</li>
+</ol>
+<pre class="hl"><code><span class="gp">$ </span>docker<span class="w"> </span>run<span class="w"> </span>-it<span class="w"> </span>nopriv
+<span class="go">mybash-5.2$ whoami</span>
+<span class="go">myuser</span>
+<span class="go">mybash-5.2$ id</span>
+<span class="go">uid=1001(myuser) gid=1001(myuser) groups=1001(myuser)</span>
+<span class="go">mybash-5.2$ ls -l /tmp/mybash</span>
+<span class="go">-rwsr-xr-x 1 root root 1446024 May 8 13:16 /tmp/mybash</span>
+</code></pre>
+<ul>
+<li>bash resets to the real user (chapter 2), but <code>-p</code> overrides that:</li>
+</ul>
+<pre class="hl"><code><span class="gp">$ </span>docker<span class="w"> </span>run<span class="w"> </span>-it<span class="w"> </span>nopriv<span class="w"> </span>-p
+<span class="go">mybash-5.2# whoami</span>
+<span class="go">root</span>
+<span class="go">mybash-5.2# id</span>
+<span class="go">uid=1001(myuser) gid=1001(myuser) euid=0(root) groups=1001(myuser)</span>
+</code></pre>
+<ul>
+<li>The <strong>effective</strong> UID is root. Any other setuid entry point would override <code>USER</code> without even needing <code>-p</code>.</li>
+<li>Setuid is easy to overlook (some scanners flag it, chapter 8), so add <strong>no-new-privileges</strong>:</li>
+</ul>
+<pre class="hl"><code><span class="gp">$ </span>docker<span class="w"> </span>run<span class="w"> </span>-it<span class="w"> </span>--security-opt<span class="w"> </span>no-new-privileges<span class="w"> </span>nopriv<span class="w"> </span>-p
+<span class="gp">myuser@e731e9ac6d6c:/$ </span>whoami
+<span class="go">myuser</span>
+<span class="gp">myuser@e731e9ac6d6c:/$ </span>id
+<span class="go">uid=1001(myuser) gid=1001(myuser) groups=1001(myuser)</span>
+</code></pre>
+<ul>
+<li>The same applies with <code>--user</code>. In Kubernetes set <code>securityContext.allowPrivilegeEscalation: false</code>, a good default for every application.</li>
+</ul>
+<p><img src="/book-digest/container-security/img/cs-11-nonewprivs.svg" alt="no-new-privileges" loading="lazy" /></p>
+<h3 id="root-requirement-inside-containers">Root requirement inside containers</h3>
+<ul>
+<li>Software designed for servers often assumes root. The official <strong>Nginx</strong> image runs its master process as root:</li>
+</ul>
+<pre class="hl"><code><span class="gp">$ </span>docker<span class="w"> </span>run<span class="w"> </span>-d<span class="w"> </span>--name<span class="w"> </span>nginx<span class="w"> </span>nginx
+<span class="go">4562ab6630747983e6d9c59d839aef95728b22a48f7aff3ad6b466dd70ebd0fe</span>
+<span class="gp">$ </span>docker<span class="w"> </span>top<span class="w"> </span>nginx
+<span class="go">UID PID PPID C STIME TTY TIME CMD</span>
+<span class="go">root 24945 24920 0 22:35 ? 00:00:00 nginx: master process nginx</span>
+<span class="go">message+ 24992 24945 0 22:35 ? 00:00:00 nginx: worker process</span>
+<span class="go">message+ 24993 24945 0 22:35 ? 00:00:00 nginx: worker process</span>
+</code></pre>
+<ul>
+<li><code>message+</code> is a name longer than eight characters as defined <strong>on the host</strong>: since 1.17.0 Nginx workers use UID 101, which is <code>messagebus</code> in the host's <code>/etc/passwd</code>.</li>
+<li>On a server, root lets nginx bind port 80 (ports under 1024 need <code>CAP_NET_BIND_SERVICE</code>). In a container, port mapping means it can listen on any port, mapped to 80 on the host.</li>
+<li>Alternatives to root:
+<ul>
+<li><code>setcap</code> to give the nginx binary <code>CAP_NET_BIND_SERVICE</code> at build time, with a non-root <code>USER</code>
+<ul>
+<li>but it fails if the runtime drops capabilities (<code>--cap-drop=ALL</code>) and needs <code>libcap2-bin</code> during the build</li>
+</ul>
+</li>
+<li>set the <code>net.ipv4.ip_unprivileged_port_start</code> sysctl to 0 so any user can bind any port
+<ul>
+<li>Docker now does this by default, and Kubernetes can set sysctls per workload in the pod security context</li>
+</ul>
+</li>
+<li>use Nginx's official <strong>unprivileged image</strong> (port 8080 by default), which works even where that sysctl is unavailable.</li>
+</ul>
+</li>
+<li>Building a non-root image is easy for Nginx, harder for others
+<ul>
+<li><strong>Bitnami</strong>, <strong>Chainguard</strong> and Google's <strong>distroless</strong> maintain non-root images for many applications, and many vendors ship unprivileged versions.</li>
+</ul>
+</li>
+</ul>
+<h3 id="root-for-installing-software">Root for installing software</h3>
+<ul>
+<li>Installing packages (<code>yum</code>, <code>apt</code>) as root during the <strong>build</strong> is fine; then switch to a non-root <code>USER</code>, ideally in a multistage build (chapter 7).</li>
+<li>Do not install packages at run time:
+<ul>
+<li>inefficient: repeated for every new instance;</li>
+<li>unscanned for vulnerabilities (chapter 8);</li>
+<li>you cannot tell which versions each instance has, so you will not know which to replace when a vulnerability appears;</li>
+<li>it prevents running read-only (<code>docker run --read-only</code>, or <code>readOnly</code> mounts in Kubernetes), which would hinder an attacker installing code;</li>
+<li>most importantly, the container is no longer immutable.</li>
+</ul>
+</li>
+</ul>
+<h3 id="privileges-for-ebpf-and-kernel-modules">Privileges for eBPF and kernel modules</h3>
+<ul>
+<li>Kernel modules and <strong>eBPF</strong> load code into the kernel at run time; since containers share the kernel, such observability or security tools see and affect every container on the host.</li>
+<li>Kernel modules lack the testing and hardening of the main kernel, and a bug can crash the machine
+<ul>
+<li>eBPF programs pass the <strong>verifier</strong>, which analyses every execution path and refuses programs that could crash.</li>
+<li>&quot;eBPF&quot; once meant extended Berkeley Packet Filter; the community now treats it as a standalone term.</li>
+<li>Further reading: Rice's talk slides, the eBPF documentary, Brendan Gregg's website, and Rice's book <em>Learning eBPF</em> (O'Reilly).</li>
+</ul>
+</li>
+<li>Privileges needed:
+<ul>
+<li>kernel modules: <code>CAP_SYS_MODULE</code>;</li>
+<li>eBPF: at least <code>CAP_BPF</code> (from Linux 5.8; before that <code>CAP_SYS_ADMIN</code>), plus as needed:
+<ul>
+<li><code>CAP_NET_ADMIN</code> to attach to the network stack;</li>
+<li><code>CAP_PERFMON</code> for performance monitoring hooks;</li>
+<li><code>CAP_SYS_RESOURCE</code> to raise eBPF map memory limits;</li>
+<li><code>CAP_SYS_ADMIN</code> for mounting filesystems;</li>
+<li><code>CAP_SYS_PTRACE</code> to trace user processes.</li>
+</ul>
+</li>
+<li>Often host mounts too: <code>/lib/modules</code> or <code>/sys/fs/bpf</code>.</li>
+</ul>
+</li>
+<li>The benefit (eBPF runtime security, chapter 15) may outweigh the risk. For your own applications, run non-root or with user namespaces.</li>
+</ul>
+<h2 id="rootless-containers">Rootless containers</h2>
+<ul>
+<li>Creating containers needs root, unacceptable on shared machines such as university systems.</li>
+<li>The <strong>Rootless Containers</strong> initiative drove the kernel changes letting non-root users run containers.
+<ul>
+<li>Docker and containerd now fully support rootless mode.</li>
+<li><strong>podman</strong> has long supported it, without a privileged daemon, which is why the earlier examples differ under podman.</li>
+</ul>
+</li>
+<li>Kubernetes distinguishes non-root <strong>workloads</strong> (pod <code>securityContext</code>) from running node <strong>components</strong> as non-root, still Alpha at the time of writing though available since 1.22 (latest 1.33).</li>
+</ul>
+<div class="callout c-warning"><div class="callout-title">The docker group</div><div class="callout-body">
+<ul>
+<li>Without rootless mode you need not be root to run containers, only a member of the <code>docker</code> group with access to the Docker socket, which is <strong>equivalent to root on the host</strong>.</li>
+<li>Members can start root containers, and <code>docker run -v /:/host &lt;image&gt;</code> gives full access to the host filesystem.</li>
+</ul>
+</div></div>
+<ul>
+<li>Rootless containers use the <strong>user namespace</strong> (chapter 4):
+<ul>
+<li>a normal host UID maps to root inside, so an escape does not yield host root</li>
+<li>Scott McCarty's blog post covers root inside and outside podman containers.</li>
+</ul>
+</li>
+<li>Not a panacea: user namespaces isolate <strong>capabilities</strong> too, so a capability added to a rootless container applies only inside its namespace.
+<ul>
+<li>Dan Walsh's example:
+<ul>
+<li>a normal container with <code>CAP_NET_BIND_SERVICE</code> sharing the host network namespace can bind any host port</li>
+<li>a rootless one cannot bind low ports, because the capability does not apply outside its user namespace.</li>
+</ul>
+</li>
+<li>Mostly good: processes seem to be root without system-level powers such as changing the time or rebooting. The vast majority of applications run fine rootless.</li>
+</ul>
+</li>
+<li>File access can differ, since the host sees a regular user; the filesystem must support remapping ownership in the user namespace, and not all do.</li>
+<li>Running as root inside a container still needs an escape
+<ul>
+<li>escape vulnerabilities in runtimes and the kernel have appeared and will likely continue, and misconfigurations can make escape trivial with no vulnerability
+<ul>
+<li>Combined with root, that is a recipe for disaster: avoid root containers.</li>
+</ul>
+</li>
+</ul>
+</li>
+</ul>
+<h2 id="the-privileged-flag-and-capabilities">The --privileged flag and capabilities</h2>
+<ul>
+<li>Andrew Martin called <code>--privileged</code> &quot;the most dangerous flag in the history of computing&quot;
+<ul>
+<li>Containers are already root by default, so what it adds is <strong>capabilities</strong>: Docker withholds many of root's capabilities unless you pass it.</li>
+</ul>
+</li>
+</ul>
+<pre class="hl"><code><span class="gp">$ </span>docker<span class="w"> </span>run<span class="w"> </span>--rm<span class="w"> </span>-it<span class="w"> </span>--cap-drop<span class="o">=</span>all<span class="w"> </span>--cap-add<span class="o">=</span>CAP_NET_BIND_SERVICE<span class="w"> </span>alpine<span class="w"> </span>sh<span class="w"> </span>-c<span class="w"> </span><span class="s1">'apk add -U libcap; capsh --print'</span>
+<span class="go">Current: cap_net_bind_service=ep</span>
+<span class="go">Bounding set =cap_net_bind_service</span>
+</code></pre>
+<ul>
+<li>(These demos install <code>libcap</code> at run time, which Rice advises against in production.) That container can only ever have one capability. Docker's default set:</li>
+</ul>
+<pre class="hl"><code><span class="gp">$ </span>docker<span class="w"> </span>run<span class="w"> </span>--rm<span class="w"> </span>-it<span class="w"> </span>alpine<span class="w"> </span>sh<span class="w"> </span>-c<span class="w"> </span><span class="s1">'apk add -U libcap; capsh --print'</span>
+<span class="go">Current: cap_chown,cap_dac_override,cap_fowner,cap_fsetid,cap_kill,cap_setgid,</span>
+<span class="go">cap_setuid,cap_setpcap,cap_net_bind_service,cap_net_raw,cap_sys_chroot,</span>
+<span class="go">cap_mknod,cap_audit_write,cap_setfcap=ep</span>
+<span class="go">Bounding set =cap_chown,cap_dac_override,cap_fowner,cap_fsetid,cap_kill,</span>
+<span class="go">cap_setgid,cap_setuid,cap_setpcap,cap_net_bind_service,cap_net_raw,</span>
+<span class="go">cap_sys_chroot,cap_mknod,cap_audit_write,cap_setfcap</span>
+</code></pre>
+<ul>
+<li>The default set depends on the implementation; the OCI defines one, granted by runc. With <code>--privileged</code>:</li>
+</ul>
+<pre class="hl"><code><span class="gp">$ </span>docker<span class="w"> </span>run<span class="w"> </span>--rm<span class="w"> </span>-it<span class="w"> </span>--privileged<span class="w"> </span>alpine<span class="w"> </span>sh<span class="w"> </span>-c<span class="w"> </span><span class="s1">'apk add -U libcap; capsh --print'</span>
+<span class="go">Current: =ep</span>
+<span class="go">Bounding set =cap_chown,cap_dac_override,cap_dac_read_search,cap_fowner,</span>
+<span class="go">cap_fsetid,cap_kill,cap_setgid,cap_setuid,cap_setpcap,cap_linux_immutable,</span>
+<span class="go">cap_net_bind_service,cap_net_broadcast,cap_net_admin,cap_net_raw,cap_ipc_lock,</span>
+<span class="go">cap_ipc_owner,cap_sys_module,cap_sys_rawio,cap_sys_chroot,cap_sys_ptrace,</span>
+<span class="go">cap_sys_pacct,cap_sys_admin,cap_sys_boot,cap_sys_nice,cap_sys_resource,</span>
+<span class="go">cap_sys_time,cap_sys_tty_config,cap_mknod,cap_lease,cap_audit_write,</span>
+<span class="go">cap_audit_control,cap_setfcap,cap_mac_override,cap_mac_admin,cap_syslog,</span>
+<span class="go">cap_wake_alarm,cap_block_suspend,cap_audit_read,cap_perfmon,cap_bpf,</span>
+<span class="go">cap_checkpoint_restore</span>
+</code></pre>
+<ul>
+<li><code>Current</code> is empty because tools now show root's implicit full set that way (chapter 2). The bounding set includes:
+<ul>
+<li><code>CAP_SYS_ADMIN</code>, a huge range of privileged actions including manipulating namespaces and mounting filesystems;</li>
+<li><code>CAP_NET_ADMIN</code> for the network stack;</li>
+<li><code>CAP_BPF</code> for loading eBPF.</li>
+</ul>
+</li>
+</ul>
+<p><img src="/book-digest/container-security/img/cs-11-capabilities.svg" alt="Capabilities: drop all, default, privileged" loading="lazy" /></p>
+<ul>
+<li>Eric Chiang's post shows breaking out to the host filesystem by mounting a <code>/dev</code> device in a privileged container.</li>
+<li><code>--privileged</code> was introduced for <strong>Docker in Docker</strong>, widely used by CI/CD build containers; use it with caution.</li>
+<li>Subtler danger: people think <code>--privileged</code> means root, so they assume containers without it are not root.</li>
+<li>Control or at least audit which containers get it, and prefer individual capabilities
+<ul>
+<li>Find what a container needs with <code>capable</code> (eBPF, from <code>libbpf-tools</code>), tracing <code>cap_capable</code> while starting nginx:</li>
+</ul>
+</li>
+</ul>
+<pre class="hl"><code>TIME UID PID COMM CAP NAME AUDIT VERDICT
+18:06:24 0 23745 nginx 21 CAP_SYS_ADMIN 1 allow
+18:06:24 0 23745 nginx 21 CAP_SYS_ADMIN 1 allow
+18:06:24 0 23745 nginx 2 CAP_DAC_READ_SEARCH 1 allow
+18:06:24 0 23745 nginx 2 CAP_DAC_READ_SEARCH 1 allow
+18:06:24 0 23745 nginx 1 CAP_DAC_OVERRIDE 1 allow
+18:06:24 0 23745 nginx 21 CAP_SYS_ADMIN 1 allow
+18:06:24 0 23792 nginx 6 CAP_SETGID 1 allow
+18:06:24 0 23792 nginx 7 CAP_SETUID 1 allow
+</code></pre>
+<ul>
+<li>Then drop everything and add back what is needed:</li>
+</ul>
+<pre class="hl"><code><span class="gp">$ </span>docker<span class="w"> </span>run<span class="w"> </span>--cap-drop<span class="o">=</span>all<span class="w"> </span>--cap-add<span class="o">=</span>&lt;cap1&gt;<span class="w"> </span>--cap-add<span class="o">=</span>&lt;cap2&gt;<span class="w"> </span>&lt;image&gt;<span class="w"> </span>...
+</code></pre>
+<h2 id="mounting-sensitive-directories">Mounting sensitive directories</h2>
+<ul>
+<li>Nothing stops mounting the host root:</li>
+</ul>
+<pre class="hl"><code><span class="gp">$ </span>touch<span class="w"> </span>/ROOT_FOR_HOST
+<span class="gp">$ </span>docker<span class="w"> </span>run<span class="w"> </span>-it<span class="w"> </span>-v<span class="w"> </span>/:/hostroot<span class="w"> </span>ubuntu<span class="w"> </span>bash
+<span class="gp">root@91083a4eca7d:/$ </span>ls<span class="w"> </span>/hostroot/
+<span class="go">ROOT_FOR_HOST etc lib media root srv vagrant</span>
+<span class="go">bin home lib64 mnt run sys var</span>
+<span class="go">...</span>
+</code></pre>
+<ul>
+<li>As root (the ubuntu default), a compromised container has the whole host filesystem. Subtler cases:
+<ul>
+<li><code>/etc</code>: edit the host's <code>/etc/shadow</code>, cron jobs, init or systemd;</li>
+<li><code>/bin</code>, <code>/usr/bin</code>, <code>/usr/sbin</code>: write or overwrite host executables;</li>
+<li>host log directories: erase traces;</li>
+<li>Kubernetes <code>/var/log</code>:
+<ul>
+<li>container logs are symlinks from <code>/var/log</code>, and a container can repoint one at any file, so anyone with <code>kubectl logs</code> reads the host filesystem
+<ul>
+<li>It needs root, so <code>runAsNonRoot</code> mitigates it</li>
+</ul>
+</li>
+<li>never allow writable <code>hostPath</code> mounts of <code>/var/log</code>.</li>
+</ul>
+</li>
+</ul>
+</li>
+</ul>
+<p><img src="/book-digest/container-security/img/cs-11-mounts.svg" alt="Host mounts that undo isolation" loading="lazy" /></p>
+<ul>
+<li>Kubernetes <code>readOnly</code> mounts may still contain <strong>writable submounts</strong>
+<ul>
+<li>set <code>recursiveReadOnly</code> to enabled (explained by Akihiro Suda on the Kubernetes blog; Docker attempts this by default).</li>
+</ul>
+</li>
+<li>These locations are mainly at risk from root or privileged containers; running non-root or with user namespaces lets ordinary file permissions protect most of them.</li>
+</ul>
+<h2 id="mounting-the-docker-socket">Mounting the Docker socket</h2>
+<ul>
+<li>The <code>docker</code> CLI talks to the root daemon over <code>/var/run/docker.sock</code>
+<ul>
+<li>whoever can write to it can make the daemon run anything, including root containers: <strong>equivalent to root on the host</strong>.</li>
+</ul>
+</li>
+<li>CI tools such as <strong>Jenkins</strong> legitimately mount it to build images, but anyone who can edit a Jenkinsfile can then run commands that may give root on the underlying cluster
+<ul>
+<li>Never run a CI/CD pipeline that mounts the Docker socket in a production cluster.</li>
+</ul>
+</li>
+</ul>
+<h2 id="sharing-namespaces-between-a-container-and-its-host">Sharing namespaces between a container and its host</h2>
+<ul>
+<li><code>--pid=host</code> lets a container see host processes, including every other container's:</li>
+</ul>
+<pre class="hl"><code><span class="gp">$ </span>docker<span class="w"> </span>run<span class="w"> </span>--name<span class="w"> </span>sleep<span class="w"> </span>--rm<span class="w"> </span>-d<span class="w"> </span>alpine<span class="w"> </span>sleep<span class="w"> </span><span class="m">1000</span>
+<span class="go">fa19f51fe07fca8d60454cf8ee32b7e8b7b60b73128e13f6a01751c601280110</span>
+<span class="gp">$ </span>docker<span class="w"> </span>run<span class="w"> </span>--pid<span class="o">=</span>host<span class="w"> </span>--name<span class="w"> </span>alpine<span class="w"> </span>--rm<span class="w"> </span>-it<span class="w"> </span>alpine<span class="w"> </span>sh
+<span class="gp">$ </span>ps<span class="w"> </span><span class="p">|</span><span class="w"> </span>grep<span class="w"> </span>sleep
+<span class="go">30575 root 0:00 sleep 1000</span>
+<span class="go">30738 root 0:00 grep sleep</span>
+</code></pre>
+<ul>
+<li><code>kill -9 &lt;pid&gt;</code> from the second container can even kill the first container's <code>sleep</code>.</li>
+</ul>
+<p><img src="/book-digest/container-security/img/cs-11-pidhost.svg" alt="--pid=host" loading="lazy" /></p>
+<h2 id="sidecar-containers">Sidecar containers</h2>
+<ul>
+<li>A <strong>sidecar</strong> is deliberately given some of an application container's namespaces to take over shared functionality.</li>
+<li>Libraries work only within one language (or via bindings and foreign function interfaces)
+<ul>
+<li>a containerised sidecar can be in any language and can even instrument third-party containers (Figure 11-1).</li>
+</ul>
+</li>
+</ul>
+<p><img src="/book-digest/container-security/img/cs-11-sidecar.svg" alt="Sidecars" loading="lazy" /></p>
+<ul>
+<li>Common uses:
+<ul>
+<li><strong>service mesh</strong> sidecars handle networking, such as enforcing mutual TLS for every connection, so teams need not reimplement it (chapter 12);</li>
+<li><strong>observability</strong> sidecars for logs, traces and metrics (Prometheus, OpenTelemetry);</li>
+<li><strong>security</strong> sidecars policing executables and connections (Rice once wrote about Aqua's MicroEnforcer on AWS Fargate).</li>
+</ul>
+</li>
+</ul>
+<h3 id="deploying-sidecars">Deploying sidecars</h3>
+<ul>
+<li>Kubernetes treats them as first-class:
+<ul>
+<li>a pod's containers share a network namespace, can share volumes, and are scheduled and restarted together</li>
+<li>Istio, Linkerd and Vault inject sidecars with a <strong>MutatingAdmissionWebhook</strong> that edits pod specs at creation.</li>
+</ul>
+</li>
+<li>AWS ECS and Fargate support them through multi-container Task Definitions with a shared network namespace and volumes.</li>
+<li>Docker has no native support, but Docker Compose can define containers sharing a network namespace.</li>
+</ul>
+<h3 id="sidecar-limitations">Sidecar limitations</h3>
+<ul>
+<li>One extra container per application container consumes resources, and each needs its own copy of shared configuration and routing tables.</li>
+<li>The sidecar's life cycle is tied to the workload: upgrading it restarts the workload, and start-up ordering issues complicate operations.</li>
+<li>These pushed the industry towards <strong>sidecarless</strong> tools, often using eBPF to instrument a whole machine (chapter 15).</li>
+</ul>
+<h2 id="debug-containers">Debug containers</h2>
+<ul>
+<li><code>kubectl debug</code> attaches <strong>ephemeral containers</strong> to a running pod for troubleshooting; they can run arbitrary code, so treat them as high-risk privileged tools:
+<ul>
+<li>restrict them to trusted users;</li>
+<li>audit-log their use thoroughly;</li>
+<li>clean them up automatically after a time.</li>
+</ul>
+</li>
+</ul>
+<h2 id="summary-points">Summary points</h2>
+<ul>
+<li>Every risky option exists for good reasons (host mounts, root, <code>--privileged</code>), but minimise them and use tools to spot them.</li>
+<li>In multitenant environments be especially strict: a privileged container can reach every container on its host whatever their Kubernetes namespace.</li>
+<li>Defaults to aim for: non-root user, no privilege escalation, dropped capabilities, no sensitive mounts or Docker socket, no host namespaces. Networking comes next.</li>
+</ul>
+<details class="callout c-note"><summary>Terms to carry forward</summary><div class="callout-body">
+<ul>
+<li><strong>runAsNonRoot / --user / USER</strong>: ways to avoid root containers.</li>
+<li><strong>no-new-privileges / allowPrivilegeEscalation: false</strong>: blocks setuid escalation.</li>
+<li><strong>Rootless containers</strong>: user namespace mapping a host user to root inside.</li>
+<li><strong>--privileged</strong>: all capabilities; prefer <code>--cap-drop=all</code> plus specific <code>--cap-add</code>.</li>
+<li><strong>CAP_SYS_ADMIN</strong>: the broadest capability (namespaces, mounts).</li>
+<li><strong>Docker socket</strong>: <code>/var/run/docker.sock</code>, root-equivalent access.</li>
+<li><strong>Sidecar / MutatingAdmissionWebhook</strong>: shared-namespace helper container / how it is injected.</li>
+<li><strong>Ephemeral debug container</strong>: <code>kubectl debug</code>, high risk.</li>
+</ul>
+</div></details>
+<h2 id="q-a">Q&amp;A</h2>
+<h2 id="source">Source</h2>
+<ul>
+<li>Liz Rice, <em>Container Security</em>, 2nd edition (O'Reilly Media, 2025; ISBN 979-8-341-62770-3), chapter 11: <a href="https://learning.oreilly.com/library/view/container-security-2nd/9798341627697/ch11.html" target="_blank" rel="noopener noreferrer">https://learning.oreilly.com/library/view/container-security-2nd/9798341627697/ch11.html</a></li>
+<li>Rootless Containers: <a href="https://rootlesscontaine.rs" target="_blank" rel="noopener noreferrer">https://rootlesscontaine.rs</a></li>
+<li>Nginx unprivileged image: <a href="https://hub.docker.com/r/nginxinc/nginx-unprivileged" target="_blank" rel="noopener noreferrer">https://hub.docker.com/r/nginxinc/nginx-unprivileged</a></li>
+<li>Kubernetes recursive read-only mounts: <a href="https://kubernetes.io/blog/2024/04/23/recursive-read-only-mounts/" target="_blank" rel="noopener noreferrer">https://kubernetes.io/blog/2024/04/23/recursive-read-only-mounts/</a></li>
+<li>eBPF: <a href="https://ebpf.io" target="_blank" rel="noopener noreferrer">https://ebpf.io</a></li>
+</ul>
+<h2 id="related">Related</h2>
+<ul>
+<li><a href="/book-digest/container-security/cs-10-strengthening-container-isolation/">Container Security 10: Strengthening Container Isolation</a></li>
+<li><a href="/book-digest/container-security/cs-12-container-network-security/">Container Security 12: Container Network Security</a></li>
+</ul>
+<nav class="pager"><a href="/book-digest/container-security/cs-10-strengthening-container-isolation/">&larr; Container Security 10: Strengthening Container Isolation</a><a href="/book-digest/container-security/">Contents</a><a href="/book-digest/container-security/cs-12-container-network-security/">Container Security 12: Container Network Security &rarr;</a></nav></main>
+<style>
+main img{cursor:zoom-in}
+#zb{position:fixed;inset:0;background:rgba(0,0,0,.92);z-index:9999;display:none;touch-action:none;overflow:hidden}
+#zb img{position:absolute;left:0;top:0;transform-origin:0 0;max-width:none;background:#fff;border-radius:6px;user-select:none;-webkit-user-drag:none;cursor:grab}
+#zx{position:fixed;top:10px;right:12px;z-index:10000;display:none;font:600 15px system-ui;color:#fff;background:rgba(255,255,255,.18);border:0;border-radius:20px;padding:8px 14px}
+</style>
+<div id="zb"></div><button id="zx" aria-label="Close">Close</button>
+<script>
+(function(){
+var zb=document.getElementById('zb'),zx=document.getElementById('zx'),im=null,s=1,x=0,y=0,mn=1,P={},d0=0,s0=1,last=0,moved=false;
+function ap(){im.style.transform='translate('+x+'px,'+y+'px) scale('+s+')';}
+function fit(){var W=zb.clientWidth,H=zb.clientHeight,w=im.naturalWidth||W,h=im.naturalHeight||H;mn=Math.min(W/w,H/h,1);im.style.width=w+'px';im.style.height=h+'px';s=mn;x=(W-w*s)/2;y=(H-h*s)/2;ap();}
+function clamp(){var W=zb.clientWidth,H=zb.clientHeight,w=im.naturalWidth*s,h=im.naturalHeight*s;x=w<=W?(W-w)/2:Math.min(0,Math.max(W-w,x));y=h<=H?(H-h)/2:Math.min(0,Math.max(H-h,y));}
+function zoomAt(cx,cy,ns){ns=Math.max(mn,Math.min(ns,mn*8));x=cx-(cx-x)*ns/s;y=cy-(cy-y)*ns/s;s=ns;clamp();ap();}
+function open(src,alt){im=new Image();im.alt=alt||'';im.draggable=false;zb.innerHTML='';zb.appendChild(im);zb.style.display='block';zx.style.display='block';document.body.style.overflow='hidden';im.onload=fit;im.src=src;if(im.complete&&im.naturalWidth)fit();}
+function close(){zb.style.display='none';zx.style.display='none';zb.innerHTML='';document.body.style.overflow='';P={};}
+document.addEventListener('click',function(e){var t=e.target;if(t.tagName==='IMG'&&t.closest('main')&&zb.style.display!=='block'){e.preventDefault();open(t.currentSrc||t.src,t.alt);}});
+zx.addEventListener('click',close);
+document.addEventListener('keydown',function(e){if(e.key==='Escape')close();});
+zb.addEventListener('wheel',function(e){e.preventDefault();zoomAt(e.clientX,e.clientY,s*(e.deltaY<0?1.15:1/1.15));},{passive:false});
+zb.addEventListener('pointerdown',function(e){zb.setPointerCapture(e.pointerId);P[e.pointerId]={x:e.clientX,y:e.clientY};moved=false;var k=Object.keys(P);if(k.length===2){var a=P[k[0]],b=P[k[1]];d0=Math.hypot(a.x-b.x,a.y-b.y);s0=s;}});
+zb.addEventListener('pointermove',function(e){if(!P[e.pointerId])return;var k=Object.keys(P),o=P[e.pointerId];if(k.length===1){x+=e.clientX-o.x;y+=e.clientY-o.y;if(Math.abs(e.clientX-o.x)+Math.abs(e.clientY-o.y)>2)moved=true;P[e.pointerId]={x:e.clientX,y:e.clientY};clamp();ap();}else if(k.length===2){P[e.pointerId]={x:e.clientX,y:e.clientY};var a=P[k[0]],b=P[k[1]];moved=true;zoomAt((a.x+b.x)/2,(a.y+b.y)/2,s0*Math.hypot(a.x-b.x,a.y-b.y)/d0);}});
+function up(e){if(!P[e.pointerId])return;var wasOne=Object.keys(P).length===1;delete P[e.pointerId];if(wasOne&&!moved){var n=Date.now();if(n-last<300){zoomAt(e.clientX,e.clientY,s>mn*1.5?mn:mn*3);last=0;}else last=n;}}
+zb.addEventListener('pointerup',up);zb.addEventListener('pointercancel',function(e){delete P[e.pointerId];});
+})();
+</script>
+<script>
+(function(){var d=document.documentElement,b=document.getElementById('th');if(!b)return;
+var mq=window.matchMedia?matchMedia('(prefers-color-scheme: dark)'):null;
+function cur(){return d.getAttribute('data-theme')||(mq&&mq.matches?'dark':'light');}
+function lab(){b.textContent=cur()==='dark'?'Light':'Dark';}
+b.addEventListener('click',function(){var n=cur()==='dark'?'light':'dark';d.setAttribute('data-theme',n);try{localStorage.setItem('theme',n);}catch(e){}lab();});
+if(mq&&mq.addEventListener)mq.addEventListener('change',lab);lab();})();
+</script>
+<script>
+(function(){
+var h=document.documentElement;
+if(!/(^|\s)k(\s|$)/.test(h.className))return;
+try{
+var main=document.querySelector('main');if(!main)return;
+var G=32,W=0,PH=0,pg=0,np=1,fs=1.25,KEY='kpg:'+location.pathname,tm=null;
+function ls(k,v){try{if(v===undefined)return localStorage.getItem(k);localStorage.setItem(k,v);}catch(e){}return null;}
+var s0=parseFloat(ls('kfs'));if(s0>0.8&&s0<2.6)fs=s0;
+var kpn=main.querySelector('#kpn'),dP=kpn?kpn.getAttribute('data-prev'):'',dN=kpn?kpn.getAttribute('data-next'):'',lP=kpn?kpn.getAttribute('data-pl'):'',lN=kpn?kpn.getAttribute('data-nl'):'';
+var kp=document.createElement('div');kp.id='kp';
+while(main.firstChild)kp.appendChild(main.firstChild);
+main.appendChild(kp);
+var f=document.createElement('div');f.id='kf';
+// One bar at the top, so the whole screen below it is for reading: the site's own links (Index, Contents) first, then the page controls
+var nav='',tl=document.querySelectorAll('.top a.btn');
+for(var t=0;t<tl.length;t++){if(tl[t].id==='kt'||tl[t].getAttribute('aria-label'))continue;nav+='<a href="'+tl[t].getAttribute('href')+'">'+(tl[t].textContent||'').replace(/^\s*\u2630\s*/,'')+'</a>';}
+f.innerHTML=nav+'<button id="kfm" type="button">A&minus;</button><button id="kfp" type="button">A+</button><button id="kpv" type="button">&lsaquo; Back</button><span id="kn">1 / 1</span><button id="knx" type="button">Next &rsaquo;</button><a href="?kindle=0">Exit</a>';
+main.parentNode.insertBefore(f,main);
+h.className+=' kp';
+var kn=document.getElementById('kn'),bp=document.getElementById('kpv'),bn=document.getElementById('knx');
+function lay(keep){
+  var fr=np>1?pg/(np-1):0;
+  document.body.style.height=window.innerHeight+'px';
+  document.body.style.fontSize=fs+'em';
+  var cs=getComputedStyle(main);
+  W=Math.floor(main.clientWidth-parseFloat(cs.paddingLeft)-parseFloat(cs.paddingRight));
+  PH=Math.floor(main.clientHeight-parseFloat(cs.paddingTop)-parseFloat(cs.paddingBottom));
+  if(W<100||PH<100)return;
+  kp.style.width=W+'px';kp.style.height=PH+'px';
+  kp.style.webkitColumnWidth=W+'px';kp.style.columnWidth=W+'px';
+  kp.style.webkitColumnGap=G+'px';kp.style.columnGap=G+'px';
+  var im=kp.getElementsByTagName('img');
+  for(var i=0;i<im.length;i++)im[i].style.maxHeight=(PH-12)+'px';
+  var r0=kp.getBoundingClientRect().left,le=kp.lastElementChild,rt=le?le.getBoundingClientRect().right-r0:0;
+  var w=Math.max(kp.scrollWidth,rt);
+  np=Math.max(1,Math.ceil((w+G-4)/(W+G)));
+  pg=keep===false?pg:Math.round(fr*(np-1));
+  pg=Math.max(0,Math.min(np-1,pg));
+}
+function show(){
+  var tx='translateX('+(-pg*(W+G))+'px)';
+  kp.style.webkitTransform=tx;kp.style.transform=tx;
+  kn.textContent=(pg+1)+' / '+np;
+  bp.disabled=pg<=0&&!dP;bn.disabled=pg>=np-1&&!dN;
+  bp.innerHTML=(pg<=0&&dP)?'&lsaquo; Previous '+lP:'&lsaquo; Back';
+  bn.innerHTML=(pg>=np-1&&dN)?'Next '+lN+' &rsaquo;':'Next &rsaquo;';
+  main.scrollLeft=0;main.scrollTop=0;window.scrollTo(0,0);
+  ls(KEY,np>1?String(pg/(np-1)):'0');
+}
+function go(n){pg=Math.max(0,Math.min(np-1,n));show();}
+// At the last page Next goes on to the next chapter (or the next book); at the first page Back goes to the end of the previous one
+function leave(href,toEnd){try{var u=document.createElement('a');u.href=href;ls('kpg:'+u.pathname,toEnd?'1':'0');}catch(e){}location.href=href;}
+function nextP(){if(pg<np-1)go(pg+1);else if(dN)leave(dN,false);}
+function prevP(){if(pg>0)go(pg-1);else if(dP)leave(dP,true);}
+function sched(){clearTimeout(tm);tm=setTimeout(function(){lay(true);show();},60);}
+function toId(id){
+  var el=id&&document.getElementById(id);if(!el)return false;
+  var d=el.getBoundingClientRect().left-kp.getBoundingClientRect().left;
+  go(Math.floor((d+2)/(W+G)));return true;
+}
+function closest(n,sel){
+  var m=Element.prototype.matches||Element.prototype.webkitMatchesSelector||Element.prototype.msMatchesSelector;
+  while(n&&n.nodeType===1){if(m.call(n,sel))return n;n=n.parentNode;}
+  return null;
+}
+lay(false);
+var hid=location.hash?decodeURIComponent(location.hash.slice(1)):'';
+if(!(hid&&toId(hid))){
+  var sv=parseFloat(ls(KEY));
+  if(sv>=0&&sv<=1)pg=Math.round(sv*(np-1));
+  show();
+}
+document.addEventListener('click',function(e){
+  var n=e.target,a=closest(n,'a[href^="#"]');
+  if(a&&closest(a,'#kp')){e.preventDefault();toId(decodeURIComponent(a.getAttribute('href').slice(1)));return;}
+  if(closest(n,'a,button,summary,input,#kf,#zb,#zx,.top')||n.tagName==='IMG')return;
+  if(e.clientX/window.innerWidth<0.3)prevP();else nextP();
+});
+bp.addEventListener('click',prevP);
+bn.addEventListener('click',nextP);
+document.getElementById('kfm').addEventListener('click',function(){fs=Math.max(0.9,Math.round((fs-0.1)*10)/10);ls('kfs',String(fs));lay(true);show();});
+document.getElementById('kfp').addEventListener('click',function(){fs=Math.min(2.4,Math.round((fs+0.1)*10)/10);ls('kfs',String(fs));lay(true);show();});
+document.addEventListener('keydown',function(e){
+  var k=e.key;
+  if(k==='ArrowRight'||k==='PageDown'||k===' ')nextP();
+  else if(k==='ArrowLeft'||k==='PageUp')prevP();
+});
+main.addEventListener('scroll',function(){main.scrollLeft=0;main.scrollTop=0;});
+window.addEventListener('resize',sched);window.addEventListener('orientationchange',sched);window.addEventListener('load',sched);
+document.addEventListener('toggle',sched,true);
+kp.addEventListener('load',function(e){if(e.target&&e.target.tagName==='IMG')sched();},true);
+}catch(err){h.className=h.className.replace(/(^|\s)kp(\s|$)/,' ');}
+})();
+</script></body></html>

@@ -1,0 +1,577 @@
+<!doctype html>
+<html lang="en-GB"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex,nofollow,noarchive,nosnippet">
+<meta name="referrer" content="no-referrer">
+<title>Container Security 15: Container Runtime Protection</title>
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/book-digest/style.css">
+<script>
+(function(){var d=document.documentElement,q=location.search,m=null;
+try{var th=localStorage.getItem('theme');if(th=='dark'||th=='light')d.setAttribute('data-theme',th);}catch(e){}
+try{if(/[?&]kindle=1/.test(q)){localStorage.setItem('kmode','1');document.cookie='kmode=1;path=/book-digest;max-age=31536000';}
+else if(/[?&]kindle=0/.test(q)){localStorage.setItem('kmode','0');document.cookie='kmode=0;path=/book-digest;max-age=31536000';}}catch(e){}
+try{m=localStorage.getItem('kmode');}catch(e){}
+if(m===null){var c=document.cookie.match(/(?:^|; )kmode=(\d)/);if(c)m=c[1];}
+if(/[?&]kindle=1/.test(q))m='1';else if(/[?&]kindle=0/.test(q))m='0';
+if(m==='1'||(m!=='0'&&/Kindle|Silk|KF[A-Z]{2,}|Kobo/i.test(navigator.userAgent))){d.className+=' k';d.setAttribute('data-theme','light');}})();
+</script></head><body>
+<div class="top"><a class="btn" href="/book-digest/">&#9776; Index</a><a class="btn" href="/book-digest/container-security/">Contents</a><span class="ttl">Container Security</span><span class="sp"></span><a class="btn" href="/book-digest/container-security/cs-14-passing-secrets-to-containers/" aria-label="Previous">&lsaquo; Prev</a><a class="btn" href="/book-digest/container-security/cs-16-containers-and-the-owasp-top-10/" aria-label="Next">Next &rsaquo;</a><button class="btn" id="th" type="button" title="Switch between light and dark theme">Dark</button><a class="btn" id="kt" href="?kindle=1" title="Page-turning view for e-readers">Kindle</a></div>
+<main>
+<div id="kpn" hidden data-prev="/book-digest/container-security/cs-14-passing-secrets-to-containers/" data-pl="chapter" data-next="/book-digest/container-security/cs-16-containers-and-the-owasp-top-10/" data-nl="chapter"></div><h1 id="container-security-15-container-runtime-protection">Container Security 15: Container Runtime Protection</h1>
+<p>Source: Liz Rice, <em>Container Security</em>, 2nd edition (O'Reilly, 2025), chapter 15. Previous: <a href="/book-digest/container-security/cs-14-passing-secrets-to-containers/">Container Security 14: Passing Secrets to Containers</a>. Next: <a href="/book-digest/container-security/cs-16-containers-and-the-owasp-top-10/">Container Security 16: Containers and the OWASP Top 10</a>.</p>
+<div class="callout c-abstract"><div class="callout-title">Takeaways</div><div class="callout-body">
+<ul>
+<li>A microservice image does one small job, so you can write a <strong>runtime profile</strong> of its expected network traffic, executables, file access and user IDs, and flag anything else.</li>
+<li><strong>Drift prevention</strong> allows only executables fingerprinted in the scanned image; modern tools also catch <strong>fileless</strong> execution.</li>
+<li>LD_PRELOAD, ptrace and static seccomp/AppArmor/SELinux all fall short; the shared <strong>kernel</strong> is the ideal vantage point, and <strong>eBPF</strong> makes in-kernel tools safe.</li>
+<li><strong>Falco</strong> detects (rules matched in user space); <strong>Tetragon</strong> filters and can <strong>enforce synchronously in the kernel</strong> (e.g. SIGKILL); Tracee and Inspektor Gadget help too.</li>
+<li>Choose prevention versus alerting per behaviour, <strong>quarantine</strong> rather than kill to keep evidence, and push eBPF policies to watch for new vulnerabilities before patches land.</li>
+</ul>
+</div></div>
+<h2 id="introduction">Introduction</h2>
+<ul>
+<li>Chapter 10's seccomp, AppArmor and SELinux act at run time; this chapter covers more dynamic tools that detect suspicious activity with per-workload policies.</li>
+<li><strong>Security observability</strong>
+<ul>
+<li>means logs, metrics and tooling that show security-relevant events</li>
+<li>modern tools include container and Kubernetes identity, so events map to a workload, and some can enforce.</li>
+</ul>
+</li>
+<li>Small components with well-defined interfaces are easier to design, test and also <strong>secure</strong>.</li>
+</ul>
+<h2 id="container-image-runtime-policies">Container image runtime policies</h2>
+<ul>
+<li>Every container from an image should behave the same, so define a profile per <strong>image</strong> and police all its containers (per <strong>pod</strong> in Kubernetes, which is containers sharing a network namespace, same mechanisms).</li>
+<li>Running example: the ecommerce <strong>product search</strong> microservice from chapter 12, which takes search terms and queries the product database.</li>
+</ul>
+<h3 id="network-traffic">Network traffic</h3>
+<ul>
+<li>It needs inbound web requests from one ingress or load balancer, and outbound connections to the product database; little else besides logging or health checks.</li>
+<li>Network policies (chapter 12) can allow only those, and a Layer 7 policy might require HTTP <code>GET</code>.</li>
+<li>Some tools <strong>record</strong> traffic over time to build a normal profile and convert it to policies.</li>
+</ul>
+<h3 id="executables">Executables</h3>
+<ul>
+<li>If the service is one Go binary, <code>productsearch</code>, that should be the only executable; anything else is an anomaly and possibly an attack.</li>
+<li>Even in Python or Ruby: if it never shells out, <code>bash</code>, <code>sh</code> or <code>zsh</code> appearing is alarming.</li>
+<li>This assumes <strong>immutable</strong> containers with no production shells: an attacker's reverse shell and an administrator's &quot;maintenance&quot; shell look much the same.</li>
+<li>Include every dependency in the image (you cannot scan what is not there)
+<ul>
+<li>Immutability enables <strong>drift prevention</strong>: a new process may run only if its file existed in the scanned image, checked by <strong>file fingerprint</strong>, not file name, so a disguised injected binary fails.</li>
+</ul>
+</li>
+<li><strong>Fileless execution</strong> runs code from memory, never written to disk, often to evade malware scanners; modern runtime tools spot it.</li>
+</ul>
+<h3 id="file-access">File access</h3>
+<ul>
+<li>The service itself may only write logs and read a database secret, but runtimes load many more files. <code>opensnoop</code> on a simple <code>cat</code>:</li>
+</ul>
+<pre class="hl"><code>PID COMM FD ERR PATH
+45883 cat 3 0 /etc/ld.so.cache
+45883 cat 3 0 /lib/aarch64-linux-gnu/libc.so.6
+45883 cat 3 0 /usr/lib/locale/locale-archive
+... over 20 more file access attempts ...
+45883 cat -1 2 /usr/lib/locale/C.UTF-8/LC_CTYPE
+45883 cat 3 0 /usr/lib/locale/C.utf8/LC_CTYPE
+45883 cat 3 0 myfile
+</code></pre>
+<ul>
+<li>Hand-written file policies easily miss such files; some tools profile running containers automatically and alert or block outside the profile.</li>
+<li>A generic approach marks <strong>sensitive files</strong> for every workload:
+<ul>
+<li>log all access to <code>/etc/shadow</code> (password data), perhaps block writes;</li>
+<li>in Kubernetes protect <code>/etc/kubernetes/manifests</code> from writes, to stop unwanted static pods.</li>
+</ul>
+</li>
+</ul>
+<h3 id="user-and-group-ids">User and group IDs</h3>
+<ul>
+<li>A container doing one job likely needs one identity (non-root, chapter 11); a different identity is a red flag, and unexpected <strong>root</strong> is privilege escalation.</li>
+<li>Control the intended user with scanning and admission control, and for defence in depth have a runtime tool spot processes changing user or group.</li>
+</ul>
+<p><img src="/book-digest/container-security/img/cs-15-profile.svg" alt="Runtime profile" loading="lazy" /></p>
+<h3 id="ai-for-generating-runtime-policies">AI for generating runtime policies</h3>
+<ul>
+<li>At the first edition, AI writing runtime profiles was science fiction
+<ul>
+<li>now LLM coding tools are exploding, with mixed but promising results. Rice expects AI tools to work out needed executables, files, privileges and connections soon, perhaps already.</li>
+</ul>
+</li>
+<li>Some companies already promise autonomous segmentation and exploit protection with policies generated from observed behaviour and vulnerability research.</li>
+</ul>
+<h2 id="technology-options-for-runtime-security">Technology options for runtime security</h2>
+<h3 id="ld-preload">LD_PRELOAD</h3>
+<ul>
+<li><code>/etc/ld.so.cache</code> (first in the <code>cat</code> output) caches dynamic libraries
+<ul>
+<li><strong>LD_PRELOAD</strong> injects custom code in place of shared libraries, so a tool can wrap standard C library functions, including syscall wrappers.</li>
+</ul>
+</li>
+<li>Drawbacks:
+<ul>
+<li>only works on <strong>dynamically linked</strong> programs: a static attacker payload walks past it, and Go or Rust binaries are often static, so the tool is blind to them;</li>
+<li>malicious code can change LD_PRELOAD to bypass it;</li>
+<li>containers use different C libraries (glibc, musl, custom versions), hard to wrap robustly.</li>
+</ul>
+</li>
+<li>It performs well and underpinned early commercial container tools, but with eBPF and Go/Rust it no longer stands up.</li>
+</ul>
+<h3 id="ptrace">ptrace</h3>
+<ul>
+<li>The <code>ptrace</code> syscall lets a process observe and control another, the basis of debuggers; it could watch every syscall. Problems:
+<ul>
+<li>every caught breakpoint forces a <strong>context switch</strong> to the tracer, heavy overhead;</li>
+<li>a traced process can detect it;</li>
+<li>it can read memory or inject code, so it needs <code>CAP_SYS_PTRACE</code>, not granted to containers by default (so it does not work in rootless containers by default);</li>
+<li>many distributions limit it to direct children (<code>/proc/sys/kernel/yama/ptrace_scope</code> = 1).</li>
+</ul>
+</li>
+<li>Fine for debugging (Rice's talk &quot;Debuggers from Scratch&quot;), not a serious contender for security tooling.</li>
+</ul>
+<h3 id="seccomp-apparmor-and-selinux">Seccomp, AppArmor and SELinux</h3>
+<ul>
+<li>Useful in depth (chapter 10) but short of modern tooling:
+<ul>
+<li><strong>static</strong>
+<ul>
+<li>policies with limited filtering: seccomp by syscall number and basic arguments, AppArmor and SELinux by paths or labels</li>
+<li>not container-aware, so &quot;allow in container A but not B&quot; is hard</li>
+</ul>
+</li>
+<li>no <strong>observability</strong>: at best a &quot;blocked&quot; log without container or Kubernetes identity or context, little use for incident response;</li>
+<li>a malicious process can stay within its profile: privilege escalation, fileless execution and lateral movement are practically invisible.</li>
+</ul>
+</li>
+<li>Their shared strength: they run in the kernel, which sees all containers.</li>
+</ul>
+<p><img src="/book-digest/container-security/img/cs-15-techniques.svg" alt="Techniques compared" loading="lazy" /></p>
+<h3 id="kernel-based-runtime-security">Kernel-based runtime security</h3>
+<ul>
+<li>All containers share one kernel
+<ul>
+<li>applications make syscalls for files, network and memory, and the kernel creates processes and checks privileges, all security-relevant
+<ul>
+<li>The kernel is the ideal place for tooling (Figure 15-1), with a <strong>life cycle independent</strong> of containers, unlike sidecars.</li>
+</ul>
+</li>
+</ul>
+</li>
+</ul>
+<p><img src="/book-digest/container-security/img/cs-15-kernel.svg" alt="Shared kernel" loading="lazy" /></p>
+<ul>
+<li>Kernel <strong>modules</strong> were the old way to extend it, but they are brittle and a crash brings down the machine
+<ul>
+<li>the kernel itself is heavily tested (RHEL 9, widely used in 2025, is based on the 2021 5.14 kernel) while any module is used by a tiny fraction of users
+<ul>
+<li>Many organisations avoid or ban modules.</li>
+</ul>
+</li>
+</ul>
+</li>
+<li><strong>eBPF</strong> programs are verified at load time so cannot crash the kernel (chapter 11).</li>
+</ul>
+<h3 id="ebpf-for-runtime-security">eBPF for runtime security</h3>
+<ul>
+<li>eBPF programs attach to kernel events, report to user space, and now can <strong>block events or kill processes</strong>.</li>
+<li>Watch process launches with <code>execsnoop</code> (from <code>libbpf-tools</code>, like <code>capable</code>), as root:</li>
+</ul>
+<pre class="hl"><code><span class="gp">$ </span>sudo<span class="w"> </span>execsnoop
+</code></pre>
+<ul>
+<li>Then in another terminal:</li>
+</ul>
+<pre class="hl"><code><span class="gp">$ </span>docker<span class="w"> </span>run<span class="w"> </span>--rm<span class="w"> </span>-d<span class="w"> </span>--name<span class="w"> </span>nginx<span class="w"> </span>nginx
+</code></pre>
+<pre class="hl"><code>PCOMM PID PPID ARGS
+docker 43495 38722 /usr/bin/docker run --rm -d --name nginx nginx
+containerd-shim 43505 744 /usr/local/bin/containerd-shim-runc-v2
+    -namespace moby -address /run/containerd/containerd.sock -publish-binary
+    /usr/local/bin/containerd -id 27bfa...e2357 start
+containerd-shim 43513 43505 /usr/local/bin/containerd-shim-runc-v2
+    -namespace moby -id 27bfa...e2357 -address /run/containerd/containerd.sock
+runc 43524 43513 /usr/local/bin/runc ... create
+    --bundle /run/containerd/io.containerd.runtime.v2.task/moby/27bfa...e2357
+    --pid-file /run/containerd/io…task/moby/27bfa...e2357/init.pid 27bfa...e2357
+...
+iptables 43543 3127 /usr/sbin/iptables --wait -t raw -C PREROUTING
+    -d 172.17.0.3 ! -i docker0 -j DROP
+iptables 43545 3127 /usr/sbin/iptables --wait -t raw -A PREROUTING
+    -d 172.17.0.3 ! -i docker0 -j DROP
+...
+runc 43555 43513 /usr/local/bin/runc ... start 27bfa...e2357
+docker-entrypoi 43537 43513 /docker-entrypoint.sh nginx -g daemon off;
+find 43561 43537 /usr/bin/find /docker-entrypoint.d/ ...
+...
+nginx 43537 43513 /usr/sbin/nginx -g daemon off;
+</code></pre>
+<ol>
+<li>The <code>docker</code> command just run.</li>
+<li><code>containerd-shim</code>, child of PID 744 (<code>containerd</code>), sits between containerd and runc so the container keeps running if containerd restarts.</li>
+<li><code>runc create</code> from an OCI bundle (root filesystem plus <code>config.json</code>); its <code>init.pid</code> holds 43537.</li>
+<li>PID 3127, the Docker daemon, adds iptables rules for the container's IP, 172.17.0.3.</li>
+<li><code>runc start</code> starts it.</li>
+<li><code>docker-entrypoint.sh nginx</code>, matching <code>process.args</code> in <code>config.json</code>, PID 43537.</li>
+<li>A <code>find</code> locating configuration scripts, causing 16 more processes.</li>
+<li>Finally the <code>nginx</code> daemon.</li>
+</ol>
+<ul>
+<li>Takeaways:
+<ul>
+<li>host eBPF tools see processes <strong>inside</strong> containers, because containers use the host kernel;</li>
+<li>initialisation runs a burst of processes, then only <code>nginx</code> is expected; <code>find</code> later might mean an attacker searching the filesystem.</li>
+</ul>
+</li>
+<li><code>docker exec -it nginx ls</code> appears too:</li>
+</ul>
+<pre class="hl"><code>ls 43889 43877 0 /usr/bin/ls
+</code></pre>
+<ul>
+<li>A cryptominer started in the container should be reported or prevented, without alerts for normal nginx start-up: tools compare launched executables with the workload's policy.</li>
+</ul>
+<h2 id="container-runtime-security-tools">Container runtime security tools</h2>
+<ul>
+<li>Container-aware tools today are eBPF-based:
+<ul>
+<li><strong>Falco</strong> is probably the most widely adopted open source one</li>
+<li><strong>Tetragon</strong> (Cilium project) is gaining ground, plus <strong>Tracee</strong></li>
+<li><strong>Inspektor Gadget</strong> and commercial options.</li>
+</ul>
+</li>
+</ul>
+<h3 id="falco">Falco</h3>
+<ul>
+<li>A CNCF graduated project collecting events via eBPF or a kernel module (Figure 15-2).</li>
+<li>Large community rule sets, e.g. for NIST or PCI DSS breaches; Kubernetes events are enriched with pod and container names, labels, annotations and namespaces.</li>
+<li>Events are collected in the kernel but <strong>parsed and matched in user space</strong>; no enforcement beyond a user-space reaction such as killing the process.</li>
+<li>Sysdig, which created Falco, sells Sysdig Secure with a UI and policy management.</li>
+</ul>
+<p><img src="/book-digest/container-security/img/cs-15-falco.svg" alt="Falco components" loading="lazy" /></p>
+<h3 id="cilium-tetragon">Cilium Tetragon</h3>
+<ul>
+<li>From the Cilium project, long co-developed with eBPF itself. Events carry Kubernetes identity plus <strong>timing</strong> and <strong>process ancestry</strong>, invaluable for forensics. Advanced capabilities:
+<ul>
+<li><strong>in-kernel filtering</strong>:
+<ul>
+<li>policy matching happens in the kernel, so only notable events reach the user-space agent (which forwards to an event store or <strong>SIEM</strong>)</li>
+<li>much better performance</li>
+</ul>
+</li>
+<li><strong>LSM API</strong>: the hooks AppArmor uses, but with eBPF for dynamic policies, e.g. applied to new containers as they appear;</li>
+<li><strong>enforcement</strong>: report, override a return value, or kill the process.</li>
+</ul>
+</li>
+<li>Policies are Kubernetes custom resources in YAML, but Tetragon also runs on bare metal, VMs and non-Kubernetes containers. A SIGKILL policy:</li>
+</ul>
+<pre class="hl"><code><span class="c1"># example TracingPolicy</span>
+<span class="nt">apiVersion</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">cilium.io/v1alpha1</span>
+<span class="nt">kind</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">TracingPolicy</span>
+<span class="nt">metadata</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="s">"example"</span>
+<span class="nt">spec</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">kprobes</span><span class="p">:</span>
+<span class="w">  </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">call</span><span class="p">:</span><span class="w"> </span><span class="s">"security_file_permission"</span>
+<span class="w">    </span><span class="nt">syscall</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">false</span>
+<span class="w">    </span><span class="nt">args</span><span class="p">:</span>
+<span class="w">    </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">index</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">0</span>
+<span class="w">      </span><span class="nt">type</span><span class="p">:</span><span class="w"> </span><span class="s">"file"</span>
+<span class="w">    </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">index</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">1</span>
+<span class="w">      </span><span class="nt">type</span><span class="p">:</span><span class="w"> </span><span class="s">"int"</span><span class="w"> </span><span class="c1"># 0x04 is MAY_READ, 0x02 is MAY_WRITE</span>
+<span class="w">    </span><span class="nt">selectors</span><span class="p">:</span>
+<span class="w">    </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">matchArgs</span><span class="p">:</span>
+<span class="w">      </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">index</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">0</span>
+<span class="w">        </span><span class="nt">operator</span><span class="p">:</span><span class="w"> </span><span class="s">"Equal"</span>
+<span class="w">        </span><span class="nt">values</span><span class="p">:</span>
+<span class="w">        </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="s">"/tmp/liz"</span>
+<span class="w">      </span><span class="nt">matchActions</span><span class="p">:</span>
+<span class="w">      </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">action</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">Sigkill</span>
+</code></pre>
+<ol>
+<li>Attach to <code>security_file_permission()</code>, an LSM API function called on every read or write access, which decides whether to permit it.</li>
+<li>Its arguments: a pointer to the kernel file structure, and the read/write mask.</li>
+<li>Act only when the file is <code>/tmp/liz</code>.</li>
+<li>Then send <strong>SIGKILL</strong> to the process (and report the event).</li>
+</ol>
+<ul>
+<li>The eBPF program compares and kills <strong>in the kernel</strong>, with no user-space transition, so the out-of-policy access never completes (Figure 15-3).</li>
+</ul>
+<p><img src="/book-digest/container-security/img/cs-15-tetragon.svg" alt="Tetragon enforcement" loading="lazy" /></p>
+<ul>
+<li>Tetragon exports Prometheus metrics for Grafana or Splunk. Rice's employer, Isovalent (now part of Cisco), sells an enterprise distribution.</li>
+</ul>
+<h3 id="tracee">Tracee</h3>
+<ul>
+<li>eBPF-based, open source, from Rice's former employer <strong>Aqua Security</strong>: detection without enforcement like Falco, and some in-kernel filtering like Tetragon, though less sophisticated.</li>
+</ul>
+<h3 id="inspektor-gadget">Inspektor Gadget</h3>
+<ul>
+<li>A CNCF project of eBPF &quot;gadgets&quot; for observing and debugging Kubernetes workloads; no detection or enforcement, but security-useful gadgets:
+<ul>
+<li>execution monitoring;</li>
+<li>network tracing;</li>
+<li>syscall tracing;</li>
+<li>capabilities monitoring;</li>
+<li>file access auditing.</li>
+</ul>
+</li>
+<li>Attach to a running pod during a live incident, or baseline normal behaviour to write a Tetragon policy, Falco rule or seccomp profile.</li>
+</ul>
+<h2 id="prevention-or-alerting">Prevention or alerting</h2>
+<ul>
+<li>What should happen on anomalous behaviour: prevent it, kill the process, or alert a human (or an AI)? It depends on the workload:
+<ul>
+<li>will killing affect users; are there other instances; what if it is a false positive?</li>
+<li>an orchestrator may recreate the container, which gets attacked and killed again: a vicious cycle driven by the desired replica count;</li>
+<li>for a new version, can you roll back?</li>
+</ul>
+</li>
+<li>Any delay can let an attacker do harm:
+<ul>
+<li>Tetragon stops a sensitive file access before it happens, while other tools wait for user space to kill the process, possibly after data has gone</li>
+<li>asking a human is slower still. Prevention beats cure.</li>
+</ul>
+</li>
+<li>Prevention can let the container carry on: a blocked cryptominer never runs while good processes continue.</li>
+<li>Tune responses per behaviour:
+<ul>
+<li>a dropped network packet is never seen by the receiver, so it cannot trigger a bug there (almost certainly; Rice notes timing-dependent code is a theoretical exception);</li>
+<li>a blocked file access returns an error the app may not handle, crashing it, possibly in a rare code path missed in testing
+<ul>
+<li>so alert on most file access and block only the most sensitive files.</li>
+</ul>
+</li>
+</ul>
+</li>
+<li>Also gather <strong>forensics</strong> to learn whether and how an attack happened: Tetragon's execution and file audit trail or Tracee's logging mode, sent to persistent storage
+<ul>
+<li>consider <strong>quarantine</strong> over termination.</li>
+</ul>
+</li>
+</ul>
+<h3 id="quarantining-a-container">Quarantining a container</h3>
+<ul>
+<li>Pausing preserves state. With Docker:
+<ol>
+<li><code>docker pause</code> freezes all processes without killing them;</li>
+<li>optionally <code>docker commit</code> copies the filesystem;</li>
+<li>snapshot any mounted volumes.</li>
+</ol>
+</li>
+<li>Kubernetes has no native pod pause; options:
+<ul>
+<li>a network policy isolating the pod;</li>
+<li><code>kubectl debug</code> to investigate;</li>
+<li>forensic checkpointing via the <strong>Kubelet Checkpoint API</strong> (beta at the time of writing);</li>
+<li><strong>tainting</strong> the node so no new pods are scheduled there.</li>
+</ul>
+</li>
+<li>At least pause or isolate a suspected container to limit exfiltration and lateral movement.</li>
+</ul>
+<p><img src="/book-digest/container-security/img/cs-15-quarantine.svg" alt="Quarantine options" loading="lazy" /></p>
+<h2 id="vulnerability-mitigation">Vulnerability mitigation</h2>
+<ul>
+<li>Fixed images take time to rebuild, test and deploy
+<ul>
+<li>meanwhile eBPF tools such as Tetragon can detect or block exploitation, because policies load into the kernel dynamically and protect all workloads at once.</li>
+</ul>
+</li>
+<li>Example: the 2024 <strong>xz utils backdoor</strong> (CVE-2024-3094) in <code>liblzma</code>, triggerable for remote execution via SSH; <code>sshd</code> must memory-map the library to run it:</li>
+</ul>
+<pre class="hl"><code><span class="c1"># cve-2024-3094-xz-ssh TracingPolicy (excerpt, as printed)</span>
+<span class="nt">apiVersion</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">cilium.io/v1alpha1</span>
+<span class="nt">kind</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">TracingPolicy</span>
+<span class="nt">metadata</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="s">"cve-2024-3094-xz-ssh"</span>
+<span class="nt">spec</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">kprobes</span><span class="p">:</span>
+<span class="w">  </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">call</span><span class="p">:</span><span class="w"> </span><span class="s">"security_mmap_file"</span>
+<span class="nn">...</span>
+<span class="w">    </span><span class="nt">args</span><span class="p">:</span>
+<span class="w">    </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">index</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">0</span>
+<span class="w">      </span><span class="nt">type</span><span class="p">:</span><span class="w"> </span><span class="s">"file"</span>
+<span class="nn">...</span>
+<span class="w">    </span><span class="nt">selectors</span><span class="p">:</span>
+<span class="w">    </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">matchBinaries</span><span class="p">:</span>
+<span class="w">      </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">operator</span><span class="p">:</span><span class="w"> </span><span class="s">"In"</span>
+<span class="w">        </span><span class="nt">values</span><span class="p">:</span>
+<span class="w">        </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="s">"/usr/sbin/sshd"</span>
+<span class="w">      </span><span class="nt">matchArgs</span><span class="p">:</span>
+<span class="w">      </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">index</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">0</span>
+<span class="w">        </span><span class="nt">values</span><span class="p">:</span>
+<span class="w">        </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="s">"liblzma.so.5.6.0"</span>
+<span class="w">        </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="s">"liblzma.so.5.6.1"</span>
+<span class="w">      </span><span class="nt">matchActions</span><span class="p">:</span>
+<span class="w">        </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">action</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">Post</span>
+<span class="w">          </span><span class="nt">rateLimit</span><span class="p">:</span><span class="w"> </span><span class="s">"1m"</span>
+</code></pre>
+<ol>
+<li>Attach to <code>security_mmap_file()</code>, the LSM hook that approves or denies memory-mapping a file.</li>
+<li>Its first argument is the file.</li>
+<li>Only when the mapping process is <code>/usr/sbin/sshd</code>.</li>
+<li>Only for the vulnerable library versions.</li>
+<li>Report (<code>Post</code>), rate-limited to one event a minute; it could block instead.</li>
+</ol>
+<ul>
+<li>Matching happens in the kernel, so the performance impact is negligible (demonstrated in Rice's ContainerDays talk).</li>
+</ul>
+<h2 id="summary-points">Summary points</h2>
+<ul>
+<li>Runtime security observability and enforcement have evolved hugely since the first edition, largely through eBPF: granular, transparent to applications, with little overhead.</li>
+<li>The final chapter maps the OWASP Top 10 risks to container mitigations.</li>
+</ul>
+<details class="callout c-note"><summary>Terms to carry forward</summary><div class="callout-body">
+<ul>
+<li><strong>Runtime profile</strong>: expected network, executables, files and user IDs per image.</li>
+<li><strong>Drift prevention</strong>: only run executables fingerprinted in the scanned image.</li>
+<li><strong>Fileless execution</strong>: running code from memory only.</li>
+<li><strong>Security observability</strong>: identity-rich security events.</li>
+<li><strong>LSM hook</strong>: kernel decision point (e.g. <code>security_file_permission</code>) usable by eBPF.</li>
+<li><strong>In-kernel filtering / synchronous enforcement</strong>: Tetragon's match and SIGKILL without user space.</li>
+<li><strong>Quarantine</strong>: pause or isolate a container to keep evidence.</li>
+</ul>
+</div></details>
+<h2 id="q-a">Q&amp;A</h2>
+<h2 id="source">Source</h2>
+<ul>
+<li>Liz Rice, <em>Container Security</em>, 2nd edition (O'Reilly Media, 2025; ISBN 979-8-341-62770-3), chapter 15: <a href="https://learning.oreilly.com/library/view/container-security-2nd/9798341627697/ch15.html" target="_blank" rel="noopener noreferrer">https://learning.oreilly.com/library/view/container-security-2nd/9798341627697/ch15.html</a></li>
+<li>Falco: <a href="https://falco.org" target="_blank" rel="noopener noreferrer">https://falco.org</a></li>
+<li>Tetragon: <a href="https://tetragon.io" target="_blank" rel="noopener noreferrer">https://tetragon.io</a></li>
+<li>Tracee: <a href="https://github.com/aquasecurity/tracee" target="_blank" rel="noopener noreferrer">https://github.com/aquasecurity/tracee</a></li>
+<li>Inspektor Gadget: <a href="https://inspektor-gadget.io" target="_blank" rel="noopener noreferrer">https://inspektor-gadget.io</a></li>
+<li>CVE-2024-3094: <a href="https://nvd.nist.gov/vuln/detail/CVE-2024-3094" target="_blank" rel="noopener noreferrer">https://nvd.nist.gov/vuln/detail/CVE-2024-3094</a></li>
+</ul>
+<h2 id="related">Related</h2>
+<ul>
+<li><a href="/book-digest/container-security/cs-14-passing-secrets-to-containers/">Container Security 14: Passing Secrets to Containers</a></li>
+<li><a href="/book-digest/container-security/cs-16-containers-and-the-owasp-top-10/">Container Security 16: Containers and the OWASP Top 10</a></li>
+</ul>
+<nav class="pager"><a href="/book-digest/container-security/cs-14-passing-secrets-to-containers/">&larr; Container Security 14: Passing Secrets to Containers</a><a href="/book-digest/container-security/">Contents</a><a href="/book-digest/container-security/cs-16-containers-and-the-owasp-top-10/">Container Security 16: Containers and the OWASP Top 10 &rarr;</a></nav></main>
+<style>
+main img{cursor:zoom-in}
+#zb{position:fixed;inset:0;background:rgba(0,0,0,.92);z-index:9999;display:none;touch-action:none;overflow:hidden}
+#zb img{position:absolute;left:0;top:0;transform-origin:0 0;max-width:none;background:#fff;border-radius:6px;user-select:none;-webkit-user-drag:none;cursor:grab}
+#zx{position:fixed;top:10px;right:12px;z-index:10000;display:none;font:600 15px system-ui;color:#fff;background:rgba(255,255,255,.18);border:0;border-radius:20px;padding:8px 14px}
+</style>
+<div id="zb"></div><button id="zx" aria-label="Close">Close</button>
+<script>
+(function(){
+var zb=document.getElementById('zb'),zx=document.getElementById('zx'),im=null,s=1,x=0,y=0,mn=1,P={},d0=0,s0=1,last=0,moved=false;
+function ap(){im.style.transform='translate('+x+'px,'+y+'px) scale('+s+')';}
+function fit(){var W=zb.clientWidth,H=zb.clientHeight,w=im.naturalWidth||W,h=im.naturalHeight||H;mn=Math.min(W/w,H/h,1);im.style.width=w+'px';im.style.height=h+'px';s=mn;x=(W-w*s)/2;y=(H-h*s)/2;ap();}
+function clamp(){var W=zb.clientWidth,H=zb.clientHeight,w=im.naturalWidth*s,h=im.naturalHeight*s;x=w<=W?(W-w)/2:Math.min(0,Math.max(W-w,x));y=h<=H?(H-h)/2:Math.min(0,Math.max(H-h,y));}
+function zoomAt(cx,cy,ns){ns=Math.max(mn,Math.min(ns,mn*8));x=cx-(cx-x)*ns/s;y=cy-(cy-y)*ns/s;s=ns;clamp();ap();}
+function open(src,alt){im=new Image();im.alt=alt||'';im.draggable=false;zb.innerHTML='';zb.appendChild(im);zb.style.display='block';zx.style.display='block';document.body.style.overflow='hidden';im.onload=fit;im.src=src;if(im.complete&&im.naturalWidth)fit();}
+function close(){zb.style.display='none';zx.style.display='none';zb.innerHTML='';document.body.style.overflow='';P={};}
+document.addEventListener('click',function(e){var t=e.target;if(t.tagName==='IMG'&&t.closest('main')&&zb.style.display!=='block'){e.preventDefault();open(t.currentSrc||t.src,t.alt);}});
+zx.addEventListener('click',close);
+document.addEventListener('keydown',function(e){if(e.key==='Escape')close();});
+zb.addEventListener('wheel',function(e){e.preventDefault();zoomAt(e.clientX,e.clientY,s*(e.deltaY<0?1.15:1/1.15));},{passive:false});
+zb.addEventListener('pointerdown',function(e){zb.setPointerCapture(e.pointerId);P[e.pointerId]={x:e.clientX,y:e.clientY};moved=false;var k=Object.keys(P);if(k.length===2){var a=P[k[0]],b=P[k[1]];d0=Math.hypot(a.x-b.x,a.y-b.y);s0=s;}});
+zb.addEventListener('pointermove',function(e){if(!P[e.pointerId])return;var k=Object.keys(P),o=P[e.pointerId];if(k.length===1){x+=e.clientX-o.x;y+=e.clientY-o.y;if(Math.abs(e.clientX-o.x)+Math.abs(e.clientY-o.y)>2)moved=true;P[e.pointerId]={x:e.clientX,y:e.clientY};clamp();ap();}else if(k.length===2){P[e.pointerId]={x:e.clientX,y:e.clientY};var a=P[k[0]],b=P[k[1]];moved=true;zoomAt((a.x+b.x)/2,(a.y+b.y)/2,s0*Math.hypot(a.x-b.x,a.y-b.y)/d0);}});
+function up(e){if(!P[e.pointerId])return;var wasOne=Object.keys(P).length===1;delete P[e.pointerId];if(wasOne&&!moved){var n=Date.now();if(n-last<300){zoomAt(e.clientX,e.clientY,s>mn*1.5?mn:mn*3);last=0;}else last=n;}}
+zb.addEventListener('pointerup',up);zb.addEventListener('pointercancel',function(e){delete P[e.pointerId];});
+})();
+</script>
+<script>
+(function(){var d=document.documentElement,b=document.getElementById('th');if(!b)return;
+var mq=window.matchMedia?matchMedia('(prefers-color-scheme: dark)'):null;
+function cur(){return d.getAttribute('data-theme')||(mq&&mq.matches?'dark':'light');}
+function lab(){b.textContent=cur()==='dark'?'Light':'Dark';}
+b.addEventListener('click',function(){var n=cur()==='dark'?'light':'dark';d.setAttribute('data-theme',n);try{localStorage.setItem('theme',n);}catch(e){}lab();});
+if(mq&&mq.addEventListener)mq.addEventListener('change',lab);lab();})();
+</script>
+<script>
+(function(){
+var h=document.documentElement;
+if(!/(^|\s)k(\s|$)/.test(h.className))return;
+try{
+var main=document.querySelector('main');if(!main)return;
+var G=32,W=0,PH=0,pg=0,np=1,fs=1.25,KEY='kpg:'+location.pathname,tm=null;
+function ls(k,v){try{if(v===undefined)return localStorage.getItem(k);localStorage.setItem(k,v);}catch(e){}return null;}
+var s0=parseFloat(ls('kfs'));if(s0>0.8&&s0<2.6)fs=s0;
+var kpn=main.querySelector('#kpn'),dP=kpn?kpn.getAttribute('data-prev'):'',dN=kpn?kpn.getAttribute('data-next'):'',lP=kpn?kpn.getAttribute('data-pl'):'',lN=kpn?kpn.getAttribute('data-nl'):'';
+var kp=document.createElement('div');kp.id='kp';
+while(main.firstChild)kp.appendChild(main.firstChild);
+main.appendChild(kp);
+var f=document.createElement('div');f.id='kf';
+// One bar at the top, so the whole screen below it is for reading: the site's own links (Index, Contents) first, then the page controls
+var nav='',tl=document.querySelectorAll('.top a.btn');
+for(var t=0;t<tl.length;t++){if(tl[t].id==='kt'||tl[t].getAttribute('aria-label'))continue;nav+='<a href="'+tl[t].getAttribute('href')+'">'+(tl[t].textContent||'').replace(/^\s*\u2630\s*/,'')+'</a>';}
+f.innerHTML=nav+'<button id="kfm" type="button">A&minus;</button><button id="kfp" type="button">A+</button><button id="kpv" type="button">&lsaquo; Back</button><span id="kn">1 / 1</span><button id="knx" type="button">Next &rsaquo;</button><a href="?kindle=0">Exit</a>';
+main.parentNode.insertBefore(f,main);
+h.className+=' kp';
+var kn=document.getElementById('kn'),bp=document.getElementById('kpv'),bn=document.getElementById('knx');
+function lay(keep){
+  var fr=np>1?pg/(np-1):0;
+  document.body.style.height=window.innerHeight+'px';
+  document.body.style.fontSize=fs+'em';
+  var cs=getComputedStyle(main);
+  W=Math.floor(main.clientWidth-parseFloat(cs.paddingLeft)-parseFloat(cs.paddingRight));
+  PH=Math.floor(main.clientHeight-parseFloat(cs.paddingTop)-parseFloat(cs.paddingBottom));
+  if(W<100||PH<100)return;
+  kp.style.width=W+'px';kp.style.height=PH+'px';
+  kp.style.webkitColumnWidth=W+'px';kp.style.columnWidth=W+'px';
+  kp.style.webkitColumnGap=G+'px';kp.style.columnGap=G+'px';
+  var im=kp.getElementsByTagName('img');
+  for(var i=0;i<im.length;i++)im[i].style.maxHeight=(PH-12)+'px';
+  var r0=kp.getBoundingClientRect().left,le=kp.lastElementChild,rt=le?le.getBoundingClientRect().right-r0:0;
+  var w=Math.max(kp.scrollWidth,rt);
+  np=Math.max(1,Math.ceil((w+G-4)/(W+G)));
+  pg=keep===false?pg:Math.round(fr*(np-1));
+  pg=Math.max(0,Math.min(np-1,pg));
+}
+function show(){
+  var tx='translateX('+(-pg*(W+G))+'px)';
+  kp.style.webkitTransform=tx;kp.style.transform=tx;
+  kn.textContent=(pg+1)+' / '+np;
+  bp.disabled=pg<=0&&!dP;bn.disabled=pg>=np-1&&!dN;
+  bp.innerHTML=(pg<=0&&dP)?'&lsaquo; Previous '+lP:'&lsaquo; Back';
+  bn.innerHTML=(pg>=np-1&&dN)?'Next '+lN+' &rsaquo;':'Next &rsaquo;';
+  main.scrollLeft=0;main.scrollTop=0;window.scrollTo(0,0);
+  ls(KEY,np>1?String(pg/(np-1)):'0');
+}
+function go(n){pg=Math.max(0,Math.min(np-1,n));show();}
+// At the last page Next goes on to the next chapter (or the next book); at the first page Back goes to the end of the previous one
+function leave(href,toEnd){try{var u=document.createElement('a');u.href=href;ls('kpg:'+u.pathname,toEnd?'1':'0');}catch(e){}location.href=href;}
+function nextP(){if(pg<np-1)go(pg+1);else if(dN)leave(dN,false);}
+function prevP(){if(pg>0)go(pg-1);else if(dP)leave(dP,true);}
+function sched(){clearTimeout(tm);tm=setTimeout(function(){lay(true);show();},60);}
+function toId(id){
+  var el=id&&document.getElementById(id);if(!el)return false;
+  var d=el.getBoundingClientRect().left-kp.getBoundingClientRect().left;
+  go(Math.floor((d+2)/(W+G)));return true;
+}
+function closest(n,sel){
+  var m=Element.prototype.matches||Element.prototype.webkitMatchesSelector||Element.prototype.msMatchesSelector;
+  while(n&&n.nodeType===1){if(m.call(n,sel))return n;n=n.parentNode;}
+  return null;
+}
+lay(false);
+var hid=location.hash?decodeURIComponent(location.hash.slice(1)):'';
+if(!(hid&&toId(hid))){
+  var sv=parseFloat(ls(KEY));
+  if(sv>=0&&sv<=1)pg=Math.round(sv*(np-1));
+  show();
+}
+document.addEventListener('click',function(e){
+  var n=e.target,a=closest(n,'a[href^="#"]');
+  if(a&&closest(a,'#kp')){e.preventDefault();toId(decodeURIComponent(a.getAttribute('href').slice(1)));return;}
+  if(closest(n,'a,button,summary,input,#kf,#zb,#zx,.top')||n.tagName==='IMG')return;
+  if(e.clientX/window.innerWidth<0.3)prevP();else nextP();
+});
+bp.addEventListener('click',prevP);
+bn.addEventListener('click',nextP);
+document.getElementById('kfm').addEventListener('click',function(){fs=Math.max(0.9,Math.round((fs-0.1)*10)/10);ls('kfs',String(fs));lay(true);show();});
+document.getElementById('kfp').addEventListener('click',function(){fs=Math.min(2.4,Math.round((fs+0.1)*10)/10);ls('kfs',String(fs));lay(true);show();});
+document.addEventListener('keydown',function(e){
+  var k=e.key;
+  if(k==='ArrowRight'||k==='PageDown'||k===' ')nextP();
+  else if(k==='ArrowLeft'||k==='PageUp')prevP();
+});
+main.addEventListener('scroll',function(){main.scrollLeft=0;main.scrollTop=0;});
+window.addEventListener('resize',sched);window.addEventListener('orientationchange',sched);window.addEventListener('load',sched);
+document.addEventListener('toggle',sched,true);
+kp.addEventListener('load',function(e){if(e.target&&e.target.tagName==='IMG')sched();},true);
+}catch(err){h.className=h.className.replace(/(^|\s)kp(\s|$)/,' ');}
+})();
+</script></body></html>

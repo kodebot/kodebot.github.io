@@ -1,0 +1,515 @@
+<!doctype html>
+<html lang="en-GB"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex,nofollow,noarchive,nosnippet">
+<meta name="referrer" content="no-referrer">
+<title>Observability Engineering 12: Acting On and Debugging SLO-Based Alerts</title>
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/book-digest/style.css">
+<script>
+(function(){var d=document.documentElement,q=location.search,m=null;
+try{var th=localStorage.getItem('theme');if(th=='dark'||th=='light')d.setAttribute('data-theme',th);}catch(e){}
+try{if(/[?&]kindle=1/.test(q)){localStorage.setItem('kmode','1');document.cookie='kmode=1;path=/book-digest;max-age=31536000';}
+else if(/[?&]kindle=0/.test(q)){localStorage.setItem('kmode','0');document.cookie='kmode=0;path=/book-digest;max-age=31536000';}}catch(e){}
+try{m=localStorage.getItem('kmode');}catch(e){}
+if(m===null){var c=document.cookie.match(/(?:^|; )kmode=(\d)/);if(c)m=c[1];}
+if(/[?&]kindle=1/.test(q))m='1';else if(/[?&]kindle=0/.test(q))m='0';
+if(m==='1'||(m!=='0'&&/Kindle|Silk|KF[A-Z]{2,}|Kobo/i.test(navigator.userAgent))){d.className+=' k';d.setAttribute('data-theme','light');}})();
+</script></head><body>
+<div class="top"><a class="btn" href="/book-digest/">&#9776; Index</a><a class="btn" href="/book-digest/observability-engineering/">Contents</a><span class="ttl">Observability Engineering</span><span class="sp"></span><a class="btn" href="/book-digest/observability-engineering/oe-11-using-service-level-objectives-for-reliability/" aria-label="Previous">&lsaquo; Prev</a><a class="btn" href="/book-digest/observability-engineering/oe-13-efficient-data-storage-with-retriever/" aria-label="Next">Next &rsaquo;</a><button class="btn" id="th" type="button" title="Switch between light and dark theme">Dark</button><a class="btn" id="kt" href="?kindle=1" title="Page-turning view for e-readers">Kindle</a></div>
+<main>
+<div id="kpn" hidden data-prev="/book-digest/observability-engineering/oe-11-using-service-level-objectives-for-reliability/" data-pl="chapter" data-next="/book-digest/observability-engineering/oe-13-efficient-data-storage-with-retriever/" data-nl="chapter"></div><h1 id="observability-engineering-12-acting-on-and-debugging-slo-based-alerts">Observability Engineering 12: Acting On and Debugging SLO-Based Alerts</h1>
+<p>Source: Majors, Fong-Jones, Miranda (with Parker), <em>Observability Engineering</em>, 2nd edition (O'Reilly, 2026), chapter 12 (Part IV, Observability Technical Deep Dives). Previous: <a href="/book-digest/observability-engineering/oe-11-using-service-level-objectives-for-reliability/">Observability Engineering 11: Using Service Level Objectives for Reliability</a>. Next: <a href="/book-digest/observability-engineering/oe-13-efficient-data-storage-with-retriever/">Observability Engineering 13: Efficient Data Storage with Retriever</a>.</p>
+<div class="callout c-abstract"><div class="callout-title">Takeaways</div><div class="callout-body">
+<ul>
+<li>An <strong>error budget</strong> is the unavailability the business tolerates. With 99.9%, that is 8 h 45 min 57 s a year or 43 min 50 s a month as time, or one failure in a thousand as events. Burn alerts must warn <strong>before</strong> it is empty. Preventive alerting works up to about 99.95%.</li>
+<li>Use a <strong>sliding 30-day window</strong>: fixed windows reset abruptly and do not match customers' memories.</li>
+<li>There are three burn alert models above zero: a <strong>threshold</strong> on remaining budget (crude), <strong>relative burn</strong> (an observed-to-allowed error ratio over a lookback window), and <strong>predictive burn</strong> (extrapolate a baseline over a lookahead window).</li>
+<li>A baseline can extrapolate about <strong>four times</strong> its length: an hour predicts four hours. <strong>Short-term</strong> alerts use only the baseline; <strong>context-aware</strong> alerts add the whole window's history (more accurate, more expensive). Run several horizons and act on any.</li>
+<li><strong>Event-based</strong> SLOs beat time-series ones: a bad minute burns the whole minute, while events burn only the failed share. Brownouts then leave time to act, and raw events let you backfill SLI changes.</li>
+</ul>
+</div></div>
+<h2 id="12-1-alerting-before-the-error-budget-is-empty">12.1 Alerting before the error budget is empty</h2>
+<ul>
+<li>The budget is based on the requests in the period. Subtracting failed (&quot;burned&quot;) requests gives the <strong>remaining budget</strong>. Spending all of it means the SLO is out of compliance.</li>
+<li>The higher the target, the less time you have to react
+<ul>
+<li>Up to about <strong>99.95%</strong> (21 min 54 s of full downtime a month), alerts leave enough time to act first</li>
+<li>Above that, they report and warn rather than prevent; see <em>The Site Reliability Workbook</em>, chapter 5.</li>
+</ul>
+</li>
+</ul>
+<p><img src="/book-digest/observability-engineering/img/oe-12-burn.svg" alt="Figure 12-1 redrawn (schematic): error budget burning over about three weeks" loading="lazy" /></p>
+<h2 id="12-2-framing-time-as-a-sliding-window">12.2 Framing time as a sliding window</h2>
+<p><img src="/book-digest/observability-engineering/img/oe-12-windows.svg" alt="Figure 12-2 redrawn: rolling versus resetting three-day windows" loading="lazy" /></p>
+<ul>
+<li><strong>Fixed</strong> windows follow the calendar (1st to 30th); <strong>sliding</strong> windows cover any trailing 30 days.</li>
+<li><strong>30 days</strong> is the pragmatic length:
+<ul>
+<li>7 or 14 days do not match customer memory or planning cycles;</li>
+<li>with 90 days you could burn 90% of the budget in a day and still meet the SLO, and incidents roll off too slowly.</li>
+</ul>
+</li>
+<li>Fixed windows do not fit how customers feel
+<ul>
+<li>A refund for an outage on the 31st does not make them tolerant of another on the 2nd</li>
+<li>SLOs measure experience, not legal terms, and &quot;human emotions don't magically reset at the end of a calendar month.&quot;</li>
+</ul>
+</li>
+<li>A fixed budget counts down and then resets dramatically
+<ul>
+<li>A sliding window burns or restores a little at each interval: steady low burn never empties it, and a medium dip is paid off over a stable period</li>
+<li>After a fixed reset there is also too little data to forecast.</li>
+</ul>
+</li>
+</ul>
+<h2 id="12-3-forecasting-a-predictive-burn-alert">12.3 Forecasting a predictive burn alert</h2>
+<ul>
+<li>The easiest alert is <strong>zero-level</strong>: the budget is exhausted.</li>
+</ul>
+<div class="callout c-note"><div class="callout-title">When the budget runs out</div><div class="callout-body">
+<p>The team shifts from feature work to stability; overspending can mean long feature freezes. The goal is never to get there (Hidalgo, <em>Implementing Service Level Objectives</em>, on policies). &quot;Planning and forecasting are better methods than heroism.&quot;</p>
+</div></div>
+<h3 id="threshold-crossing-alerts">Threshold-crossing alerts</h3>
+<p><img src="/book-digest/observability-engineering/img/oe-12-threshold.svg" alt="Figure 12-3 redrawn: alert when the remaining budget crosses 30%" loading="lazy" /></p>
+<ul>
+<li>Alert when the remaining budget falls below, say, 30%. This just moves the goalpost: the team acts as if the budget were spent and sits in a feature freeze until it climbs back.</li>
+</ul>
+<h3 id="relative-burn-alerts">Relative burn alerts</h3>
+<p><img src="/book-digest/observability-engineering/img/oe-12-relative.svg" alt="Figure 12-4 redrawn: burn slopes of 1x (normal), 2x (ticket), 4x (page)" loading="lazy" /></p>
+<ul>
+<li>From <em>The Site Reliability Workbook</em> (chapter 5):
+<ul>
+<li>compare observed failures in a lookback window with what the budget allows for that window</li>
+<li>For example, 1x is normal, 2x sustained raises a non-paging alert, and 4x or more pages.</li>
+</ul>
+</li>
+<li>Worked example: 10 million requests a month at 99.9% allows 10,000 failures. There are 2,880 15-minute windows a month, so about 3.4 failures per window at steady state with even traffic.
+<ul>
+<li><strong>4x</strong>: alert if more than 13 requests fail in any trailing 15 minutes.</li>
+<li><strong>20x</strong>: alert above 68.</li>
+</ul>
+</li>
+<li>Unlike a static error-rate threshold, it stays aware of the total expected requests over the whole SLO period, so 1 failure out of 20 at low traffic does not fire
+<ul>
+<li>(The chapter compares this with rate thresholds of 0.1%, 0.3% and 2% &quot;for 1x, 3x, and 20x&quot;, although its worked example uses 4x, which would be 0.4%.)</li>
+</ul>
+</li>
+</ul>
+<h3 id="predictive-burn-alerts">Predictive burn alerts</h3>
+<p><img src="/book-digest/observability-engineering/img/oe-12-predictive.svg" alt="Figures 12-5 and 12-6 redrawn: a baseline window, a lookahead window, and extrapolation to empty" loading="lazy" /></p>
+<ul>
+<li>You need a <strong>lookahead window</strong> (how far ahead you forecast) and a <strong>baseline (lookback) window</strong> (how much recent data you extrapolate from).</li>
+</ul>
+<h4 id="the-lookahead-window">The lookahead window</h4>
+<table>
+<thead>
+<tr>
+<th>Trajectory (99.9% SLO)</th>
+<th>Response</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>on track for 99.88% in a month</td>
+<td>not urgent; fix the next business day</td>
+</tr>
+<tr>
+<td>on track for 98% within an hour</td>
+<td>page now; it could burn a month's, quarter's or year's budget in hours</td>
+</tr>
+</tbody>
+</table>
+<ul>
+<li>Traffic is cyclical: cron jobs on a scale of minutes; daily, weekly and seasonal patterns (holiday retail).
+<ul>
+<li>Extrapolating 30 minutes to days is flappy.</li>
+<li>Waiting a day of data to predict minutes is too slow.</li>
+<li>So the baseline should be the same order of magnitude as the lookahead.</li>
+</ul>
+</li>
+<li>In practice a baseline predicts linearly up to <strong>four times</strong> forward without seasonality compensation: the past hour, extrapolated four times, predicts the next four hours.</li>
+<li>Linear extrapolation is the same idea as capacity planning or a sprint burndown.</li>
+<li><strong>Two methods:</strong>
+<ul>
+<li><strong>short-term (ahistorical)</strong> burn alerts use only the baseline;</li>
+<li><strong>context-aware (historical)</strong> alerts use all good and bad events in the SLO's trailing window.</li>
+</ul>
+</li>
+<li>Choosing between them involves two things:
+<ul>
+<li>cost versus sensitivity and specificity (context-aware is more expensive);</li>
+<li>whether the remaining budget should change urgency (if a burn with 10% left is more urgent than with 90% left, choose context-aware).</li>
+</ul>
+</li>
+<li>&quot;Units&quot; below are the building blocks, either time slices (metrics) or individual events; the examples use one unit per minute.</li>
+</ul>
+<h4 id="short-term-burn-alerts">Short-term burn alerts</h4>
+<ul>
+<li>Record the failed and eligible units in the baseline, assume no earlier errors and typical volume, and compute the time to exhaustion
+<ul>
+<li>Setup: a 99% SLO, a 30-day sliding window, 43,800 units a month, so a budget of <strong>438</strong> failures.</li>
+</ul>
+</li>
+</ul>
+<table>
+<thead>
+<tr>
+<th>Data</th>
+<th>Projection</th>
+<th>Verdict</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>5 failed in the last 6 h</td>
+<td>+20 in the next 24 h = 25</td>
+<td>far under 438 in 24 h</td>
+</tr>
+<tr>
+<td>50 failed in the last 24 h</td>
+<td>+400 over 8 days = 450</td>
+<td>exhausted within 8 days</td>
+</tr>
+</tbody>
+</table>
+<ul>
+<li>Traffic varies. One error overnight at a tenth of median traffic does not mean four in the next day
+<ul>
+<li>the chapter suggests closer to 30 as traffic rises. So use <strong>proportional extrapolation</strong>:</li>
+<li>Linear, with 25 of 50 units failing in the last 6 h: 100 more in 24 h, a total of 105, under 438.</li>
+<li>Proportional: a typical day is 1,440 units; a 50% failure rate for 24 h burns 720, more than 438, so the budget is gone in about half a day. Page now.</li>
+</ul>
+</li>
+</ul>
+<h4 id="context-aware-burn-alerts">Context-aware burn alerts</h4>
+<ul>
+<li>Keep rolling totals of good and bad events over the whole SLO window
+<ul>
+<li>It is expensive: at Honeycomb, small SLO datasets suddenly cost <strong>over $5,000 of AWS Lambda a day</strong>, against tens of dollars for user queries, and caching became essential.</li>
+</ul>
+</li>
+<li>Example: a 99% SLO with a budget of 438. In the past 26 days, 285 of 37,960 units failed; in the past 24 h, 130 of 1,460 failed. Will the budget run out within four days?</li>
+</ul>
+<p><img src="/book-digest/observability-engineering/img/oe-12-adjusted-window.svg" alt="Figure 12-7 redrawn: a 26-day lookback plus 4 projected days makes the 30-day window" loading="lazy" /></p>
+<ol>
+<li>Use a 1-day baseline to project 4 days (the factor of four). The adjusted lookback is 26 days, because 26 + 4 = 30.</li>
+<li>Examine every SLO map entry in the past 26 days and store total events and errors.</li>
+<li>Re-examine the last day to get the baseline failure rate.</li>
+<li>Extrapolate four days at that rate.</li>
+<li>Compute the 30-day window as it would look four days from now.</li>
+<li>Alert if the budget would be exhausted.</li>
+</ol>
+<pre class="hl"><code><span class="c1">// isBurnViolation (book listing): context-aware burn check</span>
+<span class="kd">func</span><span class="w"> </span><span class="nx">isBurnViolation</span><span class="p">(</span>
+<span class="w">  </span><span class="nx">now</span><span class="w"> </span><span class="nx">time</span><span class="p">.</span><span class="nx">Time</span><span class="p">,</span><span class="w"> </span><span class="nx">ba</span><span class="w"> </span><span class="o">*</span><span class="nx">BurnAlertConfig</span><span class="p">,</span><span class="w"> </span><span class="nx">slo</span><span class="w"> </span><span class="o">*</span><span class="nx">SLO</span><span class="p">,</span><span class="w"> </span><span class="nx">tm</span><span class="w"> </span><span class="o">*</span><span class="nx">timeseriesMap</span><span class="p">,</span>
+<span class="p">)</span><span class="w"> </span><span class="kt">bool</span><span class="w"> </span><span class="p">{</span>
+<span class="w">  </span><span class="c1">// For each entry in the map, if it's in our adjusted window, add its totals.</span>
+<span class="w">  </span><span class="c1">// If it's in our projection window, store the rate.</span>
+<span class="w">  </span><span class="c1">// Then project forward and do the SLO calculation.</span>
+<span class="w">  </span><span class="c1">// Then fire off alerts as appropriate.</span>
+
+<span class="w">  </span><span class="c1">// Compute the window we will use to do the projection, with the projection</span>
+<span class="w">  </span><span class="c1">// offset as the earliest bound.</span>
+<span class="w">  </span><span class="nx">pOffset</span><span class="w"> </span><span class="o">:=</span><span class="w"> </span><span class="nx">time</span><span class="p">.</span><span class="nx">Duration</span><span class="p">(</span><span class="nx">ba</span><span class="p">.</span><span class="nx">ExhaustionMinutes</span><span class="o">/</span><span class="nx">lookbackRatio</span><span class="p">)</span><span class="w"> </span><span class="o">*</span><span class="w"> </span><span class="nx">time</span><span class="p">.</span><span class="nx">Minute</span>
+<span class="w">  </span><span class="nx">pWindow</span><span class="w"> </span><span class="o">:=</span><span class="w"> </span><span class="nx">now</span><span class="p">.</span><span class="nx">Add</span><span class="p">(</span><span class="o">-</span><span class="nx">pOffset</span><span class="p">)</span>
+
+<span class="w">  </span><span class="c1">// Set the end of the total window to the beginning of the SLO time period,</span>
+<span class="w">  </span><span class="c1">// plus ExhaustionMinutes.</span>
+<span class="w">  </span><span class="nx">tWindow</span><span class="w"> </span><span class="o">:=</span><span class="w"> </span><span class="nx">now</span><span class="p">.</span><span class="nx">AddDate</span><span class="p">(</span><span class="mi">0</span><span class="p">,</span><span class="w"> </span><span class="mi">0</span><span class="p">,</span><span class="w"> </span><span class="o">-</span><span class="nx">slo</span><span class="p">.</span><span class="nx">TimePeriodDays</span><span class="p">).</span><span class="nx">Add</span><span class="p">(</span>
+<span class="w">    </span><span class="nx">time</span><span class="p">.</span><span class="nx">Duration</span><span class="p">(</span><span class="nx">ba</span><span class="p">.</span><span class="nx">ExhaustionMinutes</span><span class="p">)</span><span class="w"> </span><span class="o">*</span><span class="w"> </span><span class="nx">time</span><span class="p">.</span><span class="nx">Minute</span><span class="p">)</span>
+
+<span class="w">  </span><span class="kd">var</span><span class="w"> </span><span class="nx">runningTotal</span><span class="p">,</span><span class="w"> </span><span class="nx">runningFails</span><span class="w"> </span><span class="kt">int64</span>
+<span class="w">  </span><span class="kd">var</span><span class="w"> </span><span class="nx">projectedTotal</span><span class="p">,</span><span class="w"> </span><span class="nx">projectedFails</span><span class="w"> </span><span class="kt">int64</span>
+<span class="w">  </span><span class="k">for</span><span class="w"> </span><span class="nx">i</span><span class="w"> </span><span class="o">:=</span><span class="w"> </span><span class="nb">len</span><span class="p">(</span><span class="nx">tm</span><span class="p">.</span><span class="nx">Timestamps</span><span class="p">)</span><span class="w"> </span><span class="o">-</span><span class="w"> </span><span class="mi">1</span><span class="p">;</span><span class="w"> </span><span class="nx">i</span><span class="w"> </span><span class="o">&gt;=</span><span class="w"> </span><span class="mi">0</span><span class="p">;</span><span class="w"> </span><span class="nx">i</span><span class="o">--</span><span class="w"> </span><span class="p">{</span>
+<span class="w">    </span><span class="nx">t</span><span class="w"> </span><span class="o">:=</span><span class="w"> </span><span class="nx">tm</span><span class="p">.</span><span class="nx">Timestamps</span><span class="p">[</span><span class="nx">i</span><span class="p">]</span>
+
+<span class="w">    </span><span class="c1">// We can stop scanning backward if we've run off the end.</span>
+<span class="w">    </span><span class="k">if</span><span class="w"> </span><span class="nx">t</span><span class="p">.</span><span class="nx">Before</span><span class="p">(</span><span class="nx">tWindow</span><span class="p">)</span><span class="w"> </span><span class="p">{</span>
+<span class="w">      </span><span class="k">break</span>
+<span class="w">    </span><span class="p">}</span>
+
+<span class="w">    </span><span class="nx">runningTotal</span><span class="w"> </span><span class="o">+=</span><span class="w"> </span><span class="nx">tm</span><span class="p">.</span><span class="nx">Total</span><span class="p">[</span><span class="nx">t</span><span class="p">]</span>
+<span class="w">    </span><span class="nx">runningFails</span><span class="w"> </span><span class="o">+=</span><span class="w"> </span><span class="nx">tm</span><span class="p">.</span><span class="nx">Fails</span><span class="p">[</span><span class="nx">t</span><span class="p">]</span>
+
+<span class="w">    </span><span class="c1">// If we're within the projection window, use this value to project forward,</span>
+<span class="w">    </span><span class="c1">// counting it an extra lookbackRatio times.</span>
+<span class="w">    </span><span class="k">if</span><span class="w"> </span><span class="nx">t</span><span class="p">.</span><span class="nx">After</span><span class="p">(</span><span class="nx">pWindow</span><span class="p">)</span><span class="w"> </span><span class="p">{</span>
+<span class="w">      </span><span class="nx">projectedTotal</span><span class="w"> </span><span class="o">+=</span><span class="w"> </span><span class="nx">lookbackRatio</span><span class="w"> </span><span class="o">*</span><span class="w"> </span><span class="nx">tm</span><span class="p">.</span><span class="nx">Total</span><span class="p">[</span><span class="nx">t</span><span class="p">]</span>
+<span class="w">      </span><span class="nx">projectedFails</span><span class="w"> </span><span class="o">+=</span><span class="w"> </span><span class="nx">lookbackRatio</span><span class="w"> </span><span class="o">*</span><span class="w"> </span><span class="nx">tm</span><span class="p">.</span><span class="nx">Fails</span><span class="p">[</span><span class="nx">t</span><span class="p">]</span>
+<span class="w">    </span><span class="p">}</span>
+<span class="w">  </span><span class="p">}</span>
+
+<span class="w">  </span><span class="nx">projectedTotal</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nx">projectedTotal</span><span class="w"> </span><span class="o">+</span><span class="w"> </span><span class="nx">runningTotal</span>
+<span class="w">  </span><span class="nx">projectedFails</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nx">projectedFails</span><span class="w"> </span><span class="o">+</span><span class="w"> </span><span class="nx">runningFails</span>
+
+<span class="w">  </span><span class="nx">allowedFails</span><span class="w"> </span><span class="o">:=</span><span class="w"> </span><span class="nx">projectedTotal</span><span class="w"> </span><span class="o">*</span><span class="w"> </span><span class="kt">int64</span><span class="p">(</span><span class="nx">slo</span><span class="p">.</span><span class="nx">BudgetPPM</span><span class="p">)</span><span class="w"> </span><span class="o">/</span><span class="w"> </span><span class="kt">int64</span><span class="p">(</span><span class="mf">1e6</span><span class="p">)</span>
+<span class="w">  </span><span class="k">return</span><span class="w"> </span><span class="nx">projectedFails</span><span class="w"> </span><span class="o">!=</span><span class="w"> </span><span class="mi">0</span><span class="w"> </span><span class="o">&amp;&amp;</span><span class="w"> </span><span class="nx">projectedFails</span><span class="w"> </span><span class="o">&gt;=</span><span class="w"> </span><span class="nx">allowedFails</span>
+<span class="p">}</span>
+</code></pre>
+<p><img src="/book-digest/observability-engineering/img/oe-12-context-aware.svg" alt="Figure 12-8 redrawn: 65% remained a day ago, 35% now, empty in under two days" loading="lazy" /></p>
+<ul>
+<li>Result: one day ago 65% of the budget remained (155 of 438 spent); now 35% (285 spent). That is about 30% (130 failures) in one day, so the budget runs out in under two days. Alarm.</li>
+</ul>
+<h3 id="the-baseline-window">The baseline window</h3>
+<ul>
+<li>Too small (15 minutes extrapolated to three days) causes false alarms from blips
+<ul>
+<li>Too large (three days for one hour) catches a critical failure too late</li>
+<li>The factor of four is &quot;generally reliable&quot;: a 24-hour alarm uses the last 6 hours, a 4-hour alarm the last 1 hour.</li>
+</ul>
+</li>
+<li>Several burn alerts with different horizons can fire in an &quot;illogical&quot; order
+<ul>
+<li>A two-hour alert can fire while the one-day alert does not, because the last 30 minutes burn fast and the last day overall does not</li>
+<li><strong>Measure both and act on either</strong>: hourly alerts catch sudden changes but are too noisy for sprint planning, and daily ones support prioritisation.</li>
+</ul>
+</li>
+</ul>
+<h2 id="12-4-acting-on-slo-burn-alerts">12.4 Acting on SLO burn alerts</h2>
+<ul>
+<li>Start an investigation (Hidalgo covers response in depth). First diagnose the <strong>type of burn</strong>: new and unexpected, or gradual and expected? Compare with historical rates.</li>
+</ul>
+<p><img src="/book-digest/observability-engineering/img/oe-12-patterns.svg" alt="Figures 12-9 to 12-11 redrawn (schematic): gradual, bursty and incident burns" loading="lazy" /></p>
+<table>
+<thead>
+<tr>
+<th>Figure</th>
+<th>Pattern</th>
+<th>Budget remaining</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>12-9</td>
+<td>gradual, slow and steady burn, typical of modern systems</td>
+<td>51.4%</td>
+</tr>
+<tr>
+<td>12-10</td>
+<td>bursts during disturbances</td>
+<td>31.4%</td>
+</tr>
+<tr>
+<td>12-11</td>
+<td>usually slow, with one incident burning a large share at once</td>
+<td>1.3%</td>
+</tr>
+</tbody>
+</table>
+<p><img src="/book-digest/observability-engineering/img/oe-12-ninety-day.svg" alt="Figure 12-12 redrawn (schematic): each day's 30-day SLO over 90 days, recovering above 99% in early February" loading="lazy" /></p>
+<ul>
+<li>Zooming out to each day's 30-day value over 90 days shows the trend
+<ul>
+<li>This SLO recovered above target around early February, partly because a big dip aged out of the window</li>
+<li>Burning all at once points to a different kind of failure than a slow burn.</li>
+</ul>
+</li>
+</ul>
+<h2 id="12-5-structured-events-versus-time-series-data-for-slos">12.5 Structured events versus time-series data for SLOs</h2>
+<p><img src="/book-digest/observability-engineering/img/oe-12-minute-vs-event.svg" alt="A bad minute versus bad events (four nines)" loading="lazy" /></p>
+<ul>
+<li>With time series the unit is a time slice (&quot;did the whole system succeed this minute?&quot;); with events it is a request.</li>
+<li>This matters most for <strong>stringent SLOs</strong> (99.99% and above), whose budgets empty in minutes or seconds
+<ul>
+<li>Automated remediation is then needed: a human takes about three minutes to acknowledge, unlock, log in and act.</li>
+</ul>
+</li>
+<li>For an SLI of P95 under 300 ms evaluated per minute:
+<ul>
+<li>you must wait for the minute to end before judging it;</li>
+<li>if only 94% of requests were under 300 ms, the <strong>whole minute is bad</strong>, about a quarter of a four-nines 4.38-minute monthly budget at once;</li>
+<li>with five-minute data (the fee-free default in Amazon CloudWatch, as the chapter notes), one bad window breaches the SLO.</li>
+</ul>
+</li>
+<li>Time-series workarounds include auto-remediating after three failed synthetic probes, with humans checking afterwards, or measuring the instantaneous failure percentage over short windows when traffic is high.</li>
+<li><strong>Events</strong>: each request under 300 ms is good and each over is bad. With 94% good, only <strong>6%</strong> is charged to the budget, not 100%.</li>
+<li>Brownouts (partial failures) are more common than blackouts
+<ul>
+<li>A <strong>1% brownout of a 99.99% system</strong> consumes budget like a <strong>full outage of a 99% system</strong>: both leave over seven hours before the monthly budget is gone.</li>
+</ul>
+</li>
+<li>You can precompute SLO data from events, but you cannot recover events from pre-aggregated series
+<ul>
+<li>Raw events let you <strong>backfill</strong> changed SLIs instead of waiting months to see whether a change worked.</li>
+</ul>
+</li>
+<li>Match goals to feasibility. Five nines needs every mitigation, including automatic remediation on very granular measures. Even looser SLOs gain response time from event-based measures.</li>
+</ul>
+<h2 id="12-6-conclusion">12.6 Conclusion</h2>
+<ul>
+<li>SLOs are not specific to observability
+<ul>
+<li>event data is what adds power. It gives more accurate burn rates and, after an alert, shows which users, dependencies or behaviour combinations are failing, separating systemic from sporadic problems.</li>
+</ul>
+</li>
+<li>Wide events need a different datastore from a time-series database. Next: requirements and two implementations.</li>
+</ul>
+<h2 id="summary-points">Summary points</h2>
+<ul>
+<li>Budget = tolerated failures; alert well before empty; prevention works up to about 99.95%.</li>
+<li>Sliding 30-day windows.</li>
+<li>Threshold (crude) &lt; relative burn &lt; predictive burn.</li>
+<li>Baseline about a quarter of the lookahead; run several horizons and act on any.</li>
+<li>Proportional beats linear extrapolation; context-aware costs more but knows history.</li>
+<li>Events charge only failed requests; time slices charge whole minutes.</li>
+</ul>
+<details class="callout c-note"><summary>Terms to carry forward</summary><div class="callout-body">
+<ul>
+<li><strong>Error budget / remaining budget</strong>: tolerated failures / what is left after burns.</li>
+<li><strong>Burn rate</strong>: the speed of budget consumption relative to the allowed pace (1x, 4x...).</li>
+<li><strong>Zero-level, threshold, relative, predictive burn alert</strong>: the alert models.</li>
+<li><strong>Lookahead / baseline (lookback) window</strong>: forecast horizon / data used to forecast.</li>
+<li><strong>Short-term vs context-aware burn alert</strong>: baseline only / whole-window history.</li>
+<li><strong>Brownout vs blackout</strong>: partial vs total failure.</li>
+</ul>
+</div></details>
+<h2 id="q-a">Q&amp;A</h2>
+<h2 id="source">Source</h2>
+<ul>
+<li>Majors, Fong-Jones, Miranda, with Parker, <em>Observability Engineering</em>, 2nd edition (O'Reilly, 2026), chapter 12: <a href="https://learning.oreilly.com/library/view/observability-engineering-2nd/9781098179915/ch12.html" target="_blank" rel="noopener noreferrer">https://learning.oreilly.com/library/view/observability-engineering-2nd/9781098179915/ch12.html</a></li>
+<li>Betsy Beyer et al. (eds.), <em>The Site Reliability Workbook</em> (O'Reilly, 2018), chapter 5, &quot;Alerting on SLOs&quot;: <a href="https://sre.google/workbook/alerting-on-slos/" target="_blank" rel="noopener noreferrer">https://sre.google/workbook/alerting-on-slos/</a></li>
+<li>Alex Hidalgo, <em>Implementing Service Level Objectives</em> (O'Reilly, 2020).</li>
+<li>The worked numbers were rechecked here (budget 438, 65% to 35%, 7.3 hours for both brownout cases); the 3x versus 4x mismatch is noted in the text.</li>
+<li>Own-words summary, read in O'Reilly online. Figures 12-1 to 12-12 are redrawn (charts as schematics)
+<ul>
+<li>the minute-versus-event diagram is drawn here. The Go listing is reproduced from the chapter.</li>
+</ul>
+</li>
+</ul>
+<h2 id="related">Related</h2>
+<ul>
+<li><a href="/book-digest/observability-engineering/oe-11-using-service-level-objectives-for-reliability/">Observability Engineering 11: Using Service Level Objectives for Reliability</a></li>
+<li><a href="/book-digest/observability-engineering/oe-13-efficient-data-storage-with-retriever/">Observability Engineering 13: Efficient Data Storage with Retriever</a></li>
+<li><a href="/book-digest/observability-engineering/oe-05-structured-events-are-the-building-blocks/">Observability Engineering 5: Structured Events Are the Building Blocks of Observability</a></li>
+</ul>
+<nav class="pager"><a href="/book-digest/observability-engineering/oe-11-using-service-level-objectives-for-reliability/">&larr; Observability Engineering 11: Using Service Level Objectives for Reliability</a><a href="/book-digest/observability-engineering/">Contents</a><a href="/book-digest/observability-engineering/oe-13-efficient-data-storage-with-retriever/">Observability Engineering 13: Efficient Data Storage with Retriever &rarr;</a></nav></main>
+<style>
+main img{cursor:zoom-in}
+#zb{position:fixed;inset:0;background:rgba(0,0,0,.92);z-index:9999;display:none;touch-action:none;overflow:hidden}
+#zb img{position:absolute;left:0;top:0;transform-origin:0 0;max-width:none;background:#fff;border-radius:6px;user-select:none;-webkit-user-drag:none;cursor:grab}
+#zx{position:fixed;top:10px;right:12px;z-index:10000;display:none;font:600 15px system-ui;color:#fff;background:rgba(255,255,255,.18);border:0;border-radius:20px;padding:8px 14px}
+</style>
+<div id="zb"></div><button id="zx" aria-label="Close">Close</button>
+<script>
+(function(){
+var zb=document.getElementById('zb'),zx=document.getElementById('zx'),im=null,s=1,x=0,y=0,mn=1,P={},d0=0,s0=1,last=0,moved=false;
+function ap(){im.style.transform='translate('+x+'px,'+y+'px) scale('+s+')';}
+function fit(){var W=zb.clientWidth,H=zb.clientHeight,w=im.naturalWidth||W,h=im.naturalHeight||H;mn=Math.min(W/w,H/h,1);im.style.width=w+'px';im.style.height=h+'px';s=mn;x=(W-w*s)/2;y=(H-h*s)/2;ap();}
+function clamp(){var W=zb.clientWidth,H=zb.clientHeight,w=im.naturalWidth*s,h=im.naturalHeight*s;x=w<=W?(W-w)/2:Math.min(0,Math.max(W-w,x));y=h<=H?(H-h)/2:Math.min(0,Math.max(H-h,y));}
+function zoomAt(cx,cy,ns){ns=Math.max(mn,Math.min(ns,mn*8));x=cx-(cx-x)*ns/s;y=cy-(cy-y)*ns/s;s=ns;clamp();ap();}
+function open(src,alt){im=new Image();im.alt=alt||'';im.draggable=false;zb.innerHTML='';zb.appendChild(im);zb.style.display='block';zx.style.display='block';document.body.style.overflow='hidden';im.onload=fit;im.src=src;if(im.complete&&im.naturalWidth)fit();}
+function close(){zb.style.display='none';zx.style.display='none';zb.innerHTML='';document.body.style.overflow='';P={};}
+document.addEventListener('click',function(e){var t=e.target;if(t.tagName==='IMG'&&t.closest('main')&&zb.style.display!=='block'){e.preventDefault();open(t.currentSrc||t.src,t.alt);}});
+zx.addEventListener('click',close);
+document.addEventListener('keydown',function(e){if(e.key==='Escape')close();});
+zb.addEventListener('wheel',function(e){e.preventDefault();zoomAt(e.clientX,e.clientY,s*(e.deltaY<0?1.15:1/1.15));},{passive:false});
+zb.addEventListener('pointerdown',function(e){zb.setPointerCapture(e.pointerId);P[e.pointerId]={x:e.clientX,y:e.clientY};moved=false;var k=Object.keys(P);if(k.length===2){var a=P[k[0]],b=P[k[1]];d0=Math.hypot(a.x-b.x,a.y-b.y);s0=s;}});
+zb.addEventListener('pointermove',function(e){if(!P[e.pointerId])return;var k=Object.keys(P),o=P[e.pointerId];if(k.length===1){x+=e.clientX-o.x;y+=e.clientY-o.y;if(Math.abs(e.clientX-o.x)+Math.abs(e.clientY-o.y)>2)moved=true;P[e.pointerId]={x:e.clientX,y:e.clientY};clamp();ap();}else if(k.length===2){P[e.pointerId]={x:e.clientX,y:e.clientY};var a=P[k[0]],b=P[k[1]];moved=true;zoomAt((a.x+b.x)/2,(a.y+b.y)/2,s0*Math.hypot(a.x-b.x,a.y-b.y)/d0);}});
+function up(e){if(!P[e.pointerId])return;var wasOne=Object.keys(P).length===1;delete P[e.pointerId];if(wasOne&&!moved){var n=Date.now();if(n-last<300){zoomAt(e.clientX,e.clientY,s>mn*1.5?mn:mn*3);last=0;}else last=n;}}
+zb.addEventListener('pointerup',up);zb.addEventListener('pointercancel',function(e){delete P[e.pointerId];});
+})();
+</script>
+<script>
+(function(){var d=document.documentElement,b=document.getElementById('th');if(!b)return;
+var mq=window.matchMedia?matchMedia('(prefers-color-scheme: dark)'):null;
+function cur(){return d.getAttribute('data-theme')||(mq&&mq.matches?'dark':'light');}
+function lab(){b.textContent=cur()==='dark'?'Light':'Dark';}
+b.addEventListener('click',function(){var n=cur()==='dark'?'light':'dark';d.setAttribute('data-theme',n);try{localStorage.setItem('theme',n);}catch(e){}lab();});
+if(mq&&mq.addEventListener)mq.addEventListener('change',lab);lab();})();
+</script>
+<script>
+(function(){
+var h=document.documentElement;
+if(!/(^|\s)k(\s|$)/.test(h.className))return;
+try{
+var main=document.querySelector('main');if(!main)return;
+var G=32,W=0,PH=0,pg=0,np=1,fs=1.25,KEY='kpg:'+location.pathname,tm=null;
+function ls(k,v){try{if(v===undefined)return localStorage.getItem(k);localStorage.setItem(k,v);}catch(e){}return null;}
+var s0=parseFloat(ls('kfs'));if(s0>0.8&&s0<2.6)fs=s0;
+var kpn=main.querySelector('#kpn'),dP=kpn?kpn.getAttribute('data-prev'):'',dN=kpn?kpn.getAttribute('data-next'):'',lP=kpn?kpn.getAttribute('data-pl'):'',lN=kpn?kpn.getAttribute('data-nl'):'';
+var kp=document.createElement('div');kp.id='kp';
+while(main.firstChild)kp.appendChild(main.firstChild);
+main.appendChild(kp);
+var f=document.createElement('div');f.id='kf';
+// One bar at the top, so the whole screen below it is for reading: the site's own links (Index, Contents) first, then the page controls
+var nav='',tl=document.querySelectorAll('.top a.btn');
+for(var t=0;t<tl.length;t++){if(tl[t].id==='kt'||tl[t].getAttribute('aria-label'))continue;nav+='<a href="'+tl[t].getAttribute('href')+'">'+(tl[t].textContent||'').replace(/^\s*\u2630\s*/,'')+'</a>';}
+f.innerHTML=nav+'<button id="kfm" type="button">A&minus;</button><button id="kfp" type="button">A+</button><button id="kpv" type="button">&lsaquo; Back</button><span id="kn">1 / 1</span><button id="knx" type="button">Next &rsaquo;</button><a href="?kindle=0">Exit</a>';
+main.parentNode.insertBefore(f,main);
+h.className+=' kp';
+var kn=document.getElementById('kn'),bp=document.getElementById('kpv'),bn=document.getElementById('knx');
+function lay(keep){
+  var fr=np>1?pg/(np-1):0;
+  document.body.style.height=window.innerHeight+'px';
+  document.body.style.fontSize=fs+'em';
+  var cs=getComputedStyle(main);
+  W=Math.floor(main.clientWidth-parseFloat(cs.paddingLeft)-parseFloat(cs.paddingRight));
+  PH=Math.floor(main.clientHeight-parseFloat(cs.paddingTop)-parseFloat(cs.paddingBottom));
+  if(W<100||PH<100)return;
+  kp.style.width=W+'px';kp.style.height=PH+'px';
+  kp.style.webkitColumnWidth=W+'px';kp.style.columnWidth=W+'px';
+  kp.style.webkitColumnGap=G+'px';kp.style.columnGap=G+'px';
+  var im=kp.getElementsByTagName('img');
+  for(var i=0;i<im.length;i++)im[i].style.maxHeight=(PH-12)+'px';
+  var r0=kp.getBoundingClientRect().left,le=kp.lastElementChild,rt=le?le.getBoundingClientRect().right-r0:0;
+  var w=Math.max(kp.scrollWidth,rt);
+  np=Math.max(1,Math.ceil((w+G-4)/(W+G)));
+  pg=keep===false?pg:Math.round(fr*(np-1));
+  pg=Math.max(0,Math.min(np-1,pg));
+}
+function show(){
+  var tx='translateX('+(-pg*(W+G))+'px)';
+  kp.style.webkitTransform=tx;kp.style.transform=tx;
+  kn.textContent=(pg+1)+' / '+np;
+  bp.disabled=pg<=0&&!dP;bn.disabled=pg>=np-1&&!dN;
+  bp.innerHTML=(pg<=0&&dP)?'&lsaquo; Previous '+lP:'&lsaquo; Back';
+  bn.innerHTML=(pg>=np-1&&dN)?'Next '+lN+' &rsaquo;':'Next &rsaquo;';
+  main.scrollLeft=0;main.scrollTop=0;window.scrollTo(0,0);
+  ls(KEY,np>1?String(pg/(np-1)):'0');
+}
+function go(n){pg=Math.max(0,Math.min(np-1,n));show();}
+// At the last page Next goes on to the next chapter (or the next book); at the first page Back goes to the end of the previous one
+function leave(href,toEnd){try{var u=document.createElement('a');u.href=href;ls('kpg:'+u.pathname,toEnd?'1':'0');}catch(e){}location.href=href;}
+function nextP(){if(pg<np-1)go(pg+1);else if(dN)leave(dN,false);}
+function prevP(){if(pg>0)go(pg-1);else if(dP)leave(dP,true);}
+function sched(){clearTimeout(tm);tm=setTimeout(function(){lay(true);show();},60);}
+function toId(id){
+  var el=id&&document.getElementById(id);if(!el)return false;
+  var d=el.getBoundingClientRect().left-kp.getBoundingClientRect().left;
+  go(Math.floor((d+2)/(W+G)));return true;
+}
+function closest(n,sel){
+  var m=Element.prototype.matches||Element.prototype.webkitMatchesSelector||Element.prototype.msMatchesSelector;
+  while(n&&n.nodeType===1){if(m.call(n,sel))return n;n=n.parentNode;}
+  return null;
+}
+lay(false);
+var hid=location.hash?decodeURIComponent(location.hash.slice(1)):'';
+if(!(hid&&toId(hid))){
+  var sv=parseFloat(ls(KEY));
+  if(sv>=0&&sv<=1)pg=Math.round(sv*(np-1));
+  show();
+}
+document.addEventListener('click',function(e){
+  var n=e.target,a=closest(n,'a[href^="#"]');
+  if(a&&closest(a,'#kp')){e.preventDefault();toId(decodeURIComponent(a.getAttribute('href').slice(1)));return;}
+  if(closest(n,'a,button,summary,input,#kf,#zb,#zx,.top')||n.tagName==='IMG')return;
+  if(e.clientX/window.innerWidth<0.3)prevP();else nextP();
+});
+bp.addEventListener('click',prevP);
+bn.addEventListener('click',nextP);
+document.getElementById('kfm').addEventListener('click',function(){fs=Math.max(0.9,Math.round((fs-0.1)*10)/10);ls('kfs',String(fs));lay(true);show();});
+document.getElementById('kfp').addEventListener('click',function(){fs=Math.min(2.4,Math.round((fs+0.1)*10)/10);ls('kfs',String(fs));lay(true);show();});
+document.addEventListener('keydown',function(e){
+  var k=e.key;
+  if(k==='ArrowRight'||k==='PageDown'||k===' ')nextP();
+  else if(k==='ArrowLeft'||k==='PageUp')prevP();
+});
+main.addEventListener('scroll',function(){main.scrollLeft=0;main.scrollTop=0;});
+window.addEventListener('resize',sched);window.addEventListener('orientationchange',sched);window.addEventListener('load',sched);
+document.addEventListener('toggle',sched,true);
+kp.addEventListener('load',function(e){if(e.target&&e.target.tagName==='IMG')sched();},true);
+}catch(err){h.className=h.className.replace(/(^|\s)kp(\s|$)/,' ');}
+})();
+</script></body></html>

@@ -1,0 +1,458 @@
+<!doctype html>
+<html lang="en-GB"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex,nofollow,noarchive,nosnippet">
+<meta name="referrer" content="no-referrer">
+<title>Observability Engineering 18: Observability for CI/CD Pipelines</title>
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/book-digest/style.css">
+<script>
+(function(){var d=document.documentElement,q=location.search,m=null;
+try{var th=localStorage.getItem('theme');if(th=='dark'||th=='light')d.setAttribute('data-theme',th);}catch(e){}
+try{if(/[?&]kindle=1/.test(q)){localStorage.setItem('kmode','1');document.cookie='kmode=1;path=/book-digest;max-age=31536000';}
+else if(/[?&]kindle=0/.test(q)){localStorage.setItem('kmode','0');document.cookie='kmode=0;path=/book-digest;max-age=31536000';}}catch(e){}
+try{m=localStorage.getItem('kmode');}catch(e){}
+if(m===null){var c=document.cookie.match(/(?:^|; )kmode=(\d)/);if(c)m=c[1];}
+if(/[?&]kindle=1/.test(q))m='1';else if(/[?&]kindle=0/.test(q))m='0';
+if(m==='1'||(m!=='0'&&/Kindle|Silk|KF[A-Z]{2,}|Kobo/i.test(navigator.userAgent))){d.className+=' k';d.setAttribute('data-theme','light');}})();
+</script></head><body>
+<div class="top"><a class="btn" href="/book-digest/">&#9776; Index</a><a class="btn" href="/book-digest/observability-engineering/">Contents</a><span class="ttl">Observability Engineering</span><span class="sp"></span><a class="btn" href="/book-digest/observability-engineering/oe-17-ontologies-as-a-shared-language-for-humans-and-ai/" aria-label="Previous">&lsaquo; Prev</a><a class="btn" href="/book-digest/observability-engineering/oe-19-observability-for-mobile-and-frontend/" aria-label="Next">Next &rsaquo;</a><button class="btn" id="th" type="button" title="Switch between light and dark theme">Dark</button><a class="btn" id="kt" href="?kindle=1" title="Page-turning view for e-readers">Kindle</a></div>
+<main>
+<div id="kpn" hidden data-prev="/book-digest/observability-engineering/oe-17-ontologies-as-a-shared-language-for-humans-and-ai/" data-pl="chapter" data-next="/book-digest/observability-engineering/oe-19-observability-for-mobile-and-frontend/" data-nl="chapter"></div><h1 id="observability-engineering-18-observability-for-ci-cd-pipelines">Observability Engineering 18: Observability for CI/CD Pipelines</h1>
+<p>Source: Majors, Fong-Jones, Miranda (with Parker), <em>Observability Engineering</em>, 2nd edition (O'Reilly, 2026), chapter 18, written by Hugo Santos (CEO, Namespace Labs) and Liz Fong-Jones (Technical Fellow, Honeycomb). Previous: <a href="/book-digest/observability-engineering/oe-17-ontologies-as-a-shared-language-for-humans-and-ai/">Observability Engineering 17: Ontologies as a Shared Language for Humans and AI</a>. Next: <a href="/book-digest/observability-engineering/oe-19-observability-for-mobile-and-frontend/">Observability Engineering 19: Observability for Mobile and Frontend</a>.</p>
+<div class="callout c-abstract"><div class="callout-title">Takeaways</div><div class="callout-body">
+<ul>
+<li>Slow feedback cancels fast analysis: &quot;observability and controllability are duals&quot;. <strong>CI</strong> produces a build artifact from source; <strong>CD</strong> rolls it out to production.</li>
+<li>Treat CI/CD as a <strong>production system for developer feedback</strong>. Every request has a waiting developer, and the volume is small, so the authors call build observability the best-ROI place to start.</li>
+<li>Map the ontology to tracing: <strong>workflow = trace, job = span under the root, step = span within the job</strong>. Export job and step timings (an OTel action, collector receiver, <code>otel-cli</code>, Docker's OTLP export).</li>
+<li>Workflows become <strong>DAGs</strong>; only the <strong>critical path</strong> matters. Speeding up a Go build does nothing if the Rust build dominates.</li>
+<li>Retries hide flakes but raise <strong>P90</strong>; packing jobs for cost raises contention and flakes. Toolchain incrementality (caches) gives isolation with speed.</li>
+<li>Honeycomb case: from separate jobs passing about 3.5 GB between steps to one <strong>Docker Bake</strong> build, with BuildKit's OTel traces stitched in, giving builds consistently under seven minutes.</li>
+</ul>
+</div></div>
+<h2 id="18-1-why-reliable-and-fast-ci-cd-matters">18.1 Why reliable and fast CI/CD matters</h2>
+<ul>
+<li>A developer opens a pull request, waits for builds and tests, fetches coffee (xkcd's &quot;my code's compiling&quot; still applies in 2026), then sees a test fail and pass on rerun
+<ul>
+<li>Team folklore says it is a flake, safe to ignore.</li>
+</ul>
+</li>
+<li>Faster, more deterministic builds put changes in production sooner, where observability gives real feedback: a virtuous cycle.</li>
+<li>CI/CD is often an opaque box:
+<ul>
+<li>&quot;fine&quot; if builds succeed</li>
+<li>If it is opaque to you as an internal customer, you never learn why a build is slow, what caused a flake, where to intervene or why it costs so much.</li>
+</ul>
+</li>
+</ul>
+<h2 id="18-2-build-observability-has-the-best-roi">18.2 Build observability has the best ROI</h2>
+<ul>
+<li>Once QA is automated, most of the delay between writing code and serving users is compiling, testing and deployment stages.</li>
+<li>Production systems may handle millions of requests a second worth fractions of a penny each, so full instrumentation needs sampling to pay off
+<ul>
+<li>In a build system, <strong>every request has a developer waiting</strong>: a slow or failed run wastes &quot;tens of dollars of compute and hundreds of dollars of developer time&quot; (the authors' estimate).</li>
+</ul>
+</li>
+<li>Volume stays bounded: perhaps a dozen pull requests per developer per day at most, even with AI. Going beyond that would make reviews perfunctory.</li>
+<li>That volume fits self-hosted open source tooling or a commercial free tier, which makes CI an ideal place to learn observability before touching live services.</li>
+</ul>
+<h2 id="18-3-ci-cd-through-the-lens-of-observability">18.3 CI/CD through the lens of observability</h2>
+<h3 id="the-ontology-of-ci-cd">The ontology of CI/CD</h3>
+<table>
+<thead>
+<tr>
+<th>System</th>
+<th>Units</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>GitHub Actions</td>
+<td>workflows, jobs, steps</td>
+</tr>
+<tr>
+<td>Buildkite</td>
+<td>pipelines, builds, jobs, steps</td>
+</tr>
+<tr>
+<td>Argo, Concourse</td>
+<td>applications, projects, states</td>
+</tr>
+</tbody>
+</table>
+<ul>
+<li>&quot;Are my tests passing?&quot; really means &quot;do workflows X, Y and Z pass?&quot; A workflow splits into jobs that run concurrently once prerequisites are met
+<ul>
+<li>Steps run serially within a job, and a step may run part of a test suite.</li>
+</ul>
+</li>
+<li>CD jobs fetch credentials, push config and mutate production so that it matches the desired state.</li>
+</ul>
+<p><img src="/book-digest/observability-engineering/img/oe-18-ontology.svg" alt="CI/CD units map onto traces and spans" loading="lazy" /></p>
+<ul>
+<li>Developers control the <strong>execution</strong> level (jobs running their tests and builds), so start there
+<ul>
+<li>Platform teams also control <strong>orchestration</strong>: batching several PRs and splitting only on failure, or running tests only when relevant code changed</li>
+<li>The authors advise starting simple and adding complexity only for substantial savings.</li>
+</ul>
+</li>
+</ul>
+<h3 id="instrumentation-basics">Instrumentation basics</h3>
+<ul>
+<li>Export each job's start, end, success, name and workflow. These map directly onto spans.</li>
+<li>Record <strong>repository and branch</strong>. A slow or flaky test on one PR branch slows only its author; once merged to main, it slows everyone, which is a serious problem.</li>
+<li>Emit events from the first and last steps you control
+<ul>
+<li>On GitHub Actions, an OTel action can export job and step durations</li>
+<li>That answers &quot;how long should this take?&quot; and &quot;does this job fail often?&quot;</li>
+</ul>
+</li>
+</ul>
+<h3 id="slis-and-predictability">SLIs and predictability</h3>
+<ul>
+<li>Typical success rate and latency become your first implicit SLIs and SLOs
+<ul>
+<li>Even without an overhaul, they let you detect regressions and replace &quot;feel&quot; with data (&quot;job duration has been degrading&quot;), and show leadership where to invest.</li>
+</ul>
+</li>
+<li>Define performance as <strong>end-to-end user time</strong>, from start until the change is validated.</li>
+<li>Also track:
+<ul>
+<li><strong>flake rate</strong>, as the percentage of runs that succeed on retry;</li>
+<li><strong>main-branch test failure rate</strong>, to check presubmit hooks work;</li>
+<li><strong>resource usage</strong>, to pace against provider commitments and avoid wasted contract spend or surprise charges.</li>
+</ul>
+</li>
+</ul>
+<h3 id="from-jobs-to-dags-and-traces">From jobs to DAGs and traces</h3>
+<ul>
+<li>Steps are sequential, but the workflow grows into a <strong>directed acyclic graph</strong> of jobs. For example, a prebuild job builds the test container image once for every later job:
+<ul>
+<li>if it slows down, everything waits;</li>
+<li>if it fails, dependants never run, and you get no data on them.</li>
+</ul>
+</li>
+<li>Developers wait for the whole graph. Visualise it as a trace to find the <strong>critical path</strong>, the only place where optimisation shortens the feedback loop.</li>
+</ul>
+<h2 id="18-4-making-improvements-and-measuring-them">18.4 Making improvements and measuring them</h2>
+<ul>
+<li>Workflows grow:
+<ul>
+<li>five prebuild images, jobs with many dependencies, success meaning every terminal job succeeds</li>
+<li>Splitting into jobs allows <strong>pipelining and parallelism</strong></li>
+<li>Serial runs are easy to follow, but builds take tens of minutes and end-to-end suites can take hours.</li>
+</ul>
+</li>
+</ul>
+<p><img src="/book-digest/observability-engineering/img/oe-18-critical-path.svg" alt="Critical path: the Rust build, not the slower Go build, sets the end-to-end time" loading="lazy" /></p>
+<ul>
+<li>Example:
+<ul>
+<li>React frontend, Go backend and Rust backend built in parallel</li>
+<li>The Go team sees slower builds (a larger dependency adds compile time)</li>
+<li>If Rust dominates, end-to-end time does not change</li>
+<li>Optimising Go would not help: Rust is the critical path.</li>
+</ul>
+</li>
+</ul>
+<h3 id="treat-ci-like-production">Treat CI like production</h3>
+<ul>
+<li>A CI job is a production workload on a deadline, constrained by CPU, memory, IOPS or I/O to other systems. Correlate traces with host metrics and logs
+<ul>
+<li>only experiments tell the truth. Examples:</li>
+</ul>
+</li>
+</ul>
+<table>
+<thead>
+<tr>
+<th>Assumption</th>
+<th>What the data showed</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>More cores will fix a slow JavaScript build</td>
+<td>build time flat: webpack lacked configuration such as thread loaders, so it stayed single-threaded</td>
+</tr>
+<tr>
+<td>The Go build is as fast as the hardware allows</td>
+<td>a trial with more cores halved it: Go's native parallelism makes it elastic, so CPU buys speed</td>
+</tr>
+<tr>
+<td>Fast incremental builds mean fast releases</td>
+<td>pushing images to every region from one job was <strong>network-bandwidth</strong> bound, not host bound</td>
+</tr>
+</tbody>
+</table>
+<h3 id="predictability-real-world-trade-offs">Predictability: real-world trade-offs</h3>
+<ul>
+<li>Deterministic inputs and outputs allow caching. Pulling an image by known digest always yields the same bytes, a <strong>correctness contract</strong>, so one pull can be reused across runs.</li>
+<li>Reproducibility meets limits
+<ul>
+<li>Packing more work per machine cuts cost but raises contention, and contention brings flakes</li>
+<li>The question becomes cultural: &quot;does your engineering culture tolerate flakes?&quot;</li>
+</ul>
+</li>
+<li>With reproducible tests, resource-driven flakes are a <strong>tail-latency tax</strong>: retries add time. Compare <strong>P90 with P50</strong>, treating each workflow run as a trace to see trends.</li>
+<li>Toolchains differ. <code>go test</code> scales across cores easily; end-to-end browser tests are hard to parallelise and hit memory, I/O or external-service limits.</li>
+<li><strong>Ephemeral, dedicated resources</strong> with known capacity can look dearer but often cost less, once retries, investigation and developer wait time count.</li>
+<li>High fan-out means the count of failures grows with team size or agent-generated changes
+<ul>
+<li>The key question is whether failures are real or infrastructure</li>
+<li>Predictable runs make that easier to answer</li>
+<li>A hidden timing bug may surface only when new hardware makes everything faster.</li>
+</ul>
+</li>
+<li>Tests robust to timing variance permit higher packing (more work on fewer CPUs) without the flake penalty.</li>
+<li>Instrument OS limits beyond CPU and memory:
+<ul>
+<li>file descriptors, kernel shared memory, socket buffers</li>
+<li>For integration tests, use containers and <strong>cgroup metrics</strong> to see dependencies' usage too.</li>
+</ul>
+</li>
+</ul>
+<h3 id="incrementality">Incrementality</h3>
+<ul>
+<li>Developers complain that the suite takes 5 minutes on a MacBook and 20 in CI. Workflows start from scratch each run for reproducibility, which is good but expensive.</li>
+<li>Toolchains keep intermediate files keyed by inputs, preserving correctness if the cache persists between runs
+<ul>
+<li>Go's module and build caches make a one-file change fast</li>
+<li>That gives isolation and performance.</li>
+</ul>
+</li>
+</ul>
+<h3 id="keep-tail-latency-tight">Keep tail latency tight</h3>
+<ul>
+<li>More complex tests exercise more components and are more nondeterministic
+<ul>
+<li>If a job fails 5% of the time and you enable retries, visible failures vanish and P50 barely moves, but some runs take twice as long</li>
+<li>Only observability across many runs shows whether retries are worth it.</li>
+</ul>
+</li>
+<li>Teams decide differently
+<ul>
+<li>&quot;mostly passes&quot; may suffice if other checks add confidence. But tests are your <strong>first representation of production</strong>: a failure may be the harness, or a real bug you would meet later in production.</li>
+</ul>
+</li>
+</ul>
+<h2 id="18-5-case-study-quick-builds-at-honeycomb">18.5 Case study: quick builds at Honeycomb</h2>
+<ul>
+<li>Honeycomb aimed for builds under 15 minutes, with an internal SLO alerting if <strong>more than 5% of builds exceed 15 minutes</strong>
+<ul>
+<li>But at 15 minutes developers task-switch and lose context</li>
+<li>Under <strong>six to seven minutes</strong>, they stay and watch, ready to fix failures, and their mental state is never paged out.</li>
+</ul>
+</li>
+<li>The build system is mission-critical: if it fails, nothing deploys and PRs &quot;age like milk&quot;. Undeployed code is perishable.</li>
+</ul>
+<h3 id="history">History</h3>
+<ul>
+<li>From June 2018 to May 2019 the median build time doubled, from 7 to nearly 14 minutes
+<ul>
+<li>Honeycomb switched to a CI provider with better native parallelism</li>
+<li>Build-time SLOs then prevented slow &quot;boil the frog&quot; regressions that developers feel but cannot evidence.</li>
+</ul>
+</li>
+<li>From 2020 to 2025, merges to main rose from 10 to 20 a week to 100+, and the codebase roughly doubled
+<ul>
+<li><strong>Amdahl's law</strong> bit: even if parallel steps took zero time, the remaining serial steps set the minimum</li>
+<li>Traces of slow steps and success-after-failure spans gave the flake rate and the next target.</li>
+</ul>
+</li>
+</ul>
+<p><img src="/book-digest/observability-engineering/img/oe-18-honeycomb.svg" alt="Before: jobs shipping about 3.5 GB between steps. After: one Docker Bake interleaving builds" loading="lazy" /></p>
+<ol>
+<li><strong>Data transfer</strong>: traces from CircleCI <code>buildevents</code> showed tests were fast; binary builds and artifact creation and upload were slow. Nearly 3.5 GB moved between steps, gzipped rather than zstd. Instead of compressing better, Liz asked how to avoid moving it at all. On Kubernetes they no longer needed stripped binaries in S3 tarballs or inside ECR images.</li>
+<li><strong>Docker Bake</strong>: an omnibus serial step minimised transfer but wasted time. Docker Bake chains multistep image builds; the book says it was introduced in 2019 and popularised around 2022 (unverified).</li>
+<li><strong>Parallel builds</strong>: steps progress independently and block only on outputs they need, interleaving on one VM. CircleCI's Docker layer caching was slower than rebuilding, or than base layers from periodically built, explicitly cached tarballs.</li>
+<li><strong>Removing bottlenecks</strong>: one Docker Bake on a machine executor set the floor. Test parallelism (CircleCI sharding) was tuned to match. Steps that once did not matter, such as initialising the Go integration-test database, now needed optimising.</li>
+<li><strong>Caching network fetches</strong>: Puppeteer system-dependency updates were usually fast but highly variable. Caching apt lists and <code>.deb</code> packages from the day's first run cost a flat few seconds and removed the tail.</li>
+<li><strong>Results</strong>: BuildKit has had OTel support from the start. Setting <code>TRACEPARENT</code> to the <code>buildevents</code> trace and span IDs stitched each command, ECR upload and wait into the trace. Builds stayed consistently under seven minutes, which compounds as AI-written PRs grow: &quot;validate code as fast as a language model can spit it out&quot;.</li>
+</ol>
+<h2 id="18-6-applying-these-lessons">18.6 Applying these lessons</h2>
+<ol>
+<li><strong>Know how bad it is at the top level</strong> first: duration per build step. Fine-grained tracing of a one-second job makes no sense when another blocking job takes two hours.</li>
+<li><strong>Export natively</strong>. Honeycomb used its legacy <code>buildevents</code>; OTel is now the best choice. GitHub Actions offers an OTel Collector receiver that pulls via a GitHub API key, or an add-on sending to an OTLP endpoint. Buildkite exports OTel traces natively.</li>
+<li><strong>Trace steps with <code>otel-cli</code></strong>, which serialises tracing state into environment variables (optionally a file). Nest by running a script under it whose commands also use it. Across machines, pass the state manually.</li>
+</ol>
+<pre class="hl"><code><span class="c1"># trace one build step as a span</span>
+otel-cli<span class="w"> </span><span class="nb">exec</span><span class="w"> </span>--name<span class="w"> </span><span class="s2">"human-readable span name"</span><span class="w"> </span><span class="nb">echo</span><span class="w"> </span><span class="s2">"do stuff"</span>
+</code></pre>
+<ol start="4">
+<li><strong>Docker</strong>: instead of wrapping each command, use Docker's native OTel export from the client or the build and buildx servers. Set <code>DOCKER_CLI_OTEL_EXPORTER_OTLP_ENDPOINT</code> before Docker commands, and do not also use <code>otel-cli</code> there, or spans duplicate.</li>
+<li><strong>Add custom attributes</strong> as in production: output sizes, cached data volume, module-cache hit, number of files using deprecated patterns.</li>
+</ol>
+<h2 id="18-7-conclusion">18.7 Conclusion</h2>
+<ul>
+<li>Treating the build system as production and observing it with the same tools removes delivery bottlenecks and manages the cost and brittleness of CI/CD
+<ul>
+<li>Next: the other end of delivery, mobile and frontend.</li>
+</ul>
+</li>
+</ul>
+<h2 id="summary-points">Summary points</h2>
+<ul>
+<li>Start observability where every request has a waiting human: CI.</li>
+<li>Workflow = trace, job and step = spans; record branch and repository.</li>
+<li>Optimise only the critical path of the DAG; verify with experiments.</li>
+<li>Watch P90 against P50: retries and packing trade cost for tail latency.</li>
+<li>Honeycomb: tracing revealed data transfer, not tests, as the bottleneck.</li>
+</ul>
+<details class="callout c-note"><summary>Terms to carry forward</summary><div class="callout-body">
+<ul>
+<li><strong>CI / CD</strong>: build an artifact / roll it out.</li>
+<li><strong>Critical path</strong>: the chain of dependent jobs that sets end-to-end time.</li>
+<li><strong>Flake</strong>: a test that fails and then passes on retry with no change.</li>
+<li><strong>Amdahl's law</strong>: serial work bounds the speed-up from parallelism.</li>
+<li><strong>Incrementality</strong>: reusing intermediate outputs whose inputs have not changed.</li>
+<li><strong>Docker Bake / BuildKit</strong>: multi-target Docker builds / the build engine, with OTel support.</li>
+<li><strong><code>otel-cli</code></strong>: wraps shell commands as spans.</li>
+</ul>
+</div></details>
+<h2 id="q-a">Q&amp;A</h2>
+<h2 id="source">Source</h2>
+<ul>
+<li>Majors, Fong-Jones, Miranda, with Parker, <em>Observability Engineering</em>, 2nd edition (O'Reilly, 2026), chapter 18 (Hugo Santos and Liz Fong-Jones): <a href="https://learning.oreilly.com/library/view/observability-engineering-2nd/9781098179915/ch18.html" target="_blank" rel="noopener noreferrer">https://learning.oreilly.com/library/view/observability-engineering-2nd/9781098179915/ch18.html</a></li>
+<li>xkcd 303, &quot;Compiling&quot;: <a href="https://xkcd.com/303/" target="_blank" rel="noopener noreferrer">https://xkcd.com/303/</a></li>
+<li><code>otel-cli</code>: <a href="https://github.com/equinix-labs/otel-cli" target="_blank" rel="noopener noreferrer">https://github.com/equinix-labs/otel-cli</a></li>
+<li>Docker Build OpenTelemetry support: <a href="https://docs.docker.com/build/debug/opentelemetry/" target="_blank" rel="noopener noreferrer">https://docs.docker.com/build/debug/opentelemetry/</a></li>
+<li>Amdahl's law: <a href="https://en.wikipedia.org/wiki/Amdahl%27s_law" target="_blank" rel="noopener noreferrer">https://en.wikipedia.org/wiki/Amdahl's_law</a></li>
+<li>Own-words summary, read in O'Reilly online. The chapter has no figures; all diagrams drawn here from the text.</li>
+</ul>
+<h2 id="related">Related</h2>
+<ul>
+<li><a href="/book-digest/observability-engineering/oe-09-observability-driven-development/">Observability Engineering 9: Observability-Driven Development</a></li>
+<li><a href="/book-digest/observability-engineering/oe-17-ontologies-as-a-shared-language-for-humans-and-ai/">Observability Engineering 17: Ontologies as a Shared Language for Humans and AI</a></li>
+<li><a href="/book-digest/observability-engineering/oe-19-observability-for-mobile-and-frontend/">Observability Engineering 19: Observability for Mobile and Frontend</a></li>
+</ul>
+<nav class="pager"><a href="/book-digest/observability-engineering/oe-17-ontologies-as-a-shared-language-for-humans-and-ai/">&larr; Observability Engineering 17: Ontologies as a Shared Language for Humans and AI</a><a href="/book-digest/observability-engineering/">Contents</a><a href="/book-digest/observability-engineering/oe-19-observability-for-mobile-and-frontend/">Observability Engineering 19: Observability for Mobile and Frontend &rarr;</a></nav></main>
+<style>
+main img{cursor:zoom-in}
+#zb{position:fixed;inset:0;background:rgba(0,0,0,.92);z-index:9999;display:none;touch-action:none;overflow:hidden}
+#zb img{position:absolute;left:0;top:0;transform-origin:0 0;max-width:none;background:#fff;border-radius:6px;user-select:none;-webkit-user-drag:none;cursor:grab}
+#zx{position:fixed;top:10px;right:12px;z-index:10000;display:none;font:600 15px system-ui;color:#fff;background:rgba(255,255,255,.18);border:0;border-radius:20px;padding:8px 14px}
+</style>
+<div id="zb"></div><button id="zx" aria-label="Close">Close</button>
+<script>
+(function(){
+var zb=document.getElementById('zb'),zx=document.getElementById('zx'),im=null,s=1,x=0,y=0,mn=1,P={},d0=0,s0=1,last=0,moved=false;
+function ap(){im.style.transform='translate('+x+'px,'+y+'px) scale('+s+')';}
+function fit(){var W=zb.clientWidth,H=zb.clientHeight,w=im.naturalWidth||W,h=im.naturalHeight||H;mn=Math.min(W/w,H/h,1);im.style.width=w+'px';im.style.height=h+'px';s=mn;x=(W-w*s)/2;y=(H-h*s)/2;ap();}
+function clamp(){var W=zb.clientWidth,H=zb.clientHeight,w=im.naturalWidth*s,h=im.naturalHeight*s;x=w<=W?(W-w)/2:Math.min(0,Math.max(W-w,x));y=h<=H?(H-h)/2:Math.min(0,Math.max(H-h,y));}
+function zoomAt(cx,cy,ns){ns=Math.max(mn,Math.min(ns,mn*8));x=cx-(cx-x)*ns/s;y=cy-(cy-y)*ns/s;s=ns;clamp();ap();}
+function open(src,alt){im=new Image();im.alt=alt||'';im.draggable=false;zb.innerHTML='';zb.appendChild(im);zb.style.display='block';zx.style.display='block';document.body.style.overflow='hidden';im.onload=fit;im.src=src;if(im.complete&&im.naturalWidth)fit();}
+function close(){zb.style.display='none';zx.style.display='none';zb.innerHTML='';document.body.style.overflow='';P={};}
+document.addEventListener('click',function(e){var t=e.target;if(t.tagName==='IMG'&&t.closest('main')&&zb.style.display!=='block'){e.preventDefault();open(t.currentSrc||t.src,t.alt);}});
+zx.addEventListener('click',close);
+document.addEventListener('keydown',function(e){if(e.key==='Escape')close();});
+zb.addEventListener('wheel',function(e){e.preventDefault();zoomAt(e.clientX,e.clientY,s*(e.deltaY<0?1.15:1/1.15));},{passive:false});
+zb.addEventListener('pointerdown',function(e){zb.setPointerCapture(e.pointerId);P[e.pointerId]={x:e.clientX,y:e.clientY};moved=false;var k=Object.keys(P);if(k.length===2){var a=P[k[0]],b=P[k[1]];d0=Math.hypot(a.x-b.x,a.y-b.y);s0=s;}});
+zb.addEventListener('pointermove',function(e){if(!P[e.pointerId])return;var k=Object.keys(P),o=P[e.pointerId];if(k.length===1){x+=e.clientX-o.x;y+=e.clientY-o.y;if(Math.abs(e.clientX-o.x)+Math.abs(e.clientY-o.y)>2)moved=true;P[e.pointerId]={x:e.clientX,y:e.clientY};clamp();ap();}else if(k.length===2){P[e.pointerId]={x:e.clientX,y:e.clientY};var a=P[k[0]],b=P[k[1]];moved=true;zoomAt((a.x+b.x)/2,(a.y+b.y)/2,s0*Math.hypot(a.x-b.x,a.y-b.y)/d0);}});
+function up(e){if(!P[e.pointerId])return;var wasOne=Object.keys(P).length===1;delete P[e.pointerId];if(wasOne&&!moved){var n=Date.now();if(n-last<300){zoomAt(e.clientX,e.clientY,s>mn*1.5?mn:mn*3);last=0;}else last=n;}}
+zb.addEventListener('pointerup',up);zb.addEventListener('pointercancel',function(e){delete P[e.pointerId];});
+})();
+</script>
+<script>
+(function(){var d=document.documentElement,b=document.getElementById('th');if(!b)return;
+var mq=window.matchMedia?matchMedia('(prefers-color-scheme: dark)'):null;
+function cur(){return d.getAttribute('data-theme')||(mq&&mq.matches?'dark':'light');}
+function lab(){b.textContent=cur()==='dark'?'Light':'Dark';}
+b.addEventListener('click',function(){var n=cur()==='dark'?'light':'dark';d.setAttribute('data-theme',n);try{localStorage.setItem('theme',n);}catch(e){}lab();});
+if(mq&&mq.addEventListener)mq.addEventListener('change',lab);lab();})();
+</script>
+<script>
+(function(){
+var h=document.documentElement;
+if(!/(^|\s)k(\s|$)/.test(h.className))return;
+try{
+var main=document.querySelector('main');if(!main)return;
+var G=32,W=0,PH=0,pg=0,np=1,fs=1.25,KEY='kpg:'+location.pathname,tm=null;
+function ls(k,v){try{if(v===undefined)return localStorage.getItem(k);localStorage.setItem(k,v);}catch(e){}return null;}
+var s0=parseFloat(ls('kfs'));if(s0>0.8&&s0<2.6)fs=s0;
+var kpn=main.querySelector('#kpn'),dP=kpn?kpn.getAttribute('data-prev'):'',dN=kpn?kpn.getAttribute('data-next'):'',lP=kpn?kpn.getAttribute('data-pl'):'',lN=kpn?kpn.getAttribute('data-nl'):'';
+var kp=document.createElement('div');kp.id='kp';
+while(main.firstChild)kp.appendChild(main.firstChild);
+main.appendChild(kp);
+var f=document.createElement('div');f.id='kf';
+// One bar at the top, so the whole screen below it is for reading: the site's own links (Index, Contents) first, then the page controls
+var nav='',tl=document.querySelectorAll('.top a.btn');
+for(var t=0;t<tl.length;t++){if(tl[t].id==='kt'||tl[t].getAttribute('aria-label'))continue;nav+='<a href="'+tl[t].getAttribute('href')+'">'+(tl[t].textContent||'').replace(/^\s*\u2630\s*/,'')+'</a>';}
+f.innerHTML=nav+'<button id="kfm" type="button">A&minus;</button><button id="kfp" type="button">A+</button><button id="kpv" type="button">&lsaquo; Back</button><span id="kn">1 / 1</span><button id="knx" type="button">Next &rsaquo;</button><a href="?kindle=0">Exit</a>';
+main.parentNode.insertBefore(f,main);
+h.className+=' kp';
+var kn=document.getElementById('kn'),bp=document.getElementById('kpv'),bn=document.getElementById('knx');
+function lay(keep){
+  var fr=np>1?pg/(np-1):0;
+  document.body.style.height=window.innerHeight+'px';
+  document.body.style.fontSize=fs+'em';
+  var cs=getComputedStyle(main);
+  W=Math.floor(main.clientWidth-parseFloat(cs.paddingLeft)-parseFloat(cs.paddingRight));
+  PH=Math.floor(main.clientHeight-parseFloat(cs.paddingTop)-parseFloat(cs.paddingBottom));
+  if(W<100||PH<100)return;
+  kp.style.width=W+'px';kp.style.height=PH+'px';
+  kp.style.webkitColumnWidth=W+'px';kp.style.columnWidth=W+'px';
+  kp.style.webkitColumnGap=G+'px';kp.style.columnGap=G+'px';
+  var im=kp.getElementsByTagName('img');
+  for(var i=0;i<im.length;i++)im[i].style.maxHeight=(PH-12)+'px';
+  var r0=kp.getBoundingClientRect().left,le=kp.lastElementChild,rt=le?le.getBoundingClientRect().right-r0:0;
+  var w=Math.max(kp.scrollWidth,rt);
+  np=Math.max(1,Math.ceil((w+G-4)/(W+G)));
+  pg=keep===false?pg:Math.round(fr*(np-1));
+  pg=Math.max(0,Math.min(np-1,pg));
+}
+function show(){
+  var tx='translateX('+(-pg*(W+G))+'px)';
+  kp.style.webkitTransform=tx;kp.style.transform=tx;
+  kn.textContent=(pg+1)+' / '+np;
+  bp.disabled=pg<=0&&!dP;bn.disabled=pg>=np-1&&!dN;
+  bp.innerHTML=(pg<=0&&dP)?'&lsaquo; Previous '+lP:'&lsaquo; Back';
+  bn.innerHTML=(pg>=np-1&&dN)?'Next '+lN+' &rsaquo;':'Next &rsaquo;';
+  main.scrollLeft=0;main.scrollTop=0;window.scrollTo(0,0);
+  ls(KEY,np>1?String(pg/(np-1)):'0');
+}
+function go(n){pg=Math.max(0,Math.min(np-1,n));show();}
+// At the last page Next goes on to the next chapter (or the next book); at the first page Back goes to the end of the previous one
+function leave(href,toEnd){try{var u=document.createElement('a');u.href=href;ls('kpg:'+u.pathname,toEnd?'1':'0');}catch(e){}location.href=href;}
+function nextP(){if(pg<np-1)go(pg+1);else if(dN)leave(dN,false);}
+function prevP(){if(pg>0)go(pg-1);else if(dP)leave(dP,true);}
+function sched(){clearTimeout(tm);tm=setTimeout(function(){lay(true);show();},60);}
+function toId(id){
+  var el=id&&document.getElementById(id);if(!el)return false;
+  var d=el.getBoundingClientRect().left-kp.getBoundingClientRect().left;
+  go(Math.floor((d+2)/(W+G)));return true;
+}
+function closest(n,sel){
+  var m=Element.prototype.matches||Element.prototype.webkitMatchesSelector||Element.prototype.msMatchesSelector;
+  while(n&&n.nodeType===1){if(m.call(n,sel))return n;n=n.parentNode;}
+  return null;
+}
+lay(false);
+var hid=location.hash?decodeURIComponent(location.hash.slice(1)):'';
+if(!(hid&&toId(hid))){
+  var sv=parseFloat(ls(KEY));
+  if(sv>=0&&sv<=1)pg=Math.round(sv*(np-1));
+  show();
+}
+document.addEventListener('click',function(e){
+  var n=e.target,a=closest(n,'a[href^="#"]');
+  if(a&&closest(a,'#kp')){e.preventDefault();toId(decodeURIComponent(a.getAttribute('href').slice(1)));return;}
+  if(closest(n,'a,button,summary,input,#kf,#zb,#zx,.top')||n.tagName==='IMG')return;
+  if(e.clientX/window.innerWidth<0.3)prevP();else nextP();
+});
+bp.addEventListener('click',prevP);
+bn.addEventListener('click',nextP);
+document.getElementById('kfm').addEventListener('click',function(){fs=Math.max(0.9,Math.round((fs-0.1)*10)/10);ls('kfs',String(fs));lay(true);show();});
+document.getElementById('kfp').addEventListener('click',function(){fs=Math.min(2.4,Math.round((fs+0.1)*10)/10);ls('kfs',String(fs));lay(true);show();});
+document.addEventListener('keydown',function(e){
+  var k=e.key;
+  if(k==='ArrowRight'||k==='PageDown'||k===' ')nextP();
+  else if(k==='ArrowLeft'||k==='PageUp')prevP();
+});
+main.addEventListener('scroll',function(){main.scrollLeft=0;main.scrollTop=0;});
+window.addEventListener('resize',sched);window.addEventListener('orientationchange',sched);window.addEventListener('load',sched);
+document.addEventListener('toggle',sched,true);
+kp.addEventListener('load',function(e){if(e.target&&e.target.tagName==='IMG')sched();},true);
+}catch(err){h.className=h.className.replace(/(^|\s)kp(\s|$)/,' ');}
+})();
+</script></body></html>

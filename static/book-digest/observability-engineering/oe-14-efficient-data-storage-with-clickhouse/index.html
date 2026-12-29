@@ -1,0 +1,750 @@
+<!doctype html>
+<html lang="en-GB"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex,nofollow,noarchive,nosnippet">
+<meta name="referrer" content="no-referrer">
+<title>Observability Engineering 14: Efficient Data Storage with ClickHouse</title>
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/book-digest/style.css">
+<script>
+(function(){var d=document.documentElement,q=location.search,m=null;
+try{var th=localStorage.getItem('theme');if(th=='dark'||th=='light')d.setAttribute('data-theme',th);}catch(e){}
+try{if(/[?&]kindle=1/.test(q)){localStorage.setItem('kmode','1');document.cookie='kmode=1;path=/book-digest;max-age=31536000';}
+else if(/[?&]kindle=0/.test(q)){localStorage.setItem('kmode','0');document.cookie='kmode=0;path=/book-digest;max-age=31536000';}}catch(e){}
+try{m=localStorage.getItem('kmode');}catch(e){}
+if(m===null){var c=document.cookie.match(/(?:^|; )kmode=(\d)/);if(c)m=c[1];}
+if(/[?&]kindle=1/.test(q))m='1';else if(/[?&]kindle=0/.test(q))m='0';
+if(m==='1'||(m!=='0'&&/Kindle|Silk|KF[A-Z]{2,}|Kobo/i.test(navigator.userAgent))){d.className+=' k';d.setAttribute('data-theme','light');}})();
+</script></head><body>
+<div class="top"><a class="btn" href="/book-digest/">&#9776; Index</a><a class="btn" href="/book-digest/observability-engineering/">Contents</a><span class="ttl">Observability Engineering</span><span class="sp"></span><a class="btn" href="/book-digest/observability-engineering/oe-13-efficient-data-storage-with-retriever/" aria-label="Previous">&lsaquo; Prev</a><a class="btn" href="/book-digest/observability-engineering/oe-15-cheap-and-accurate-enough-sampling/" aria-label="Next">Next &rsaquo;</a><button class="btn" id="th" type="button" title="Switch between light and dark theme">Dark</button><a class="btn" id="kt" href="?kindle=1" title="Page-turning view for e-readers">Kindle</a></div>
+<main>
+<div id="kpn" hidden data-prev="/book-digest/observability-engineering/oe-13-efficient-data-storage-with-retriever/" data-pl="chapter" data-next="/book-digest/observability-engineering/oe-15-cheap-and-accurate-enough-sampling/" data-nl="chapter"></div><h1 id="observability-engineering-14-efficient-data-storage-with-clickhouse">Observability Engineering 14: Efficient Data Storage with ClickHouse</h1>
+<p>Source: Majors, Fong-Jones, Miranda (with Parker), <em>Observability Engineering</em>, 2nd edition (O'Reilly, 2026), chapter 14, contributed by ClickHouse team members Rory Crispin, Vlad Seliverstov, Xander Garbett and Dale McDiarmid. Previous: <a href="/book-digest/observability-engineering/oe-13-efficient-data-storage-with-retriever/">Observability Engineering 13: Efficient Data Storage with Retriever</a>. Next: <a href="/book-digest/observability-engineering/oe-15-cheap-and-accurate-enough-sampling/">Observability Engineering 15: Cheap and Accurate Enough Sampling</a>.</p>
+<div class="callout c-abstract"><div class="callout-title">Takeaways</div><div class="callout-body">
+<ul>
+<li>ClickHouse is an open source columnar DBMS with vectorised execution and standard SQL, used under Dash0, SigNoz and SolarWinds and fronted by the open source <strong>HyperDX</strong>.</li>
+<li><strong>MergeTree</strong> writes one immutable, sorted, compressed <strong>part</strong> per insert. Parts hold <strong>granules</strong> (about 8,192 rows) indexed by a <strong>sparse primary index</strong>, and background merges consolidate them.</li>
+<li>A query prunes partitions, then parts, then granules (binary search on the sparse index), then reads only filter columns, and fetches output columns last (<strong>lazy materialisation</strong>).</li>
+<li>Keep hot attributes as columns and the rest in a <strong>Map</strong> or the newer <strong>JSON</strong> type. Tune with skip indexes (Bloom, token Bloom, MinMax), materialised columns and projections within a table, and materialised views and <strong>Merge</strong> tables across tables.</li>
+<li>TTLs tier data from SSD to object storage. Scale <strong>vertically first</strong>, then replicate (ReplicatedMergeTree plus Keeper) and shard (Distributed tables). Proprietary <strong>SharedMergeTree</strong> separates storage from compute.</li>
+</ul>
+</div></div>
+<h2 id="14-1-a-note-from-the-authors">14.1 A note from the authors</h2>
+<ul>
+<li>ClickHouse makes contrasting trade-offs to Retriever for the same problems
+<ul>
+<li>Modern workloads need flexible schemas, several million rows a second of ingest, and interactive queries over trillions of rows.</li>
+</ul>
+</li>
+<li>The ClickHouse team's case:
+<ul>
+<li>ANSI SQL access avoids query and schema lock-in;</li>
+<li>consolidating signals into wide events also allows correlation with non-observability data at query time, including warehousing sources.</li>
+</ul>
+</li>
+</ul>
+<h2 id="14-2-clickhouse-core-concepts">14.2 ClickHouse core concepts</h2>
+<ul>
+<li>One binary, homogeneous: every node reads and writes. Sharding and replication build on the same core, and dedicated read or write paths are only an optimisation.</li>
+</ul>
+<h3 id="mergetree-fundamentals">MergeTree fundamentals</h3>
+<ul>
+<li>Variants of the MergeTree family cover aggregation, sharding and replication. Only MergeTree is optimised for observability.</li>
+<li>A table is many <strong>parts</strong>, each a columnar, sorted subset of rows, one per insert (typically several thousand rows)
+<ul>
+<li>Parts are immutable and are merged in the background up to a configurable maximum, 150 GB by default at the time of writing.</li>
+</ul>
+</li>
+<li>Observability data is write-once, which fits. Lightweight updates and deletes exist but are slower; keep them off the hot path.</li>
+<li>It resembles an <strong>LSM tree</strong> (immutable writes, background compaction) but is <strong>columnar</strong> and <strong>ordered by a user-defined key</strong>, which suits analytics rather than transactions
+<ul>
+<li>One part per insert means no coordination overhead at high ingest rates.</li>
+</ul>
+</li>
+</ul>
+<pre class="hl"><code><span class="c1">-- Example 14-1: create a table and insert an event</span>
+<span class="k">CREATE</span><span class="w"> </span><span class="k">TABLE</span><span class="w"> </span><span class="n">events</span>
+<span class="p">(</span>
+<span class="w">    </span><span class="o">`</span><span class="k">Timestamp</span><span class="o">`</span><span class="w"> </span><span class="n">DateTime</span><span class="p">,</span>
+<span class="w">    </span><span class="o">`</span><span class="n">ServiceName</span><span class="o">`</span><span class="w"> </span><span class="n">String</span><span class="p">,</span>
+<span class="w">    </span><span class="o">`</span><span class="n">SeverityText</span><span class="o">`</span><span class="w"> </span><span class="n">String</span><span class="p">,</span>
+<span class="w">    </span><span class="o">`</span><span class="n">Message</span><span class="o">`</span><span class="w"> </span><span class="n">String</span><span class="p">,</span>
+<span class="w">    </span><span class="o">`</span><span class="n">RequestId</span><span class="o">`</span><span class="w"> </span><span class="n">String</span>
+<span class="p">)</span>
+<span class="n">ENGINE</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">MergeTree</span>
+<span class="k">PRIMARY</span><span class="w"> </span><span class="k">KEY</span><span class="w"> </span><span class="p">(</span><span class="w"> </span><span class="n">ServiceName</span><span class="p">,</span><span class="w"> </span><span class="k">Timestamp</span><span class="p">)</span>
+
+<span class="k">INSERT</span><span class="w"> </span><span class="k">INTO</span><span class="w"> </span><span class="n">events</span><span class="w"> </span><span class="p">(</span><span class="k">Timestamp</span><span class="p">,</span><span class="w"> </span><span class="n">ServiceName</span><span class="p">,</span><span class="w"> </span><span class="n">SeverityText</span><span class="p">,</span><span class="w"> </span><span class="n">Message</span><span class="p">)</span>
+<span class="k">VALUES</span>
+<span class="w">    </span><span class="p">(</span><span class="s1">'2025-09-05 10:15:00'</span><span class="p">,</span><span class="w"> </span><span class="s1">'nginx-d'</span><span class="p">,</span><span class="w"> </span><span class="s1">'info'</span><span class="p">,</span><span class="w"> </span><span class="s1">'User login successful'</span><span class="p">);</span>
+</code></pre>
+<ul>
+<li>On insert, ClickHouse does five things:
+<ol>
+<li><strong>Sorts</strong> rows by the primary key.</li>
+<li><strong>Builds a sparse primary index</strong>: the first key of each <strong>granule</strong> (about 8,000 rows; 8,192 by default), small enough to keep in memory.</li>
+<li><strong>Writes and compresses each column separately</strong>. Observability data often reaches 20:1 or more.</li>
+<li><strong>Finalises the part</strong> (column files, index, metadata). It is immediately queryable, so late data is fine.</li>
+<li><strong>Groups parts into partitions</strong>. Parts never merge across partitions. Use a coarse, low-cardinality partition key; fine partitions stop optimisation.</li>
+</ol>
+</li>
+</ul>
+<p><img src="/book-digest/observability-engineering/img/oe-14-granules.svg" alt="Figure 14-1 redrawn: rows sorted by the primary key, stored in granules with a sparse index" loading="lazy" /></p>
+<h3 id="query-execution">Query execution</h3>
+<pre class="hl"><code><span class="c1">-- Example 14-2: log event filtering</span>
+<span class="k">SELECT</span><span class="w"> </span><span class="n">Message</span>
+<span class="k">FROM</span><span class="w"> </span><span class="n">events</span>
+<span class="k">WHERE</span><span class="w"> </span><span class="k">Timestamp</span><span class="w"> </span><span class="k">BETWEEN</span><span class="w"> </span><span class="s1">'2025-07-22 10:13'</span><span class="w"> </span><span class="k">AND</span><span class="w"> </span><span class="s1">'2025-07-22 10:15'</span>
+<span class="w">  </span><span class="k">AND</span><span class="w"> </span><span class="n">ServiceName</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s1">'kube-system'</span>
+<span class="k">ORDER</span><span class="w"> </span><span class="k">BY</span><span class="w"> </span><span class="k">Timestamp</span><span class="w"> </span><span class="k">ASC</span>
+<span class="k">LIMIT</span><span class="w"> </span><span class="mi">1000</span>
+</code></pre>
+<p><img src="/book-digest/observability-engineering/img/oe-14-pruning.svg" alt="Pruning from partitions down to rows" loading="lazy" /></p>
+<ol>
+<li><strong>Partition pruning</strong>: with <code>PARTITION BY toStartOfDay(Timestamp)</code>, drop non-overlapping days.</li>
+<li><strong>Part pruning</strong>: drop parts whose min/max key range misses the window.</li>
+<li><strong>Granule pruning</strong>: binary-search the sparse index on (<code>ServiceName</code>, <code>Timestamp</code>) for candidate granules.</li>
+<li><strong>Columnar scan</strong>: read <code>ServiceName</code> and <code>Timestamp</code> for those granules and find exact rows. Only then fetch and decompress <code>Message</code> at those offsets (<strong>lazy materialisation</strong>). As in Retriever, unqueried columns are never read.</li>
+</ol>
+<h3 id="structured-logging-map-and-json">Structured logging, Map and JSON</h3>
+<ul>
+<li>Promote key attributes to typed columns so filters read a column instead of running <code>LIKE</code> over text. An integer status code is smaller and faster than a string.</li>
+</ul>
+<pre class="hl"><code><span class="c1">-- promote attributes to columns</span>
+<span class="k">ALTER</span><span class="w"> </span><span class="k">TABLE</span><span class="w"> </span><span class="n">events</span><span class="w"> </span><span class="k">ADD</span><span class="w"> </span><span class="k">COLUMN</span><span class="w"> </span><span class="n">HttpMethod</span><span class="w"> </span><span class="n">String</span><span class="p">;</span>
+<span class="k">ALTER</span><span class="w"> </span><span class="k">TABLE</span><span class="w"> </span><span class="n">events</span><span class="w"> </span><span class="k">ADD</span><span class="w"> </span><span class="k">COLUMN</span><span class="w"> </span><span class="n">HttpStatusCode</span><span class="w"> </span><span class="n">UInt16</span><span class="p">;</span>
+<span class="k">ALTER</span><span class="w"> </span><span class="k">TABLE</span><span class="w"> </span><span class="n">events</span><span class="w"> </span><span class="k">ADD</span><span class="w"> </span><span class="k">COLUMN</span><span class="w"> </span><span class="n">HttpPath</span><span class="w"> </span><span class="n">String</span><span class="p">;</span>
+
+<span class="k">SELECT</span><span class="w"> </span><span class="o">*</span><span class="w"> </span><span class="k">FROM</span><span class="w"> </span><span class="n">events</span>
+<span class="k">WHERE</span><span class="w"> </span><span class="k">Timestamp</span><span class="w"> </span><span class="k">BETWEEN</span><span class="w"> </span><span class="n">now</span><span class="p">()</span><span class="w"> </span><span class="o">-</span><span class="w"> </span><span class="nb">INTERVAL</span><span class="w"> </span><span class="mi">1</span><span class="w"> </span><span class="n">HOUR</span><span class="w"> </span><span class="k">AND</span><span class="w"> </span><span class="n">now</span><span class="p">()</span>
+<span class="w">  </span><span class="k">AND</span><span class="w"> </span><span class="n">HttpStatusCode</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="mi">404</span><span class="p">;</span>
+</code></pre>
+<ul>
+<li>A column per attribute does not scale as <code>customer.id</code>, <code>feature_flag.key</code>, <code>pod.name</code> and others appear. Keep a few top-level columns and put the rest in a <strong>Map</strong>:</li>
+</ul>
+<pre class="hl"><code><span class="k">ALTER</span><span class="w"> </span><span class="k">TABLE</span><span class="w"> </span><span class="n">events</span><span class="w"> </span><span class="k">ADD</span><span class="w"> </span><span class="k">COLUMN</span><span class="w"> </span><span class="n">LogAttributes</span><span class="w"> </span><span class="k">Map</span><span class="p">(</span><span class="n">String</span><span class="p">,</span><span class="w"> </span><span class="n">String</span><span class="p">)</span><span class="w"> </span><span class="n">CODEC</span><span class="p">(</span><span class="n">ZSTD</span><span class="p">(</span><span class="mi">1</span><span class="p">));</span>
+</code></pre>
+<ul>
+<li>Map trade-offs:
+<ul>
+<li>reading one key reads all keys and values (more I/O), and map keys cannot be in the primary key</li>
+<li>Use maps sparingly, and promote hot keys with skip indexes or materialised columns.</li>
+</ul>
+</li>
+<li>The <strong>JSON type</strong> (introduced 2025) accepts wide JSON, automatically creates columns for frequent fields, keeps rare ones in a typed blob, handles deep nesting, and avoids Map's performance problems.</li>
+</ul>
+<h3 id="primary-key-design">Primary key design</h3>
+<ul>
+<li>The key fixes physical order and pruning. Choose by query pattern: <code>PRIMARY KEY (ServiceName, Timestamp)</code> if you filter by service first
+<ul>
+<li><code>PRIMARY KEY (Timestamp, ServiceName)</code> if you scan all services in a window. No single key fits all</li>
+<li>materialised views and projections add alternative orderings.</li>
+</ul>
+</li>
+</ul>
+<h3 id="caches">Caches</h3>
+<table>
+<thead>
+<tr>
+<th>Cache</th>
+<th>What it holds</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><strong>Query cache</strong></td>
+<td>whole results, matched by the query's syntax tree; enable per query for frequent queries to avoid thrashing</td>
+</tr>
+<tr>
+<td><strong>Query condition (predicate) cache</strong></td>
+<td>one bit per granule per condition (for example <code>threshold &gt; 10</code>); 0 means skip next time</td>
+</tr>
+<tr>
+<td><strong>Filesystem cache</strong></td>
+<td>raw table data, metadata, even whole Parquet files on a faster disk in front of slow disk or object storage</td>
+</tr>
+<tr>
+<td><strong>Userspace page cache</strong></td>
+<td>the same in memory, managed by ClickHouse rather than the kernel (better than tmpfs)</td>
+</tr>
+</tbody>
+</table>
+<h2 id="14-3-collecting-data">14.3 Collecting data</h2>
+<ul>
+<li>Use the <strong>OpenTelemetry Collector's ClickHouse exporter</strong>. Its default schema follows the OTel logs model and suits small to mid-sized workloads.</li>
+<li><strong>Fewer, larger inserts</strong> are faster: use the batch processor on a central gateway. Without one (DaemonSet or sidecar collectors), <code>async_insert=1</code> lets the server batch.
+<ul>
+<li><code>wait_for_async_insert=1</code>: confirmed inserts with retries and backpressure.</li>
+<li><code>wait_for_async_insert=0</code>: fire-and-forget, lower latency, less durable.</li>
+</ul>
+</li>
+<li><strong>Idempotency</strong>: block hashes are kept for a configurable window, so a retried identical insert is deduplicated and reported as success.</li>
+<li>Alternatives:
+<ul>
+<li>a durable buffer (Kafka or S3) read by the Kafka table engine or <strong>S3Queue</strong>, a bigger queue than a collector's disk
+<ul>
+<li>The team says its own cluster keeps up with tens of millions of inserts a second without one</li>
+</ul>
+</li>
+<li>many input formats and language clients;</li>
+<li>table engines for external databases such as PostgreSQL;</li>
+<li>the HTTP interface for webhooks (for example PagerDuty).</li>
+</ul>
+</li>
+</ul>
+<h2 id="14-4-querying-data">14.4 Querying data</h2>
+<pre class="hl"><code><span class="c1">-- Example 14-3: a simple query</span>
+<span class="k">SELECT</span><span class="w"> </span><span class="o">*</span>
+<span class="k">FROM</span><span class="w"> </span><span class="n">events</span>
+<span class="k">WHERE</span><span class="w"> </span><span class="k">Timestamp</span><span class="w"> </span><span class="o">&gt;</span><span class="w"> </span><span class="n">now</span><span class="p">()</span><span class="w"> </span><span class="o">-</span><span class="w"> </span><span class="nb">INTERVAL</span><span class="w"> </span><span class="mi">1</span><span class="w"> </span><span class="n">hour</span>
+<span class="w">  </span><span class="k">AND</span><span class="w"> </span><span class="n">ServiceName</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s1">'nginx'</span>
+<span class="w">  </span><span class="k">AND</span><span class="w"> </span><span class="n">Message</span><span class="w"> </span><span class="k">LIKE</span><span class="w"> </span><span class="s1">'exited%'</span>
+</code></pre>
+<ul>
+<li>HyperDX expresses the same thing in Lucene-like syntax: <code>ServiceName:nginx and Message:exited*</code>.</li>
+</ul>
+<pre class="hl"><code><span class="c1">-- Example 14-4: slowest nginx endpoints</span>
+<span class="k">SELECT</span>
+<span class="w">    </span><span class="n">Path</span><span class="p">,</span>
+<span class="w">    </span><span class="k">count</span><span class="p">()</span><span class="w"> </span><span class="k">AS</span><span class="w"> </span><span class="n">Requests</span><span class="p">,</span>
+<span class="w">    </span><span class="n">round</span><span class="p">(</span><span class="n">quantile</span><span class="p">(</span><span class="mi">0</span><span class="p">.</span><span class="mi">95</span><span class="p">)(</span><span class="n">RequestTime</span><span class="p">),</span><span class="w"> </span><span class="mi">3</span><span class="p">)</span><span class="w"> </span><span class="k">AS</span><span class="w"> </span><span class="n">P95_s</span><span class="p">,</span>
+<span class="w">    </span><span class="n">round</span><span class="p">(</span><span class="n">quantile</span><span class="p">(</span><span class="mi">0</span><span class="p">.</span><span class="mi">99</span><span class="p">)(</span><span class="n">RequestTime</span><span class="p">),</span><span class="w"> </span><span class="mi">3</span><span class="p">)</span><span class="w"> </span><span class="k">AS</span><span class="w"> </span><span class="n">P99_s</span>
+<span class="k">FROM</span><span class="w"> </span><span class="n">events</span>
+<span class="k">WHERE</span><span class="w"> </span><span class="n">ServiceName</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s1">'nginx'</span>
+<span class="w">  </span><span class="k">AND</span><span class="w"> </span><span class="k">Timestamp</span><span class="w"> </span><span class="o">&gt;</span><span class="w"> </span><span class="n">now</span><span class="p">()</span><span class="w"> </span><span class="o">-</span><span class="w"> </span><span class="nb">INTERVAL</span><span class="w"> </span><span class="mi">1</span><span class="w"> </span><span class="n">HOUR</span>
+<span class="k">GROUP</span><span class="w"> </span><span class="k">BY</span><span class="w"> </span><span class="n">Path</span>
+<span class="k">HAVING</span><span class="w"> </span><span class="n">Requests</span><span class="w"> </span><span class="o">&gt;=</span><span class="w"> </span><span class="mi">100</span>
+<span class="k">ORDER</span><span class="w"> </span><span class="k">BY</span><span class="w"> </span><span class="n">P95_s</span><span class="w"> </span><span class="k">DESC</span>
+<span class="k">LIMIT</span><span class="w"> </span><span class="mi">20</span><span class="p">;</span>
+</code></pre>
+<table>
+<thead>
+<tr>
+<th>Path</th>
+<th>Requests</th>
+<th>P95 (s)</th>
+<th>P99 (s)</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>/api/v1/orders</code></td>
+<td>40,723</td>
+<td>1.034</td>
+<td>1.78</td>
+</tr>
+<tr>
+<td><code>/api/v1/users</code></td>
+<td>23,161</td>
+<td>0.699</td>
+<td>1.08</td>
+</tr>
+<tr>
+<td><code>/</code></td>
+<td>56,093</td>
+<td>0.555</td>
+<td>0.895</td>
+</tr>
+<tr>
+<td><code>/static/img</code></td>
+<td>20,088</td>
+<td>0.491</td>
+<td>0.82</td>
+</tr>
+</tbody>
+</table>
+<ul>
+<li>The table shows volume, tail latency and priority at once:
+<ul>
+<li><code>/api/v1/orders</code> is the clear suspect, and the busy <code>/</code> and <code>/static/img</code> are fine</li>
+<li>It is computed on demand from wide events, so you can drill to single events or group by path plus version plus remote IP, which would exceed any metric system's cardinality limits.</li>
+</ul>
+</li>
+</ul>
+<h3 id="complex-joins-asof-join">Complex joins: ASOF JOIN</h3>
+<ul>
+<li>Tracing links events at ingest time (trace IDs, fixed schemas)
+<ul>
+<li>ClickHouse can <strong>defer links to query time</strong>: JOINs on columns, Map fields or expressions</li>
+<li>An <strong>ASOF JOIN</strong> matches each row to the nearest following (or preceding) row in an ordered sequence.</li>
+</ul>
+</li>
+<li>Goal: time to recover after a container crash, joining <code>events</code> (crash messages) to <code>kube_events</code> (<code>ContainerReady</code>).</li>
+</ul>
+<p><img src="/book-digest/observability-engineering/img/oe-14-asof.svg" alt="ASOF JOIN: each failure matched to the next ContainerReady for the same container" loading="lazy" /></p>
+<pre class="hl"><code><span class="c1">-- Example 14-5: ASOF JOIN for recovery time</span>
+<span class="k">SELECT</span>
+<span class="w">    </span><span class="n">failures</span><span class="p">.</span><span class="n">ContainerId</span><span class="w"> </span><span class="k">as</span><span class="w"> </span><span class="n">ContainerId</span><span class="p">,</span>
+<span class="w">    </span><span class="n">failures</span><span class="p">.</span><span class="k">Timestamp</span><span class="w"> </span><span class="k">AS</span><span class="w"> </span><span class="n">FailureTime</span><span class="p">,</span>
+<span class="w">    </span><span class="n">recoveries</span><span class="p">.</span><span class="k">Timestamp</span><span class="w"> </span><span class="k">AS</span><span class="w"> </span><span class="n">RecoveryTime</span><span class="p">,</span>
+<span class="w">    </span><span class="n">dateDiff</span><span class="p">(</span><span class="k">second</span><span class="p">,</span><span class="w"> </span><span class="n">failures</span><span class="p">.</span><span class="k">Timestamp</span><span class="p">,</span><span class="w"> </span><span class="n">recoveries</span><span class="p">.</span><span class="k">Timestamp</span><span class="p">)</span><span class="w"> </span><span class="k">AS</span><span class="w"> </span><span class="n">RecoverySeconds</span>
+<span class="k">FROM</span>
+<span class="w">    </span><span class="n">events</span><span class="w"> </span><span class="k">AS</span><span class="w"> </span><span class="n">failures</span>
+<span class="n">ASOF</span><span class="w"> </span><span class="k">LEFT</span><span class="w"> </span><span class="k">JOIN</span>
+<span class="w">    </span><span class="n">kube_events</span><span class="w"> </span><span class="k">AS</span><span class="w"> </span><span class="n">recoveries</span>
+<span class="w">    </span><span class="k">ON</span><span class="w"> </span><span class="n">failures</span><span class="p">.</span><span class="n">ContainerId</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">recoveries</span><span class="p">.</span><span class="n">ContainerId</span>
+<span class="w">    </span><span class="k">AND</span><span class="w"> </span><span class="n">failures</span><span class="p">.</span><span class="k">Timestamp</span><span class="w"> </span><span class="o">&lt;</span><span class="w"> </span><span class="n">recoveries</span><span class="p">.</span><span class="k">Timestamp</span>
+<span class="k">WHERE</span>
+<span class="w">    </span><span class="n">failures</span><span class="p">.</span><span class="n">Message</span><span class="w"> </span><span class="k">LIKE</span><span class="w"> </span><span class="s1">'exited abnormally%'</span>
+<span class="w">    </span><span class="k">AND</span><span class="w"> </span><span class="n">recoveries</span><span class="p">.</span><span class="n">EventType</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s1">'ContainerReady'</span>
+<span class="k">ORDER</span><span class="w"> </span><span class="k">BY</span>
+<span class="w">    </span><span class="n">failures</span><span class="p">.</span><span class="n">ContainerId</span><span class="p">,</span>
+<span class="w">    </span><span class="n">failures</span><span class="p">.</span><span class="k">Timestamp</span><span class="p">;</span>
+</code></pre>
+<table>
+<thead>
+<tr>
+<th>ContainerId</th>
+<th>FailureTime</th>
+<th>RecoveryTime</th>
+<th>RecoverySeconds</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>nginx</td>
+<td>2025-08-13 10:00:00</td>
+<td>2025-08-13 10:16:01</td>
+<td>961</td>
+</tr>
+<tr>
+<td>apiserver</td>
+<td>2025-08-13 10:15:00</td>
+<td>2025-08-13 10:16:03</td>
+<td>63</td>
+</tr>
+</tbody>
+</table>
+<ul>
+<li>The result is a recovery-time metric built on demand from raw events. Adding the image tag shows MTTR per release.</li>
+</ul>
+<div class="callout c-warning"><div class="callout-title">Inconsistencies in the example</div><div class="callout-body">
+<ul>
+<li>The input tables give apiserver a failure at 10:00:00 and recovery at <strong>11:16:03</strong>, but the result table shows 10:15:00 and 10:16:03 (63 s). nginx's 961 s matches its inputs.</li>
+<li>The <code>EventType = 'ContainerReady'</code> filter sits in <code>WHERE</code>, after the ASOF match. If other Kubernetes events fall between crash and readiness, the join may match one of those first. Filtering <code>kube_events</code> in a subquery before joining avoids this (my reading, not tested).</li>
+<li>The MTTR variant mentions <code>image_tag</code> and <code>container_id</code> while the tables use <code>ContainerId</code>.</li>
+</ul>
+</div></div>
+<h2 id="14-5-scaling-vertically">14.5 Scaling vertically</h2>
+<ul>
+<li>At scale, the bottleneck is how data is stored and queried
+<ul>
+<li>Map and JSON fields need optimising over trillions of rows. Scaling means evolving the data model from measurements, not only adding hardware.</li>
+</ul>
+</li>
+<li><strong>Profile</strong> with ClickHouse's system tables (documented under query optimisation); be hypothesis-driven, not guessing.</li>
+</ul>
+<h3 id="within-a-table">Within a table</h3>
+<ul>
+<li><strong>Skip indexes</strong>
+<ul>
+<li>attach statistics to granules so the planner can skip them</li>
+<li>They work only if matches cluster in few granules, which means correlating with the primary key order</li>
+<li>Otherwise they bloat storage and can slow queries.</li>
+</ul>
+</li>
+</ul>
+<pre class="hl"><code><span class="c1">-- Example 14-6: skip indexes (adapted from the default OTel logs schema)</span>
+<span class="k">INDEX</span><span class="w"> </span><span class="n">idx_request_id</span><span class="w"> </span><span class="n">RequestId</span><span class="w"> </span><span class="k">TYPE</span><span class="w"> </span><span class="n">bloom_filter</span><span class="p">(</span><span class="mi">0</span><span class="p">.</span><span class="mi">001</span><span class="p">)</span><span class="w"> </span><span class="n">GRANULARITY</span><span class="w"> </span><span class="mi">1</span><span class="p">,</span>
+<span class="k">INDEX</span><span class="w"> </span><span class="n">idx_res_attr_key</span><span class="w"> </span><span class="n">mapKeys</span><span class="p">(</span><span class="n">LogAttributes</span><span class="p">)</span><span class="w"> </span><span class="k">TYPE</span><span class="w"> </span><span class="n">bloom_filter</span><span class="p">(</span><span class="mi">0</span><span class="p">.</span><span class="mi">01</span><span class="p">)</span>
+<span class="w">  </span><span class="n">GRANULARITY</span><span class="w"> </span><span class="mi">1</span><span class="p">,</span>
+<span class="k">INDEX</span><span class="w"> </span><span class="n">idx_res_attr_value</span><span class="w"> </span><span class="n">mapValues</span><span class="p">(</span><span class="n">LogAttributes</span><span class="p">)</span><span class="w"> </span><span class="k">TYPE</span><span class="w"> </span><span class="n">bloom_filter</span><span class="p">(</span><span class="mi">0</span><span class="p">.</span><span class="mi">01</span><span class="p">)</span>
+<span class="w">  </span><span class="n">GRANULARITY</span><span class="w"> </span><span class="mi">1</span><span class="p">,</span>
+<span class="p">...</span>
+<span class="k">INDEX</span><span class="w"> </span><span class="n">idx_message</span><span class="w"> </span><span class="n">Message</span><span class="w"> </span><span class="k">TYPE</span><span class="w"> </span><span class="n">tokenbf_v1</span><span class="p">(</span><span class="mi">32768</span><span class="p">,</span><span class="w"> </span><span class="mi">3</span><span class="p">,</span><span class="w"> </span><span class="mi">0</span><span class="p">)</span><span class="w"> </span><span class="n">GRANULARITY</span><span class="w"> </span><span class="mi">8</span>
+</code></pre>
+<ul>
+<li>What each index does:
+<ul>
+<li><code>bloom_filter(0.001)</code> on <code>RequestId</code> gives a 0.1% false-positive rate for needle-in-a-haystack lookups; <code>GRANULARITY 1</code> covers one granule (8,192 rows);</li>
+<li>Bloom filters on map <strong>keys</strong> and on map <strong>values</strong> avoid scanning whole maps;</li>
+<li><code>tokenbf_v1(32768, 3, 0)</code> tokenises <code>Message</code> (&quot;The quick brown Jabberwocky&quot; becomes four tokens) into a 32,768-byte filter with 3 hash functions
+<ul>
+<li>It works best for rare terms in high-uniqueness strings.</li>
+</ul>
+</li>
+</ul>
+</li>
+<li><strong>MinMax</strong> indexes store each granule's min and max, so one comparison skips a granule. Good for outliers, such as spans over a duration threshold.</li>
+</ul>
+<p><img src="/book-digest/observability-engineering/img/oe-14-minmax.svg" alt="Figure 14-2 redrawn: a MinMax index skips granules whose max is below the threshold" loading="lazy" /></p>
+<ul>
+<li><strong>Inverted (full-text) indexes</strong> prune granules for token queries with deterministic results, similar to Retriever's Bleve-based full-text indexes.</li>
+<li><strong>Materialised columns</strong>
+<ul>
+<li>store derived columns (for example <code>pod_name</code>, <code>region</code> or <code>query_id</code> pulled from a map), updated automatically, so they gain ordering, compression and indexes</li>
+<li>The JSON type does this automatically</li>
+<li>Retriever's calculated fields are the read-time counterpart.</li>
+</ul>
+</li>
+<li><strong>Projections</strong>
+<ul>
+<li>are hidden, automatically maintained copies of chosen columns with a different primary key, optionally pre-aggregated</li>
+<li>The planner picks the cheapest without query changes, which suits multiple query patterns over one table</li>
+<li>They cost storage and ingest I/O; object storage lowers the cost.</li>
+</ul>
+</li>
+</ul>
+<h3 id="across-tables">Across tables</h3>
+<ul>
+<li><strong>Incremental materialised views</strong> act like AFTER INSERT triggers: they transform or aggregate new rows into a target table at insert time, moving cost from query to insert.
+<ul>
+<li>With a single view, inserts are atomic and use the same deduplication.</li>
+<li>Views can be chained into simple streaming pipelines.</li>
+<li>The source table is the one entry point, and its schema is the baseline.</li>
+</ul>
+</li>
+</ul>
+<p><img src="/book-digest/observability-engineering/img/oe-14-mv-chain.svg" alt="Figure 14-3 redrawn: rows land in logs_null; views copy, filter errors and aggregate" loading="lazy" /></p>
+<ul>
+<li><strong>Merge table</strong>
+<ul>
+<li>(not MergeTree): a view over several tables, even with different schemas, partitioning or ordering, queried as one</li>
+<li>For example, <code>query_log</code> is rotated to <code>query_log_0</code>, <code>query_log_1</code> and so on after upgrades:</li>
+</ul>
+</li>
+</ul>
+<pre class="hl"><code><span class="k">SELECT</span><span class="w"> </span><span class="o">*</span><span class="w"> </span><span class="k">from</span><span class="w"> </span><span class="n">merge</span><span class="p">(</span><span class="s1">'system'</span><span class="p">,</span><span class="w"> </span><span class="s1">'^query_log.*'</span><span class="p">)</span>
+</code></pre>
+<ul>
+<li>The chapter prints this with curly quotes; ClickHouse needs straight quotes, as here
+<ul>
+<li>It picks the minimum schema that fits all the tables</li>
+<li>This lets schemas evolve (an integer status code becoming an enum, <code>user_id</code> promoted from a map) without rewriting history</li>
+<li>Retriever's <code>COALESCE</code> calculated field is the convergent counterpart.</li>
+</ul>
+</li>
+</ul>
+<p><img src="/book-digest/observability-engineering/img/oe-14-merge-table.svg" alt="Figure 14-4 redrawn: errors and non-errors split into tables, reunited by a Merge table" loading="lazy" /></p>
+<h3 id="data-lifecycle-management">Data lifecycle management</h3>
+<ul>
+<li>Recent data is hot and old data is for trends and forensics. TTLs move data from SSD (instance-attached or persistent volume) to object storage by age or disk fill.</li>
+<li>Unlike Retriever, which offloads to S3 eagerly to widen parallel reads, ClickHouse in this pattern keeps data local while it is likely to be queried. Queries look the same whatever the tier
+<ul>
+<li>S3, Google Cloud Storage, MinIO and Azure Blob are supported.</li>
+</ul>
+</li>
+</ul>
+<p><img src="/book-digest/observability-engineering/img/oe-14-tiers.svg" alt="Figure 14-5 redrawn: access frequency falls from NVMe to spinning disk to object storage" loading="lazy" /></p>
+<pre class="hl"><code><span class="c1">-- move after 90 days, delete after a year (straight quotes; the chapter prints curly ones)</span>
+<span class="k">ALTER</span><span class="w"> </span><span class="k">TABLE</span><span class="w"> </span><span class="n">events</span>
+<span class="k">MODIFY</span><span class="w"> </span><span class="n">TTL</span>
+<span class="w">    </span><span class="k">Timestamp</span><span class="w"> </span><span class="o">+</span><span class="w"> </span><span class="nb">INTERVAL</span><span class="w"> </span><span class="mi">90</span><span class="w"> </span><span class="k">DAY</span><span class="w"> </span><span class="k">TO</span><span class="w"> </span><span class="n">DISK</span><span class="w"> </span><span class="s1">'s3_ia_disk'</span><span class="p">,</span>
+<span class="w">    </span><span class="k">Timestamp</span><span class="w"> </span><span class="o">+</span><span class="w"> </span><span class="nb">INTERVAL</span><span class="w"> </span><span class="mi">365</span><span class="w"> </span><span class="k">DAY</span><span class="w"> </span><span class="k">DELETE</span>
+</code></pre>
+<ul>
+<li>TTLs run during merges and can scan a lot
+<ul>
+<li><code>ttl_only_drop_parts=1</code> drops whole parts, which needs data clustered by time (a time-first primary key), or a coarse <code>PARTITION BY toStartOfWeek(Timestamp)</code>.</li>
+</ul>
+</li>
+<li>TTLs can use <code>WHERE</code> (keep errors longer), apply per column, or <code>GROUP BY</code> to downsample into summaries.</li>
+</ul>
+<h2 id="14-6-scaling-horizontally">14.6 Scaling horizontally</h2>
+<ul>
+<li>A well-provisioned single host handles terabytes
+<ul>
+<li><strong>Scale vertically first</strong>: ClickHouse uses modern hardware fully (no JVM limits), and staying on one host avoids the network</li>
+<li>Shard for capacity, replicate for availability.</li>
+</ul>
+</li>
+</ul>
+<h3 id="replication">Replication</h3>
+<ul>
+<li><strong>ReplicatedMergeTree</strong>
+<ul>
+<li>uses <strong>Keeper</strong>, a Raft-based replacement for ZooKeeper</li>
+<li>the same binary runs as server or keeper. Replication is <strong>active-active</strong> over table state (parts plus metadata). Any node can:</li>
+<li><strong>insert</strong> (add parts);</li>
+<li><strong>merge</strong> (new parts replace old);</li>
+<li>run <strong>mutations or DDL</strong> (change parts or metadata).</li>
+</ul>
+</li>
+<li>Each operation is logged in Keeper's global replication log (typically three Keeper nodes) and replayed asynchronously, giving eventual consistency. <code>insert_quorum</code> makes an insert succeed only once enough replicas have it
+<ul>
+<li>otherwise the block is removed everywhere.</li>
+</ul>
+</li>
+</ul>
+<p><img src="/book-digest/observability-engineering/img/oe-14-replication.svg" alt="Figures 14-6 to 14-12 redrawn: parts A and B replicate, node 3 merges them into C, others follow" loading="lazy" /></p>
+<ol>
+<li>Node 1 receives two inserts, creating parts A and B, and logs them in Keeper.</li>
+<li>Node 2 replays the first entry and downloads A from node 1.</li>
+<li>Node 3 replays both and downloads A and B.</li>
+<li>Node 3 merges A and B into C, deletes the inputs, and logs the merge.</li>
+<li>Node 2 catches up and downloads B.</li>
+<li>Nodes 1 and 2 reach the merge entry, download C from node 3 or merge locally (by setting), then delete A and B.</li>
+</ol>
+<ul>
+<li>Backups (including to object storage) cover a cold start. <strong>Parallel replicas</strong> split one query across replicas.</li>
+</ul>
+<h3 id="sharding">Sharding</h3>
+<ul>
+<li><strong>Shared-nothing</strong>:
+<ul>
+<li>shards do not coordinate</li>
+<li>The inserting application can choose the shard, or a <strong>Distributed table</strong> (a proxy that stores nothing) routes rows by a <strong>sharding key</strong> (for example <code>ServiceName</code> or <code>Region</code>, unrelated to the primary key) or at random</li>
+<li>On read, it fans the query out, each shard aggregates locally, and the initiating node merges.</li>
+</ul>
+</li>
+</ul>
+<p><img src="/book-digest/observability-engineering/img/oe-14-shards.svg" alt="Figures 14-13 and 14-14 redrawn: two shards behind a Distributed table" loading="lazy" /></p>
+<h3 id="single-region-and-multiregion-clusters">Single-region and multiregion clusters</h3>
+<p><img src="/book-digest/observability-engineering/img/oe-14-single-region.svg" alt="Figure 14-15 redrawn: two ReplicatedMergeTree nodes, a three-node Keeper, load-balanced writes" loading="lazy" /></p>
+<ul>
+<li>A simple observability cluster is two ClickHouse nodes with ReplicatedMergeTree and a separately hosted three-node Keeper; writes are load-balanced.</li>
+<li>Sizing, as the chapter reports:
+<ul>
+<li>one 32-core, 128 GB server ingests about <strong>20 billion events a day</strong>, peaking at 300,000 to 400,000 a second, or about 500,000 with load balancing across replicas
+<ul>
+<li>adding nodes scales almost linearly</li>
+</ul>
+</li>
+<li>compression of 10 to 20 times turns 20 TB of raw data a day into 1 to 2 TB;</li>
+<li>two servers with 7.5 TB of NVMe each, each holding a full copy, keep at least three days before object storage is needed.</li>
+</ul>
+</li>
+<li>Subsecond typical queries are achievable with good schema, partitioning and indexing.</li>
+</ul>
+<p><img src="/book-digest/observability-engineering/img/oe-14-multi-region.svg" alt="Figure 14-16 redrawn: each region ingests locally; a Distributed table keyed by Region federates queries" loading="lazy" /></p>
+<ul>
+<li>Multiregion:
+<ul>
+<li>inserts stay local (lower latency, cost and risk), and a Distributed table sharded by <code>Region</code> routes queries</li>
+<li>Scale within a region with shards and replicas</li>
+<li>Add a region by extending the Distributed definition</li>
+<li>If one region fails, queries continue on the rest.</li>
+</ul>
+</li>
+</ul>
+<h3 id="sharedmergetree">SharedMergeTree</h3>
+<ul>
+<li>A <strong>proprietary</strong> cloud-native replacement for ReplicatedMergeTree that powers ClickHouse Cloud, on shared object storage
+<ul>
+<li>Like Retriever, stateless query nodes read from object storage, though neither is needed for a basic backend.</li>
+</ul>
+</li>
+</ul>
+<table>
+<thead>
+<tr>
+<th>Property</th>
+<th>SharedMergeTree</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Sharding</td>
+<td>none: one shard in object storage; nodes learn state via Keeper</td>
+</tr>
+<tr>
+<td>Storage versus compute</td>
+<td>replicas hold no copy, only add compute; scale horizontally and vertically</td>
+</tr>
+<tr>
+<td>Query execution</td>
+<td>shared across nodes; higher insert throughput across ingest workers</td>
+</tr>
+<tr>
+<td>Elasticity</td>
+<td>fast scale up and down, scale to zero; hundreds of replicas per table</td>
+</tr>
+<tr>
+<td>Consistency</td>
+<td>lightweight strong consistency for SELECT</td>
+</tr>
+<tr>
+<td>Cost</td>
+<td>object storage instead of NVMe</td>
+</tr>
+</tbody>
+</table>
+<ul>
+<li>Replicas do not talk to each other
+<ul>
+<li>they coordinate via storage and Keeper. The team recommends it for most observability workloads if a proprietary service is acceptable: higher insert throughput and lower storage cost, so retention &quot;becomes a nonissue&quot;.</li>
+</ul>
+</li>
+</ul>
+<h2 id="14-7-visualising-your-data">14.7 Visualising your data</h2>
+<ul>
+<li>SQL lets teams build their own tools, but most want something ready made
+<ul>
+<li><strong>HyperDX</strong>, MIT-licensed and built for ClickHouse, offers filtering, timelines, real-time dashboards and Lucene-style search</li>
+<li>The team says they would have built on it had it existed earlier.</li>
+</ul>
+</li>
+</ul>
+<p><img src="/book-digest/observability-engineering/img/oe-14-hyperdx.svg" alt="Figure 14-17 redrawn (schematic): a HyperDX-style search view for logs and traces" loading="lazy" /></p>
+<h2 id="14-8-conclusion">14.8 Conclusion</h2>
+<ul>
+<li>Many teams, from vendors to large self-managed deployments, run observability on ClickHouse with OTel and HyperDX as an open alternative to SaaS. Next: sampling to manage volume.</li>
+</ul>
+<h2 id="summary-points">Summary points</h2>
+<ul>
+<li>Parts per insert, sorted, compressed; granules plus a sparse index; background merges.</li>
+<li>Prune partitions, parts and granules; lazily read output columns.</li>
+<li>Columns for hot fields, Map or JSON for the long tail.</li>
+<li>Skip indexes, materialised columns, projections; materialised views, Merge tables.</li>
+<li>TTL tiering; vertical first, then replicas and shards; SharedMergeTree for elasticity.</li>
+</ul>
+<details class="callout c-note"><summary>Terms to carry forward</summary><div class="callout-body">
+<ul>
+<li><strong>MergeTree / part / granule / partition</strong>: ClickHouse's engine and units.</li>
+<li><strong>Sparse primary index</strong>: first key per granule.</li>
+<li><strong>Lazy materialisation</strong>: fetching output columns only for matched rows.</li>
+<li><strong>Skip index (Bloom, tokenbf, MinMax), inverted index</strong>: granule pruning structures.</li>
+<li><strong>Projection / materialised view / Merge table</strong>: alternative ordering / insert-time transform / union view.</li>
+<li><strong>ASOF JOIN</strong>: join to the nearest row in an ordered sequence.</li>
+<li><strong>ReplicatedMergeTree, Keeper, Distributed table, SharedMergeTree</strong>: scaling components.</li>
+</ul>
+</div></details>
+<h2 id="q-a">Q&amp;A</h2>
+<h2 id="source">Source</h2>
+<ul>
+<li>Majors, Fong-Jones, Miranda, with Parker, <em>Observability Engineering</em>, 2nd edition (O'Reilly, 2026), chapter 14 (ClickHouse team): <a href="https://learning.oreilly.com/library/view/observability-engineering-2nd/9781098179915/ch14.html" target="_blank" rel="noopener noreferrer">https://learning.oreilly.com/library/view/observability-engineering-2nd/9781098179915/ch14.html</a></li>
+<li>ClickHouse documentation, MergeTree: <a href="https://clickhouse.com/docs/engines/table-engines/mergetree-family/mergetree" target="_blank" rel="noopener noreferrer">https://clickhouse.com/docs/engines/table-engines/mergetree-family/mergetree</a></li>
+<li>HyperDX: <a href="https://github.com/hyperdxio/hyperdx" target="_blank" rel="noopener noreferrer">https://github.com/hyperdxio/hyperdx</a></li>
+<li>The inconsistencies (apiserver times, ASOF filter placement, quotes) are my own reading of the listings; the sizing figures are as the ClickHouse team reports them.</li>
+<li>Own-words summary, read in O'Reilly online
+<ul>
+<li>Figures 14-1 to 14-17 redrawn (replication steps 14-6 to 14-12 combined, 14-13 and 14-14 combined, 14-17 as a schematic); pruning and ASOF diagrams drawn here</li>
+<li>SQL listings reproduced from the chapter, with quotes straightened.</li>
+</ul>
+</li>
+</ul>
+<h2 id="related">Related</h2>
+<ul>
+<li><a href="/book-digest/observability-engineering/oe-13-efficient-data-storage-with-retriever/">Observability Engineering 13: Efficient Data Storage with Retriever</a></li>
+<li><a href="/book-digest/observability-engineering/oe-15-cheap-and-accurate-enough-sampling/">Observability Engineering 15: Cheap and Accurate Enough Sampling</a></li>
+</ul>
+<nav class="pager"><a href="/book-digest/observability-engineering/oe-13-efficient-data-storage-with-retriever/">&larr; Observability Engineering 13: Efficient Data Storage with Retriever</a><a href="/book-digest/observability-engineering/">Contents</a><a href="/book-digest/observability-engineering/oe-15-cheap-and-accurate-enough-sampling/">Observability Engineering 15: Cheap and Accurate Enough Sampling &rarr;</a></nav></main>
+<style>
+main img{cursor:zoom-in}
+#zb{position:fixed;inset:0;background:rgba(0,0,0,.92);z-index:9999;display:none;touch-action:none;overflow:hidden}
+#zb img{position:absolute;left:0;top:0;transform-origin:0 0;max-width:none;background:#fff;border-radius:6px;user-select:none;-webkit-user-drag:none;cursor:grab}
+#zx{position:fixed;top:10px;right:12px;z-index:10000;display:none;font:600 15px system-ui;color:#fff;background:rgba(255,255,255,.18);border:0;border-radius:20px;padding:8px 14px}
+</style>
+<div id="zb"></div><button id="zx" aria-label="Close">Close</button>
+<script>
+(function(){
+var zb=document.getElementById('zb'),zx=document.getElementById('zx'),im=null,s=1,x=0,y=0,mn=1,P={},d0=0,s0=1,last=0,moved=false;
+function ap(){im.style.transform='translate('+x+'px,'+y+'px) scale('+s+')';}
+function fit(){var W=zb.clientWidth,H=zb.clientHeight,w=im.naturalWidth||W,h=im.naturalHeight||H;mn=Math.min(W/w,H/h,1);im.style.width=w+'px';im.style.height=h+'px';s=mn;x=(W-w*s)/2;y=(H-h*s)/2;ap();}
+function clamp(){var W=zb.clientWidth,H=zb.clientHeight,w=im.naturalWidth*s,h=im.naturalHeight*s;x=w<=W?(W-w)/2:Math.min(0,Math.max(W-w,x));y=h<=H?(H-h)/2:Math.min(0,Math.max(H-h,y));}
+function zoomAt(cx,cy,ns){ns=Math.max(mn,Math.min(ns,mn*8));x=cx-(cx-x)*ns/s;y=cy-(cy-y)*ns/s;s=ns;clamp();ap();}
+function open(src,alt){im=new Image();im.alt=alt||'';im.draggable=false;zb.innerHTML='';zb.appendChild(im);zb.style.display='block';zx.style.display='block';document.body.style.overflow='hidden';im.onload=fit;im.src=src;if(im.complete&&im.naturalWidth)fit();}
+function close(){zb.style.display='none';zx.style.display='none';zb.innerHTML='';document.body.style.overflow='';P={};}
+document.addEventListener('click',function(e){var t=e.target;if(t.tagName==='IMG'&&t.closest('main')&&zb.style.display!=='block'){e.preventDefault();open(t.currentSrc||t.src,t.alt);}});
+zx.addEventListener('click',close);
+document.addEventListener('keydown',function(e){if(e.key==='Escape')close();});
+zb.addEventListener('wheel',function(e){e.preventDefault();zoomAt(e.clientX,e.clientY,s*(e.deltaY<0?1.15:1/1.15));},{passive:false});
+zb.addEventListener('pointerdown',function(e){zb.setPointerCapture(e.pointerId);P[e.pointerId]={x:e.clientX,y:e.clientY};moved=false;var k=Object.keys(P);if(k.length===2){var a=P[k[0]],b=P[k[1]];d0=Math.hypot(a.x-b.x,a.y-b.y);s0=s;}});
+zb.addEventListener('pointermove',function(e){if(!P[e.pointerId])return;var k=Object.keys(P),o=P[e.pointerId];if(k.length===1){x+=e.clientX-o.x;y+=e.clientY-o.y;if(Math.abs(e.clientX-o.x)+Math.abs(e.clientY-o.y)>2)moved=true;P[e.pointerId]={x:e.clientX,y:e.clientY};clamp();ap();}else if(k.length===2){P[e.pointerId]={x:e.clientX,y:e.clientY};var a=P[k[0]],b=P[k[1]];moved=true;zoomAt((a.x+b.x)/2,(a.y+b.y)/2,s0*Math.hypot(a.x-b.x,a.y-b.y)/d0);}});
+function up(e){if(!P[e.pointerId])return;var wasOne=Object.keys(P).length===1;delete P[e.pointerId];if(wasOne&&!moved){var n=Date.now();if(n-last<300){zoomAt(e.clientX,e.clientY,s>mn*1.5?mn:mn*3);last=0;}else last=n;}}
+zb.addEventListener('pointerup',up);zb.addEventListener('pointercancel',function(e){delete P[e.pointerId];});
+})();
+</script>
+<script>
+(function(){var d=document.documentElement,b=document.getElementById('th');if(!b)return;
+var mq=window.matchMedia?matchMedia('(prefers-color-scheme: dark)'):null;
+function cur(){return d.getAttribute('data-theme')||(mq&&mq.matches?'dark':'light');}
+function lab(){b.textContent=cur()==='dark'?'Light':'Dark';}
+b.addEventListener('click',function(){var n=cur()==='dark'?'light':'dark';d.setAttribute('data-theme',n);try{localStorage.setItem('theme',n);}catch(e){}lab();});
+if(mq&&mq.addEventListener)mq.addEventListener('change',lab);lab();})();
+</script>
+<script>
+(function(){
+var h=document.documentElement;
+if(!/(^|\s)k(\s|$)/.test(h.className))return;
+try{
+var main=document.querySelector('main');if(!main)return;
+var G=32,W=0,PH=0,pg=0,np=1,fs=1.25,KEY='kpg:'+location.pathname,tm=null;
+function ls(k,v){try{if(v===undefined)return localStorage.getItem(k);localStorage.setItem(k,v);}catch(e){}return null;}
+var s0=parseFloat(ls('kfs'));if(s0>0.8&&s0<2.6)fs=s0;
+var kpn=main.querySelector('#kpn'),dP=kpn?kpn.getAttribute('data-prev'):'',dN=kpn?kpn.getAttribute('data-next'):'',lP=kpn?kpn.getAttribute('data-pl'):'',lN=kpn?kpn.getAttribute('data-nl'):'';
+var kp=document.createElement('div');kp.id='kp';
+while(main.firstChild)kp.appendChild(main.firstChild);
+main.appendChild(kp);
+var f=document.createElement('div');f.id='kf';
+// One bar at the top, so the whole screen below it is for reading: the site's own links (Index, Contents) first, then the page controls
+var nav='',tl=document.querySelectorAll('.top a.btn');
+for(var t=0;t<tl.length;t++){if(tl[t].id==='kt'||tl[t].getAttribute('aria-label'))continue;nav+='<a href="'+tl[t].getAttribute('href')+'">'+(tl[t].textContent||'').replace(/^\s*\u2630\s*/,'')+'</a>';}
+f.innerHTML=nav+'<button id="kfm" type="button">A&minus;</button><button id="kfp" type="button">A+</button><button id="kpv" type="button">&lsaquo; Back</button><span id="kn">1 / 1</span><button id="knx" type="button">Next &rsaquo;</button><a href="?kindle=0">Exit</a>';
+main.parentNode.insertBefore(f,main);
+h.className+=' kp';
+var kn=document.getElementById('kn'),bp=document.getElementById('kpv'),bn=document.getElementById('knx');
+function lay(keep){
+  var fr=np>1?pg/(np-1):0;
+  document.body.style.height=window.innerHeight+'px';
+  document.body.style.fontSize=fs+'em';
+  var cs=getComputedStyle(main);
+  W=Math.floor(main.clientWidth-parseFloat(cs.paddingLeft)-parseFloat(cs.paddingRight));
+  PH=Math.floor(main.clientHeight-parseFloat(cs.paddingTop)-parseFloat(cs.paddingBottom));
+  if(W<100||PH<100)return;
+  kp.style.width=W+'px';kp.style.height=PH+'px';
+  kp.style.webkitColumnWidth=W+'px';kp.style.columnWidth=W+'px';
+  kp.style.webkitColumnGap=G+'px';kp.style.columnGap=G+'px';
+  var im=kp.getElementsByTagName('img');
+  for(var i=0;i<im.length;i++)im[i].style.maxHeight=(PH-12)+'px';
+  var r0=kp.getBoundingClientRect().left,le=kp.lastElementChild,rt=le?le.getBoundingClientRect().right-r0:0;
+  var w=Math.max(kp.scrollWidth,rt);
+  np=Math.max(1,Math.ceil((w+G-4)/(W+G)));
+  pg=keep===false?pg:Math.round(fr*(np-1));
+  pg=Math.max(0,Math.min(np-1,pg));
+}
+function show(){
+  var tx='translateX('+(-pg*(W+G))+'px)';
+  kp.style.webkitTransform=tx;kp.style.transform=tx;
+  kn.textContent=(pg+1)+' / '+np;
+  bp.disabled=pg<=0&&!dP;bn.disabled=pg>=np-1&&!dN;
+  bp.innerHTML=(pg<=0&&dP)?'&lsaquo; Previous '+lP:'&lsaquo; Back';
+  bn.innerHTML=(pg>=np-1&&dN)?'Next '+lN+' &rsaquo;':'Next &rsaquo;';
+  main.scrollLeft=0;main.scrollTop=0;window.scrollTo(0,0);
+  ls(KEY,np>1?String(pg/(np-1)):'0');
+}
+function go(n){pg=Math.max(0,Math.min(np-1,n));show();}
+// At the last page Next goes on to the next chapter (or the next book); at the first page Back goes to the end of the previous one
+function leave(href,toEnd){try{var u=document.createElement('a');u.href=href;ls('kpg:'+u.pathname,toEnd?'1':'0');}catch(e){}location.href=href;}
+function nextP(){if(pg<np-1)go(pg+1);else if(dN)leave(dN,false);}
+function prevP(){if(pg>0)go(pg-1);else if(dP)leave(dP,true);}
+function sched(){clearTimeout(tm);tm=setTimeout(function(){lay(true);show();},60);}
+function toId(id){
+  var el=id&&document.getElementById(id);if(!el)return false;
+  var d=el.getBoundingClientRect().left-kp.getBoundingClientRect().left;
+  go(Math.floor((d+2)/(W+G)));return true;
+}
+function closest(n,sel){
+  var m=Element.prototype.matches||Element.prototype.webkitMatchesSelector||Element.prototype.msMatchesSelector;
+  while(n&&n.nodeType===1){if(m.call(n,sel))return n;n=n.parentNode;}
+  return null;
+}
+lay(false);
+var hid=location.hash?decodeURIComponent(location.hash.slice(1)):'';
+if(!(hid&&toId(hid))){
+  var sv=parseFloat(ls(KEY));
+  if(sv>=0&&sv<=1)pg=Math.round(sv*(np-1));
+  show();
+}
+document.addEventListener('click',function(e){
+  var n=e.target,a=closest(n,'a[href^="#"]');
+  if(a&&closest(a,'#kp')){e.preventDefault();toId(decodeURIComponent(a.getAttribute('href').slice(1)));return;}
+  if(closest(n,'a,button,summary,input,#kf,#zb,#zx,.top')||n.tagName==='IMG')return;
+  if(e.clientX/window.innerWidth<0.3)prevP();else nextP();
+});
+bp.addEventListener('click',prevP);
+bn.addEventListener('click',nextP);
+document.getElementById('kfm').addEventListener('click',function(){fs=Math.max(0.9,Math.round((fs-0.1)*10)/10);ls('kfs',String(fs));lay(true);show();});
+document.getElementById('kfp').addEventListener('click',function(){fs=Math.min(2.4,Math.round((fs+0.1)*10)/10);ls('kfs',String(fs));lay(true);show();});
+document.addEventListener('keydown',function(e){
+  var k=e.key;
+  if(k==='ArrowRight'||k==='PageDown'||k===' ')nextP();
+  else if(k==='ArrowLeft'||k==='PageUp')prevP();
+});
+main.addEventListener('scroll',function(){main.scrollLeft=0;main.scrollTop=0;});
+window.addEventListener('resize',sched);window.addEventListener('orientationchange',sched);window.addEventListener('load',sched);
+document.addEventListener('toggle',sched,true);
+kp.addEventListener('load',function(e){if(e.target&&e.target.tagName==='IMG')sched();},true);
+}catch(err){h.className=h.className.replace(/(^|\s)kp(\s|$)/,' ');}
+})();
+</script></body></html>

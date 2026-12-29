@@ -1,0 +1,662 @@
+<!doctype html>
+<html lang="en-GB"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex,nofollow,noarchive,nosnippet">
+<meta name="referrer" content="no-referrer">
+<title>Observability Engineering 15: Cheap and Accurate Enough Sampling</title>
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/book-digest/style.css">
+<script>
+(function(){var d=document.documentElement,q=location.search,m=null;
+try{var th=localStorage.getItem('theme');if(th=='dark'||th=='light')d.setAttribute('data-theme',th);}catch(e){}
+try{if(/[?&]kindle=1/.test(q)){localStorage.setItem('kmode','1');document.cookie='kmode=1;path=/book-digest;max-age=31536000';}
+else if(/[?&]kindle=0/.test(q)){localStorage.setItem('kmode','0');document.cookie='kmode=0;path=/book-digest;max-age=31536000';}}catch(e){}
+try{m=localStorage.getItem('kmode');}catch(e){}
+if(m===null){var c=document.cookie.match(/(?:^|; )kmode=(\d)/);if(c)m=c[1];}
+if(/[?&]kindle=1/.test(q))m='1';else if(/[?&]kindle=0/.test(q))m='0';
+if(m==='1'||(m!=='0'&&/Kindle|Silk|KF[A-Z]{2,}|Kobo/i.test(navigator.userAgent))){d.className+=' k';d.setAttribute('data-theme','light');}})();
+</script></head><body>
+<div class="top"><a class="btn" href="/book-digest/">&#9776; Index</a><a class="btn" href="/book-digest/observability-engineering/">Contents</a><span class="ttl">Observability Engineering</span><span class="sp"></span><a class="btn" href="/book-digest/observability-engineering/oe-14-efficient-data-storage-with-clickhouse/" aria-label="Previous">&lsaquo; Prev</a><a class="btn" href="/book-digest/observability-engineering/oe-16-telemetry-management-with-pipelines/" aria-label="Next">Next &rsaquo;</a><button class="btn" id="th" type="button" title="Switch between light and dark theme">Dark</button><a class="btn" id="kt" href="?kindle=1" title="Page-turning view for e-readers">Kindle</a></div>
+<main>
+<div id="kpn" hidden data-prev="/book-digest/observability-engineering/oe-14-efficient-data-storage-with-clickhouse/" data-pl="chapter" data-next="/book-digest/observability-engineering/oe-16-telemetry-management-with-pipelines/" data-nl="chapter"></div><h1 id="observability-engineering-15-cheap-and-accurate-enough-sampling">Observability Engineering 15: Cheap and Accurate Enough Sampling</h1>
+<p>Source: Majors, Fong-Jones, Miranda (with Parker), <em>Observability Engineering</em>, 2nd edition (O'Reilly, 2026), chapter 15. Previous: <a href="/book-digest/observability-engineering/oe-14-efficient-data-storage-with-clickhouse/">Observability Engineering 14: Efficient Data Storage with ClickHouse</a>. Next: <a href="/book-digest/observability-engineering/oe-16-telemetry-management-with-pipelines/">Observability Engineering 16: Telemetry Management with Pipelines</a>.</p>
+<div class="callout c-abstract"><div class="callout-title">Takeaways</div><div class="callout-body">
+<ul>
+<li>At scale, observability infrastructure cannot match production in size. Most events are near-identical successes, so keep <strong>representative samples plus their sample rate</strong>; aggregate metrics would instead destroy per-event context.</li>
+<li>The strategies:
+<ul>
+<li><strong>constant probability</strong>;</li>
+<li><strong>recent-volume</strong> adjustment;</li>
+<li><strong>per-key</strong> rates (errors over successes, paying over free);</li>
+<li><strong>per-key plus history</strong> (rarer keys kept more).</li>
+</ul>
+</li>
+<li>With variable rates, every aggregate must be <strong>weighted</strong> by each event's rate: counts, sums, even medians.</li>
+<li>Traces need <strong>consistent</strong> decisions from a propagated sampling ID. <strong>Head-based</strong> sampling decides at the start and propagates; <strong>tail-based</strong> sampling needs all spans buffered (collector-side).</li>
+<li>The Go examples build up from fixed rate to per-key target rates to head plus tail. In practice, use libraries (dynsampler-go, OTel).</li>
+</ul>
+</div></div>
+<h2 id="15-1-sampling-to-refine-data-collection">15.1 Sampling to refine data collection</h2>
+<ul>
+<li>Past some scale, the cost of keeping every log, event and trace outweighs the benefit. Debugging needs failed events plus a <strong>representative sample of good ones</strong> to compare against.</li>
+<li>Pre-aggregated metrics cannot be decomposed. A sampled event keeps <strong>full context on every dimension</strong> and stands for many similar events.</li>
+<li>Even at small scale, sampling saves cost and cognitive load.</li>
+</ul>
+<h2 id="15-2-approaches-to-sampling">15.2 Approaches to sampling</h2>
+<table>
+<thead>
+<tr>
+<th>Strategy</th>
+<th>How</th>
+<th>Limits</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><strong>Constant probability</strong></td>
+<td>keep a fixed share (1 in 10)</td>
+<td>misses rare errors at moderate volume; big customers drown small ones; spikes still overwhelm the backend</td>
+</tr>
+<tr>
+<td><strong>Recent traffic volume</strong></td>
+<td>raise the rate when traffic is low, lower it in surges</td>
+<td>no constant multiplier; aggregates must be weighted</td>
+</tr>
+<tr>
+<td><strong>Event content (keys)</strong></td>
+<td>rates per key: errors over successes, new orders over status checks, paying over free tier</td>
+<td>works when the key space is small and relative rates are stable; validate assumptions, since spikes can reverse them</td>
+</tr>
+<tr>
+<td><strong>Per key plus history</strong></td>
+<td>per-key rate set by that key's recent volume (for example <code>[customer_id, dataset_id, error_code]</code> over the last 30 s)</td>
+<td>frequent combinations are less interesting and get kept proportionally less</td>
+</tr>
+</tbody>
+</table>
+<ul>
+<li><strong>Reconstructing constant sampling</strong>:
+<ul>
+<li>100,000 requests at 1 in 1,000 gives 100 events</li>
+<li>Multiply counts and sums by the rate</li>
+<li>Percentiles and medians need no adjustment, because uniform sampling does not distort the distribution.</li>
+</ul>
+</li>
+<li><strong>Reconstructing variable sampling</strong>: add represented events, not collected ones, and expand events by weight for percentiles.</li>
+</ul>
+<div class="callout c-example"><div class="callout-title">Weighted median (from the chapter)</div><div class="callout-body">
+<p>Pairs (value, rate) {1,5}, {3,2}, {7,9}. The naive median of [1,3,7] is 3. Expanded: five 1s, two 3s and nine 7s, 16 values in all, so the 8th and 9th are both 7 and the median is <strong>7</strong>.</p>
+</div></div>
+<ul>
+<li><strong>Choosing a strategy depends on the traffic.</strong> A front page where 90% of requests look alike, a proxy in front of a database with repeated query patterns, and a backend behind a read-through cache (mostly unique requests) each need a different approach.</li>
+</ul>
+<h2 id="15-3-when-to-decide-for-traces">15.3 When to decide, for traces</h2>
+<p><img src="/book-digest/observability-engineering/img/oe-15-head-tail.svg" alt="Head-based decisions propagate; tail-based decisions need a buffer" loading="lazy" /></p>
+<ul>
+<li>Spans come from many services, each with its own rate, so independent decisions rarely give a complete trace.</li>
+<li><strong>Head-based (up-front)</strong>: decide at the start using fields known then (endpoint, customer ID), and propagate a &quot;keep&quot; bit downstream.</li>
+<li><strong>Tail-based</strong>:
+<ul>
+<li>decide on fields known only at the end (status, latency)</li>
+<li>Independent per-service choices would keep interesting downstream spans without their context</li>
+<li>Doing it properly means buffering all spans and deciding afterwards, which is expensive and impractical inside instrumented code, so it is usually <strong>collector-side</strong>.</li>
+</ul>
+</li>
+</ul>
+<h2 id="15-4-sampling-strategies-in-code-go-pedagogical">15.4 Sampling strategies in code (Go, pedagogical)</h2>
+<div class="callout c-warning"><div class="callout-title">Reading the listings</div><div class="callout-body">
+<p>The listings are teaching sketches and do not compile or behave as printed:</p>
+<ul>
+<li><code>1.0 / *sampleRate</code> divides a float by an <code>int</code>;</li>
+<li>in <code>if r, err := floatFromHexBytes(...); err != nil { r = rand.Float64() }</code>, <code>:=</code> declares a <strong>new</strong> <code>r</code> scoped to the <code>if</code>, so the outer <code>r</code> stays 0 and <code>r &lt; 1.0 / rate</code> is always true: every event would be recorded;</li>
+<li>variables like <code>newSampleRate</code> are never declared, and the handler type and argument usage are loose.</li>
+</ul>
+<p>Read them for the idea, not as code to copy.</p>
+</div></div>
+<h3 id="the-base-case">The base case</h3>
+<pre class="hl"><code><span class="c1">// base case: record every event</span>
+<span class="kd">func</span><span class="w"> </span><span class="nx">handler</span><span class="p">(</span><span class="nx">resp</span><span class="w"> </span><span class="nx">http</span><span class="p">.</span><span class="nx">ResponseWriter</span><span class="p">,</span><span class="w"> </span><span class="nx">req</span><span class="w"> </span><span class="o">*</span><span class="nx">http</span><span class="p">.</span><span class="nx">Request</span><span class="p">)</span><span class="w"> </span><span class="p">{</span>
+<span class="w">    </span><span class="nx">start</span><span class="w"> </span><span class="o">:=</span><span class="w"> </span><span class="nx">time</span><span class="p">.</span><span class="nx">Now</span><span class="p">()</span>
+<span class="w">    </span><span class="nx">i</span><span class="p">,</span><span class="w"> </span><span class="nx">err</span><span class="w"> </span><span class="o">:=</span><span class="w"> </span><span class="nx">callAnotherService</span><span class="p">()</span>
+<span class="w">    </span><span class="nx">resp</span><span class="p">.</span><span class="nx">Write</span><span class="p">(</span><span class="nx">i</span><span class="p">)</span>
+<span class="w">    </span><span class="nx">RecordEvent</span><span class="p">(</span><span class="nx">req</span><span class="p">,</span><span class="w"> </span><span class="nx">start</span><span class="p">,</span><span class="w"> </span><span class="nx">err</span><span class="p">)</span>
+<span class="p">}</span>
+</code></pre>
+<h3 id="fixed-rate-sampling">Fixed-rate sampling</h3>
+<pre class="hl"><code><span class="c1">// fixed rate: keep 1 in 1,000 at random</span>
+<span class="kd">var</span><span class="w"> </span><span class="nx">sampleRate</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nx">flag</span><span class="p">.</span><span class="nx">Int</span><span class="p">(</span><span class="s">"sampleRate"</span><span class="p">,</span><span class="w"> </span><span class="mi">1000</span><span class="p">,</span><span class="w"> </span><span class="s">"Static sample rate"</span><span class="p">)</span>
+
+<span class="kd">func</span><span class="w"> </span><span class="nx">handler</span><span class="p">(</span><span class="nx">resp</span><span class="w"> </span><span class="nx">http</span><span class="p">.</span><span class="nx">ResponseWriter</span><span class="p">,</span><span class="w"> </span><span class="nx">req</span><span class="w"> </span><span class="o">*</span><span class="nx">http</span><span class="p">.</span><span class="nx">Request</span><span class="p">)</span><span class="w"> </span><span class="p">{</span>
+<span class="w">    </span><span class="nx">start</span><span class="w"> </span><span class="o">:=</span><span class="w"> </span><span class="nx">time</span><span class="p">.</span><span class="nx">Now</span><span class="p">()</span>
+<span class="w">    </span><span class="nx">i</span><span class="p">,</span><span class="w"> </span><span class="nx">err</span><span class="w"> </span><span class="o">:=</span><span class="w"> </span><span class="nx">callAnotherService</span><span class="p">()</span>
+<span class="w">    </span><span class="nx">resp</span><span class="p">.</span><span class="nx">Write</span><span class="p">(</span><span class="nx">i</span><span class="p">)</span>
+
+<span class="w">    </span><span class="nx">r</span><span class="w"> </span><span class="o">:=</span><span class="w"> </span><span class="nx">rand</span><span class="p">.</span><span class="nx">Float64</span><span class="p">()</span>
+<span class="w">    </span><span class="k">if</span><span class="w"> </span><span class="nx">r</span><span class="w"> </span><span class="o">&lt;</span><span class="w"> </span><span class="mf">1.0</span><span class="w"> </span><span class="o">/</span><span class="w"> </span><span class="o">*</span><span class="nx">sampleRate</span><span class="w"> </span><span class="p">{</span>
+<span class="w">          </span><span class="nx">RecordEvent</span><span class="p">(</span><span class="nx">req</span><span class="p">,</span><span class="w"> </span><span class="nx">start</span><span class="p">,</span><span class="w"> </span><span class="nx">err</span><span class="p">)</span>
+<span class="w">    </span><span class="p">}</span>
+<span class="p">}</span>
+</code></pre>
+<ul>
+<li>The chapter says &quot;every 1,000th event&quot;; the code keeps 1 in 1,000 <strong>at random</strong>. Either way the backend must remember to multiply by the rate.</li>
+</ul>
+<h3 id="recording-the-sample-rate">Recording the sample rate</h3>
+<ul>
+<li>Send the rate with each event, because rates vary between and within services and the collector cannot know when a flag changed.</li>
+</ul>
+<p><img src="/book-digest/observability-engineering/img/oe-15-rates.svg" alt="Figure 15-1 redrawn: events sampled at different rates carry their rate" loading="lazy" /></p>
+<pre class="hl"><code><span class="c1">// record the rate on each sampled event</span>
+<span class="kd">var</span><span class="w"> </span><span class="nx">sampleRate</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nx">flag</span><span class="p">.</span><span class="nx">Int</span><span class="p">(</span><span class="s">"sampleRate"</span><span class="p">,</span><span class="w"> </span><span class="mi">1000</span><span class="p">,</span><span class="w"> </span><span class="s">"Service's sample rate"</span><span class="p">)</span>
+
+<span class="kd">func</span><span class="w"> </span><span class="nx">handler</span><span class="p">(</span><span class="nx">resp</span><span class="w"> </span><span class="nx">http</span><span class="p">.</span><span class="nx">ResponseWriter</span><span class="p">,</span><span class="w"> </span><span class="nx">req</span><span class="w"> </span><span class="o">*</span><span class="nx">http</span><span class="p">.</span><span class="nx">Request</span><span class="p">)</span><span class="w"> </span><span class="p">{</span>
+<span class="w">    </span><span class="nx">start</span><span class="w"> </span><span class="o">:=</span><span class="w"> </span><span class="nx">time</span><span class="p">.</span><span class="nx">Now</span><span class="p">()</span>
+<span class="w">    </span><span class="nx">i</span><span class="p">,</span><span class="w"> </span><span class="nx">err</span><span class="w"> </span><span class="o">:=</span><span class="w"> </span><span class="nx">callAnotherService</span><span class="p">()</span>
+<span class="w">    </span><span class="nx">resp</span><span class="p">.</span><span class="nx">Write</span><span class="p">(</span><span class="nx">i</span><span class="p">)</span>
+
+<span class="w">    </span><span class="nx">r</span><span class="w"> </span><span class="o">:=</span><span class="w"> </span><span class="nx">rand</span><span class="p">.</span><span class="nx">Float64</span><span class="p">()</span>
+<span class="w">    </span><span class="k">if</span><span class="w"> </span><span class="nx">r</span><span class="w"> </span><span class="o">&lt;</span><span class="w"> </span><span class="mf">1.0</span><span class="w"> </span><span class="o">/</span><span class="w"> </span><span class="o">*</span><span class="nx">sampleRate</span><span class="w"> </span><span class="p">{</span>
+<span class="w">        </span><span class="nx">RecordEvent</span><span class="p">(</span><span class="nx">req</span><span class="p">,</span><span class="w"> </span><span class="o">*</span><span class="nx">sampleRate</span><span class="p">,</span><span class="w"> </span><span class="nx">start</span><span class="p">,</span><span class="w"> </span><span class="nx">err</span><span class="p">)</span>
+<span class="w">    </span><span class="p">}</span>
+<span class="p">}</span>
+</code></pre>
+<ul>
+<li>The count of <code>err != nil</code> is the sum of the matching events' rates. The sum of <code>durationMs</code> is the sum of each <code>durationMs</code> times its rate.</li>
+</ul>
+<p><img src="/book-digest/observability-engineering/img/oe-15-weighted.svg" alt="Figure 15-2 redrawn: totals come from weighted counts" loading="lazy" /></p>
+<h3 id="consistent-sampling">Consistent sampling</h3>
+<ul>
+<li>Generate one sampling or trace ID at the root and propagate it, so every service compares the <strong>same random value</strong> against its rate
+<ul>
+<li>Traces are then kept or dropped whole</li>
+<li>If children sample more sparsely than parents (noisy Redis calls at 1 in 1,000, parents at 1 in 10), a child is never kept while its parent is dropped</li>
+<li>W3C TraceContext specifies this more rigorously; the chapter uses <code>Sampling-ID</code> and <code>Upstream-Sample-Rate</code> headers.</li>
+</ul>
+</li>
+</ul>
+<p><img src="/book-digest/observability-engineering/img/oe-15-consistent.svg" alt="Figure 15-3 redrawn: one propagated ID gives consistent decisions across services" loading="lazy" /></p>
+<pre class="hl"><code><span class="c1">// consistent sampling from a propagated Sampling-ID</span>
+<span class="kd">var</span><span class="w"> </span><span class="nx">sampleRate</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nx">flag</span><span class="p">.</span><span class="nx">Int</span><span class="p">(</span><span class="s">"sampleRate"</span><span class="p">,</span><span class="w"> </span><span class="mi">1000</span><span class="p">,</span><span class="w"> </span><span class="s">"Service's sample rate"</span><span class="p">)</span>
+
+<span class="kd">func</span><span class="w"> </span><span class="nx">handler</span><span class="p">(</span><span class="nx">resp</span><span class="w"> </span><span class="nx">http</span><span class="p">.</span><span class="nx">ResponseWriter</span><span class="p">,</span><span class="w"> </span><span class="nx">req</span><span class="w"> </span><span class="o">*</span><span class="nx">http</span><span class="p">.</span><span class="nx">Request</span><span class="p">)</span><span class="w"> </span><span class="p">{</span>
+<span class="w">    </span><span class="c1">// Use an upstream-generated random sampling ID if it exists.</span>
+<span class="w">    </span><span class="c1">// otherwise we're a root span. generate &amp; pass down a random ID.</span>
+<span class="w">    </span><span class="kd">var</span><span class="w"> </span><span class="nx">r</span><span class="w"> </span><span class="kt">float64</span>
+<span class="w">    </span><span class="k">if</span><span class="w"> </span><span class="nx">r</span><span class="p">,</span><span class="w"> </span><span class="nx">err</span><span class="w"> </span><span class="o">:=</span><span class="w"> </span><span class="nx">floatFromHexBytes</span><span class="p">(</span><span class="nx">req</span><span class="p">.</span><span class="nx">Header</span><span class="p">.</span><span class="nx">Get</span><span class="p">(</span><span class="s">"Sampling-ID"</span><span class="p">));</span><span class="w"> </span><span class="nx">err</span><span class="w"> </span><span class="o">!=</span><span class="w"> </span><span class="kc">nil</span><span class="w"> </span><span class="p">{</span>
+<span class="w">          </span><span class="nx">r</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nx">rand</span><span class="p">.</span><span class="nx">Float64</span><span class="p">()</span>
+<span class="w">    </span><span class="p">}</span>
+
+<span class="w">    </span><span class="nx">start</span><span class="w"> </span><span class="o">:=</span><span class="w"> </span><span class="nx">time</span><span class="p">.</span><span class="nx">Now</span><span class="p">()</span>
+<span class="w">    </span><span class="c1">// Propagate the Sampling-ID when creating a child span</span>
+<span class="w">    </span><span class="nx">i</span><span class="p">,</span><span class="w"> </span><span class="nx">err</span><span class="w"> </span><span class="o">:=</span><span class="w"> </span><span class="nx">callAnotherService</span><span class="p">(</span><span class="nx">r</span><span class="p">)</span>
+<span class="w">    </span><span class="nx">resp</span><span class="p">.</span><span class="nx">Write</span><span class="p">(</span><span class="nx">i</span><span class="p">)</span>
+
+<span class="w">    </span><span class="k">if</span><span class="w"> </span><span class="nx">r</span><span class="w"> </span><span class="o">&lt;</span><span class="w"> </span><span class="mf">1.0</span><span class="w"> </span><span class="o">/</span><span class="w"> </span><span class="o">*</span><span class="nx">sampleRate</span><span class="w"> </span><span class="p">{</span>
+<span class="w">          </span><span class="nx">RecordEvent</span><span class="p">(</span><span class="nx">req</span><span class="p">,</span><span class="w"> </span><span class="o">*</span><span class="nx">sampleRate</span><span class="p">,</span><span class="w"> </span><span class="nx">start</span><span class="p">,</span><span class="w"> </span><span class="nx">err</span><span class="p">)</span>
+<span class="w">    </span><span class="p">}</span>
+<span class="p">}</span>
+</code></pre>
+<ul>
+<li>The rate flag can now change at runtime without recompiling.</li>
+</ul>
+<h3 id="target-rate-sampling">Target-rate sampling</h3>
+<ul>
+<li>Set a <strong>target events per second</strong>. Every minute, set the rate to last minute's requests ÷ (60 × target), floored at 1. Cost becomes predictable.</li>
+</ul>
+<p><img src="/book-digest/observability-engineering/img/oe-15-target-rate.svg" alt="Figure 15-4 redrawn: the rate adapts so sampled volume stays near target" loading="lazy" /></p>
+<pre class="hl"><code><span class="c1">// target-rate sampling: recompute the rate each minute</span>
+<span class="kd">var</span><span class="w"> </span><span class="nx">targetEventsPerSec</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nx">flag</span><span class="p">.</span><span class="nx">Int</span><span class="p">(</span><span class="s">"targetEventsPerSec"</span><span class="p">,</span><span class="w"> </span><span class="mi">5</span><span class="p">,</span>
+<span class="w">    </span><span class="s">"The target number of requests per second to sample from this service."</span><span class="p">)</span>
+
+<span class="c1">// Note: sampleRate can be a float! It doesn't have to be an integer.</span>
+<span class="kd">var</span><span class="w"> </span><span class="nx">sampleRate</span><span class="w"> </span><span class="kt">float64</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="mf">1.0</span>
+<span class="c1">// Track requests from previous minute to decide sampling rate for the next</span>
+<span class="c1">// minute.</span>
+<span class="kd">var</span><span class="w"> </span><span class="nx">requestsInPastMinute</span><span class="w"> </span><span class="o">*</span><span class="kt">int</span>
+
+<span class="kd">func</span><span class="w"> </span><span class="nx">main</span><span class="p">()</span><span class="w"> </span><span class="p">{</span>
+<span class="w">    </span><span class="c1">// Initialize counters.</span>
+<span class="w">    </span><span class="nx">rc</span><span class="w"> </span><span class="o">:=</span><span class="w"> </span><span class="mi">0</span>
+<span class="w">    </span><span class="nx">requestsInPastMinute</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="o">&amp;</span><span class="nx">rc</span>
+
+<span class="w">    </span><span class="k">go</span><span class="w"> </span><span class="kd">func</span><span class="p">()</span><span class="w"> </span><span class="p">{</span>
+<span class="w">        </span><span class="k">for</span><span class="w"> </span><span class="p">{</span>
+<span class="w">              </span><span class="nx">time</span><span class="p">.</span><span class="nx">Sleep</span><span class="p">(</span><span class="nx">time</span><span class="p">.</span><span class="nx">Minute</span><span class="p">)</span>
+<span class="w">              </span><span class="nx">newSampleRate</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="o">*</span><span class="nx">requestsInPastMinute</span><span class="w"> </span><span class="o">/</span><span class="w"> </span><span class="p">(</span><span class="mi">60</span><span class="w"> </span><span class="o">*</span><span class="w"> </span><span class="o">*</span><span class="nx">targetEventsPerSec</span><span class="p">)</span>
+<span class="w">              </span><span class="k">if</span><span class="w"> </span><span class="nx">newSampleRate</span><span class="w"> </span><span class="o">&lt;</span><span class="w"> </span><span class="mi">1</span><span class="w"> </span><span class="p">{</span>
+<span class="w">                   </span><span class="nx">sampleRate</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="mf">1.0</span>
+<span class="w">              </span><span class="p">}</span><span class="w"> </span><span class="k">else</span><span class="w"> </span><span class="p">{</span>
+<span class="w">                   </span><span class="nx">sampleRate</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nx">newSampleRate</span>
+<span class="w">              </span><span class="p">}</span>
+<span class="w">              </span><span class="nx">newRequestCounter</span><span class="w"> </span><span class="o">:=</span><span class="w"> </span><span class="mi">0</span>
+<span class="w">              </span><span class="c1">// Real production code would do something less prone to race</span>
+<span class="w">              </span><span class="c1">// conditions e.g. atomics</span>
+<span class="w">              </span><span class="nx">requestsInPastMinute</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="o">&amp;</span><span class="nx">newRequestCounter</span>
+<span class="w">        </span><span class="p">}</span>
+<span class="w">    </span><span class="p">}()</span>
+<span class="w">    </span><span class="nx">http</span><span class="p">.</span><span class="nx">Handle</span><span class="p">(</span><span class="s">"/"</span><span class="p">,</span><span class="w"> </span><span class="nx">handler</span><span class="p">)</span>
+<span class="w">     </span><span class="p">[...]</span>
+<span class="p">}</span>
+
+<span class="kd">func</span><span class="w"> </span><span class="nx">handler</span><span class="p">(</span><span class="nx">resp</span><span class="w"> </span><span class="nx">http</span><span class="p">.</span><span class="nx">ResponseWriter</span><span class="p">,</span><span class="w"> </span><span class="nx">req</span><span class="w"> </span><span class="o">*</span><span class="nx">http</span><span class="p">.</span><span class="nx">Request</span><span class="p">)</span><span class="w"> </span><span class="p">{</span>
+<span class="w">    </span><span class="kd">var</span><span class="w"> </span><span class="nx">r</span><span class="w"> </span><span class="kt">float64</span>
+<span class="w">    </span><span class="k">if</span><span class="w"> </span><span class="nx">r</span><span class="p">,</span><span class="w"> </span><span class="nx">err</span><span class="w"> </span><span class="o">:=</span><span class="w"> </span><span class="nx">floatFromHexBytes</span><span class="p">(</span><span class="nx">req</span><span class="p">.</span><span class="nx">Header</span><span class="p">.</span><span class="nx">Get</span><span class="p">(</span><span class="s">"Sampling-ID"</span><span class="p">));</span><span class="w"> </span><span class="nx">err</span><span class="w"> </span><span class="o">!=</span><span class="w"> </span><span class="kc">nil</span><span class="w"> </span><span class="p">{</span>
+<span class="w">        </span><span class="nx">r</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nx">rand</span><span class="p">.</span><span class="nx">Float64</span><span class="p">()</span>
+<span class="w">    </span><span class="p">}</span>
+
+<span class="w">    </span><span class="nx">start</span><span class="w"> </span><span class="o">:=</span><span class="w"> </span><span class="nx">time</span><span class="p">.</span><span class="nx">Now</span><span class="p">()</span>
+<span class="w">    </span><span class="o">*</span><span class="nx">requestsInPastMinute</span><span class="o">++</span>
+<span class="w">    </span><span class="nx">i</span><span class="p">,</span><span class="w"> </span><span class="nx">err</span><span class="w"> </span><span class="o">:=</span><span class="w"> </span><span class="nx">callAnotherService</span><span class="p">(</span><span class="nx">r</span><span class="p">)</span>
+<span class="w">    </span><span class="nx">resp</span><span class="p">.</span><span class="nx">Write</span><span class="p">(</span><span class="nx">i</span><span class="p">)</span>
+
+<span class="w">    </span><span class="k">if</span><span class="w"> </span><span class="nx">r</span><span class="w"> </span><span class="o">&lt;</span><span class="w"> </span><span class="mf">1.0</span><span class="w"> </span><span class="o">/</span><span class="w"> </span><span class="nx">sampleRate</span><span class="w"> </span><span class="p">{</span>
+<span class="w">        </span><span class="nx">RecordEvent</span><span class="p">(</span><span class="nx">req</span><span class="p">,</span><span class="w"> </span><span class="nx">sampleRate</span><span class="p">,</span><span class="w"> </span><span class="nx">start</span><span class="p">,</span><span class="w"> </span><span class="nx">err</span><span class="p">)</span>
+<span class="w">    </span><span class="p">}</span>
+<span class="p">}</span>
+</code></pre>
+<h3 id="more-than-one-static-rate">More than one static rate</h3>
+<ul>
+<li>At high rates you miss long-tail events (a P99.9 outlier is rarely picked), and high-volume sources drown low-volume ones
+<ul>
+<li>Use separate rates: baseline at 1 in 1,000, outliers (errors, or slower than 500 ms) at 1 in 5</li>
+<li>The chapter's prose says errors are kept 1 in 1 and slow requests 1 in 5, but its code uses one outlier rate for both.</li>
+</ul>
+</li>
+</ul>
+<pre class="hl"><code><span class="c1">// two static rates: baseline and outliers</span>
+<span class="kd">var</span><span class="w"> </span><span class="nx">sampleRate</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nx">flag</span><span class="p">.</span><span class="nx">Int</span><span class="p">(</span><span class="s">"sampleRate"</span><span class="p">,</span><span class="w"> </span><span class="mi">1000</span><span class="p">,</span><span class="w"> </span><span class="s">"Service's sample rate"</span><span class="p">)</span>
+<span class="kd">var</span><span class="w"> </span><span class="nx">outlierSampleRate</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nx">flag</span><span class="p">.</span><span class="nx">Int</span><span class="p">(</span><span class="s">"outlierSampleRate"</span><span class="p">,</span><span class="w"> </span><span class="mi">5</span><span class="p">,</span><span class="w"> </span><span class="s">"Outlier sample rate"</span><span class="p">)</span>
+
+<span class="kd">func</span><span class="w"> </span><span class="nx">handler</span><span class="p">(</span><span class="nx">resp</span><span class="w"> </span><span class="nx">http</span><span class="p">.</span><span class="nx">ResponseWriter</span><span class="p">,</span><span class="w"> </span><span class="nx">req</span><span class="w"> </span><span class="o">*</span><span class="nx">http</span><span class="p">.</span><span class="nx">Request</span><span class="p">)</span><span class="w"> </span><span class="p">{</span>
+<span class="w">    </span><span class="nx">start</span><span class="w"> </span><span class="o">:=</span><span class="w"> </span><span class="nx">time</span><span class="p">.</span><span class="nx">Now</span><span class="p">()</span>
+<span class="w">    </span><span class="nx">i</span><span class="p">,</span><span class="w"> </span><span class="nx">err</span><span class="w"> </span><span class="o">:=</span><span class="w"> </span><span class="nx">callAnotherService</span><span class="p">(</span><span class="nx">r</span><span class="p">)</span>
+<span class="w">    </span><span class="nx">resp</span><span class="p">.</span><span class="nx">Write</span><span class="p">(</span><span class="nx">i</span><span class="p">)</span>
+
+<span class="w">    </span><span class="nx">r</span><span class="w"> </span><span class="o">:=</span><span class="w"> </span><span class="nx">rand</span><span class="p">.</span><span class="nx">Float64</span><span class="p">()</span>
+<span class="w">    </span><span class="k">if</span><span class="w"> </span><span class="nx">err</span><span class="w"> </span><span class="o">!=</span><span class="w"> </span><span class="kc">nil</span><span class="w"> </span><span class="o">||</span><span class="w"> </span><span class="nx">time</span><span class="p">.</span><span class="nx">Since</span><span class="p">(</span><span class="nx">start</span><span class="p">)</span><span class="w"> </span><span class="o">&gt;</span><span class="w"> </span><span class="mi">500</span><span class="o">*</span><span class="nx">time</span><span class="p">.</span><span class="nx">Millisecond</span><span class="w"> </span><span class="p">{</span>
+<span class="w">        </span><span class="k">if</span><span class="w"> </span><span class="nx">r</span><span class="w"> </span><span class="o">&lt;</span><span class="w"> </span><span class="mf">1.0</span><span class="w"> </span><span class="o">/</span><span class="w"> </span><span class="o">*</span><span class="nx">outlierSampleRate</span><span class="w"> </span><span class="p">{</span>
+<span class="w">              </span><span class="nx">RecordEvent</span><span class="p">(</span><span class="nx">req</span><span class="p">,</span><span class="w"> </span><span class="o">*</span><span class="nx">outlierSampleRate</span><span class="p">,</span><span class="w"> </span><span class="nx">start</span><span class="p">,</span><span class="w"> </span><span class="nx">err</span><span class="p">)</span>
+<span class="w">        </span><span class="p">}</span>
+<span class="w">    </span><span class="p">}</span><span class="w"> </span><span class="k">else</span><span class="w"> </span><span class="p">{</span>
+<span class="w">        </span><span class="k">if</span><span class="w"> </span><span class="nx">r</span><span class="w"> </span><span class="o">&lt;</span><span class="w"> </span><span class="mf">1.0</span><span class="w"> </span><span class="o">/</span><span class="w"> </span><span class="o">*</span><span class="nx">sampleRate</span><span class="w"> </span><span class="p">{</span>
+<span class="w">              </span><span class="nx">RecordEvent</span><span class="p">(</span><span class="nx">req</span><span class="p">,</span><span class="w"> </span><span class="o">*</span><span class="nx">sampleRate</span><span class="p">,</span><span class="w"> </span><span class="nx">start</span><span class="p">,</span><span class="w"> </span><span class="nx">err</span><span class="p">)</span>
+<span class="w">        </span><span class="p">}</span>
+<span class="w">    </span><span class="p">}</span>
+<span class="p">}</span>
+</code></pre>
+<ul>
+<li>This listing uses <code>r</code> before declaring it. Even with that fixed, an error spike still records every outlier, so a target rate is needed.</li>
+</ul>
+<h3 id="by-key-and-target-rate">By key and target rate</h3>
+<ul>
+<li>Two budgets:
+<ul>
+<li>ordinary requests at a target of 4 a second and outliers at 1 a second, each with its own per-minute counter and recomputed rate. The listing duplicates code for clarity</li>
+<li>a third category would call for a refactor.</li>
+</ul>
+</li>
+</ul>
+<pre class="hl"><code><span class="c1">// per-category target rates (ordinary vs outlier)</span>
+<span class="kd">var</span><span class="w"> </span><span class="nx">targetEventsPerSec</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nx">flag</span><span class="p">.</span><span class="nx">Int</span><span class="p">(</span><span class="s">"targetEventsPerSec"</span><span class="p">,</span><span class="w"> </span><span class="mi">4</span><span class="p">,</span>
+<span class="w">    </span><span class="s">"The target number of ordinary requests/sec to sample from this service."</span><span class="p">)</span>
+<span class="kd">var</span><span class="w"> </span><span class="nx">outlierEventsPerSec</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nx">flag</span><span class="p">.</span><span class="nx">Int</span><span class="p">(</span><span class="s">"outlierEventsPerSec"</span><span class="p">,</span><span class="w"> </span><span class="mi">1</span><span class="p">,</span>
+<span class="w">    </span><span class="s">"The target number of outlier requests/sec to sample from this service."</span><span class="p">)</span>
+
+<span class="kd">var</span><span class="w"> </span><span class="nx">sampleRate</span><span class="w"> </span><span class="kt">float64</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="mf">1.0</span>
+<span class="kd">var</span><span class="w"> </span><span class="nx">requestsInPastMinute</span><span class="w"> </span><span class="o">*</span><span class="kt">int</span>
+
+<span class="kd">var</span><span class="w"> </span><span class="nx">outlierSampleRate</span><span class="w"> </span><span class="kt">float64</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="mf">1.0</span>
+<span class="kd">var</span><span class="w"> </span><span class="nx">outliersInPastMinute</span><span class="w"> </span><span class="o">*</span><span class="kt">int</span>
+
+<span class="kd">func</span><span class="w"> </span><span class="nx">main</span><span class="p">()</span><span class="w"> </span><span class="p">{</span>
+<span class="w">    </span><span class="c1">// Initialize counters.</span>
+<span class="w">    </span><span class="nx">rc</span><span class="w"> </span><span class="o">:=</span><span class="w"> </span><span class="mi">0</span>
+<span class="w">    </span><span class="nx">requestsInPastMinute</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="o">&amp;</span><span class="nx">rc</span>
+<span class="w">    </span><span class="nx">oc</span><span class="w"> </span><span class="o">:=</span><span class="w"> </span><span class="mi">0</span>
+<span class="w">    </span><span class="nx">outliersInPastMinute</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="o">&amp;</span><span class="nx">oc</span>
+
+<span class="w">    </span><span class="k">go</span><span class="w"> </span><span class="kd">func</span><span class="p">()</span><span class="w"> </span><span class="p">{</span>
+<span class="w">         </span><span class="k">for</span><span class="w"> </span><span class="p">{</span>
+<span class="w">              </span><span class="nx">time</span><span class="p">.</span><span class="nx">Sleep</span><span class="p">(</span><span class="nx">time</span><span class="p">.</span><span class="nx">Minute</span><span class="p">)</span>
+<span class="w">              </span><span class="nx">newSampleRate</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="o">*</span><span class="nx">requestsInPastMinute</span><span class="w"> </span><span class="o">/</span><span class="w"> </span><span class="p">(</span><span class="mi">60</span><span class="w"> </span><span class="o">*</span><span class="w"> </span><span class="o">*</span><span class="nx">targetEventsPerSec</span><span class="p">)</span>
+<span class="w">              </span><span class="k">if</span><span class="w"> </span><span class="nx">newSampleRate</span><span class="w"> </span><span class="o">&lt;</span><span class="w"> </span><span class="mi">1</span><span class="w"> </span><span class="p">{</span>
+<span class="w">                   </span><span class="nx">sampleRate</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="mf">1.0</span>
+<span class="w">              </span><span class="p">}</span><span class="w"> </span><span class="k">else</span><span class="w"> </span><span class="p">{</span>
+<span class="w">                   </span><span class="nx">sampleRate</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nx">newSampleRate</span>
+<span class="w">              </span><span class="p">}</span>
+<span class="w">              </span><span class="nx">newRequestCounter</span><span class="w"> </span><span class="o">:=</span><span class="w"> </span><span class="mi">0</span>
+<span class="w">              </span><span class="nx">requestsInPastMinute</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="o">&amp;</span><span class="nx">newRequestCounter</span>
+
+<span class="w">              </span><span class="nx">newOutlierRate</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nx">outliersInPastMinute</span><span class="w"> </span><span class="o">/</span><span class="w"> </span><span class="p">(</span><span class="mi">60</span><span class="w"> </span><span class="o">*</span><span class="w"> </span><span class="o">*</span><span class="nx">outlierEventsPerSec</span><span class="p">)</span>
+<span class="w">              </span><span class="k">if</span><span class="w"> </span><span class="nx">newOutlierRate</span><span class="w"> </span><span class="o">&lt;</span><span class="w"> </span><span class="mi">1</span><span class="w"> </span><span class="p">{</span>
+<span class="w">                   </span><span class="nx">outlierSampleRate</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="mf">1.0</span>
+<span class="w">              </span><span class="p">}</span><span class="w"> </span><span class="k">else</span><span class="w"> </span><span class="p">{</span>
+<span class="w">                   </span><span class="nx">outlierSampleRate</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nx">newOutlierRate</span>
+<span class="w">              </span><span class="p">}</span>
+<span class="w">              </span><span class="nx">newOutlierCounter</span><span class="w"> </span><span class="o">:=</span><span class="w"> </span><span class="mi">0</span>
+<span class="w">              </span><span class="nx">outliersInPastMinute</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="o">&amp;</span><span class="nx">newOutlierCounter</span>
+<span class="w">         </span><span class="p">}</span>
+<span class="w">    </span><span class="p">}()</span>
+<span class="w">    </span><span class="nx">http</span><span class="p">.</span><span class="nx">Handle</span><span class="p">(</span><span class="s">"/"</span><span class="p">,</span><span class="w"> </span><span class="nx">handler</span><span class="p">)</span>
+<span class="w">     </span><span class="p">[...]</span>
+<span class="p">}</span>
+
+<span class="kd">func</span><span class="w"> </span><span class="nx">handler</span><span class="p">(</span><span class="nx">resp</span><span class="w"> </span><span class="nx">http</span><span class="p">.</span><span class="nx">ResponseWriter</span><span class="p">,</span><span class="w"> </span><span class="nx">req</span><span class="w"> </span><span class="o">*</span><span class="nx">http</span><span class="p">.</span><span class="nx">Request</span><span class="p">)</span><span class="w"> </span><span class="p">{</span>
+<span class="w">    </span><span class="kd">var</span><span class="w"> </span><span class="nx">r</span><span class="w"> </span><span class="kt">float64</span>
+<span class="w">    </span><span class="k">if</span><span class="w"> </span><span class="nx">r</span><span class="p">,</span><span class="w"> </span><span class="nx">err</span><span class="w"> </span><span class="o">:=</span><span class="w"> </span><span class="nx">floatFromHexBytes</span><span class="p">(</span><span class="nx">req</span><span class="p">.</span><span class="nx">Header</span><span class="p">.</span><span class="nx">Get</span><span class="p">(</span><span class="s">"Sampling-ID"</span><span class="p">));</span><span class="w"> </span><span class="nx">err</span><span class="w"> </span><span class="o">!=</span><span class="w"> </span><span class="kc">nil</span><span class="w"> </span><span class="p">{</span>
+<span class="w">        </span><span class="nx">r</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nx">rand</span><span class="p">.</span><span class="nx">Float64</span><span class="p">()</span>
+<span class="w">    </span><span class="p">}</span>
+<span class="w">    </span><span class="nx">start</span><span class="w"> </span><span class="o">:=</span><span class="w"> </span><span class="nx">time</span><span class="p">.</span><span class="nx">Now</span><span class="p">()</span>
+<span class="w">    </span><span class="nx">i</span><span class="p">,</span><span class="w"> </span><span class="nx">err</span><span class="w"> </span><span class="o">:=</span><span class="w"> </span><span class="nx">callAnotherService</span><span class="p">(</span><span class="nx">r</span><span class="p">)</span>
+<span class="w">    </span><span class="nx">resp</span><span class="p">.</span><span class="nx">Write</span><span class="p">(</span><span class="nx">i</span><span class="p">)</span>
+<span class="w">    </span><span class="k">if</span><span class="w"> </span><span class="nx">err</span><span class="w"> </span><span class="o">!=</span><span class="w"> </span><span class="kc">nil</span><span class="w"> </span><span class="o">||</span><span class="w"> </span><span class="nx">time</span><span class="p">.</span><span class="nx">Since</span><span class="p">(</span><span class="nx">start</span><span class="p">)</span><span class="w"> </span><span class="o">&gt;</span><span class="w"> </span><span class="mi">500</span><span class="o">*</span><span class="nx">time</span><span class="p">.</span><span class="nx">Millisecond</span><span class="w"> </span><span class="p">{</span>
+<span class="w">         </span><span class="o">*</span><span class="nx">outliersInPastMinute</span><span class="o">++</span>
+<span class="w">         </span><span class="k">if</span><span class="w"> </span><span class="nx">r</span><span class="w"> </span><span class="o">&lt;</span><span class="w"> </span><span class="mf">1.0</span><span class="w"> </span><span class="o">/</span><span class="w"> </span><span class="nx">outlierSampleRate</span><span class="w"> </span><span class="p">{</span>
+<span class="w">               </span><span class="nx">RecordEvent</span><span class="p">(</span><span class="nx">req</span><span class="p">,</span><span class="w"> </span><span class="nx">outlierSampleRate</span><span class="p">,</span><span class="w"> </span><span class="nx">start</span><span class="p">,</span><span class="w"> </span><span class="nx">err</span><span class="p">)</span>
+<span class="w">         </span><span class="p">}</span>
+<span class="w">    </span><span class="p">}</span><span class="w"> </span><span class="k">else</span><span class="w"> </span><span class="p">{</span>
+<span class="w">         </span><span class="o">*</span><span class="nx">requestsInPastMinute</span><span class="o">++</span>
+<span class="w">         </span><span class="k">if</span><span class="w"> </span><span class="nx">r</span><span class="w"> </span><span class="o">&lt;</span><span class="w"> </span><span class="mf">1.0</span><span class="w"> </span><span class="o">/</span><span class="w"> </span><span class="nx">sampleRate</span><span class="w"> </span><span class="p">{</span>
+<span class="w">               </span><span class="nx">RecordEvent</span><span class="p">(</span><span class="nx">req</span><span class="p">,</span><span class="w"> </span><span class="nx">sampleRate</span><span class="p">,</span><span class="w"> </span><span class="nx">start</span><span class="p">,</span><span class="w"> </span><span class="nx">err</span><span class="p">)</span>
+<span class="w">         </span><span class="p">}</span>
+<span class="w">    </span><span class="p">}</span>
+<span class="p">}</span>
+</code></pre>
+<h3 id="dynamic-rates-on-arbitrarily-many-keys">Dynamic rates on arbitrarily many keys</h3>
+<ul>
+<li>Use maps from key to count, rate and target. The key combines the error message, backend shard and a 100 ms latency bucket. A <code>neverSample</code> hook drops keep-alives and health checks.</li>
+</ul>
+<pre class="hl"><code><span class="c1">// per-key rates over arbitrary keys</span>
+<span class="kd">var</span><span class="w"> </span><span class="nx">counts</span><span class="w"> </span><span class="kt">map</span><span class="p">[</span><span class="nx">SampleKey</span><span class="p">]</span><span class="kt">int</span>
+<span class="kd">var</span><span class="w"> </span><span class="nx">sampleRates</span><span class="w"> </span><span class="kt">map</span><span class="p">[</span><span class="nx">SampleKey</span><span class="p">]</span><span class="kt">float64</span>
+<span class="kd">var</span><span class="w"> </span><span class="nx">targetRates</span><span class="w"> </span><span class="kt">map</span><span class="p">[</span><span class="nx">SampleKey</span><span class="p">]</span><span class="kt">int</span>
+
+<span class="kd">func</span><span class="w"> </span><span class="nx">neverSample</span><span class="p">(</span><span class="nx">k</span><span class="w"> </span><span class="nx">SampleKey</span><span class="p">)</span><span class="w"> </span><span class="kt">bool</span><span class="w"> </span><span class="p">{</span>
+<span class="w">    </span><span class="c1">// Left to your imagination. Could be a situation where we know the request</span>
+<span class="w">    </span><span class="c1">// is a keep-alive or health check we never want to record, etc.</span>
+<span class="w">    </span><span class="k">return</span><span class="w"> </span><span class="kc">false</span>
+<span class="p">}</span>
+
+<span class="c1">// Boilerplate main() and goroutine init to overwrite maps and roll them over</span>
+<span class="c1">// every interval goes here.</span>
+
+<span class="kd">type</span><span class="w"> </span><span class="nx">SampleKey</span><span class="w"> </span><span class="kd">struct</span><span class="w"> </span><span class="p">{</span>
+<span class="w">    </span><span class="nx">ErrMsg</span><span class="w"> </span><span class="kt">string</span>
+<span class="w">    </span><span class="nx">BackendShard</span><span class="w"> </span><span class="kt">int</span>
+<span class="w">    </span><span class="nx">LatencyBucket</span><span class="w"> </span><span class="kt">int</span>
+<span class="p">}</span>
+
+<span class="c1">// This might compute for each k: newRate[k] = counts[k] / (interval *</span>
+<span class="c1">// targetRates[k]), for instance.</span>
+
+<span class="kd">func</span><span class="w"> </span><span class="nx">checkSampleRate</span><span class="p">(</span><span class="nx">resp</span><span class="w"> </span><span class="nx">http</span><span class="p">.</span><span class="nx">ResponseWriter</span><span class="p">,</span><span class="w"> </span><span class="nx">start</span><span class="w"> </span><span class="nx">time</span><span class="p">.</span><span class="nx">Time</span><span class="p">,</span><span class="w"> </span><span class="nx">err</span><span class="w"> </span><span class="kt">error</span><span class="p">,</span>
+<span class="w">         </span><span class="nx">sampleRates</span><span class="w"> </span><span class="kt">map</span><span class="p">[</span><span class="kt">any</span><span class="p">]</span><span class="kt">float64</span><span class="p">,</span><span class="w"> </span><span class="nx">counts</span><span class="w"> </span><span class="kt">map</span><span class="p">[</span><span class="kt">any</span><span class="p">]</span><span class="kt">int</span><span class="p">)</span><span class="w"> </span><span class="kt">float64</span><span class="w"> </span><span class="p">{</span>
+<span class="w">    </span><span class="nx">msg</span><span class="w"> </span><span class="o">:=</span><span class="w"> </span><span class="s">""</span>
+<span class="w">    </span><span class="k">if</span><span class="w"> </span><span class="nx">err</span><span class="w"> </span><span class="o">!=</span><span class="w"> </span><span class="kc">nil</span><span class="w"> </span><span class="p">{</span>
+<span class="w">         </span><span class="nx">msg</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nx">err</span><span class="p">.</span><span class="nx">Error</span><span class="p">()</span>
+<span class="w">    </span><span class="p">}</span>
+<span class="w">    </span><span class="nx">roundedLatency</span><span class="w"> </span><span class="o">:=</span><span class="w"> </span><span class="mi">100</span><span class="w"> </span><span class="o">*</span><span class="p">(</span><span class="nx">time</span><span class="p">.</span><span class="nx">Since</span><span class="p">(</span><span class="nx">start</span><span class="p">)</span><span class="w"> </span><span class="o">/</span><span class="w"> </span><span class="p">(</span><span class="mi">100</span><span class="o">*</span><span class="nx">time</span><span class="p">.</span><span class="nx">Millisecond</span><span class="p">))</span>
+<span class="w">    </span><span class="nx">k</span><span class="w"> </span><span class="o">:=</span><span class="w"> </span><span class="nx">SampleKey</span><span class="w"> </span><span class="p">{</span>
+<span class="w">         </span><span class="nx">ErrMsg</span><span class="p">:</span><span class="w"> </span><span class="nx">msg</span><span class="p">,</span>
+<span class="w">         </span><span class="nx">BackendShard</span><span class="p">:</span><span class="w"> </span><span class="nx">resp</span><span class="p">.</span><span class="nx">Header</span><span class="p">().</span><span class="nx">Get</span><span class="p">(</span><span class="s">"Backend-Shard"</span><span class="p">),</span>
+<span class="w">         </span><span class="nx">LatencyBucket</span><span class="p">:</span><span class="w"> </span><span class="nx">roundedLatency</span><span class="p">,</span>
+<span class="w">    </span><span class="p">}</span>
+<span class="w">    </span><span class="k">if</span><span class="w"> </span><span class="nx">neverSample</span><span class="p">(</span><span class="nx">k</span><span class="p">)</span><span class="w"> </span><span class="p">{</span>
+<span class="w">         </span><span class="k">return</span><span class="w"> </span><span class="o">-</span><span class="mf">1.0</span>
+<span class="w">    </span><span class="p">}</span>
+
+<span class="w">    </span><span class="nx">counts</span><span class="p">[</span><span class="nx">k</span><span class="p">]</span><span class="o">++</span>
+<span class="w">    </span><span class="k">if</span><span class="w"> </span><span class="nx">r</span><span class="p">,</span><span class="w"> </span><span class="nx">ok</span><span class="w"> </span><span class="o">:=</span><span class="w"> </span><span class="nx">sampleRates</span><span class="p">[</span><span class="nx">k</span><span class="p">];</span><span class="w"> </span><span class="nx">ok</span><span class="w"> </span><span class="p">{</span>
+<span class="w">         </span><span class="k">return</span><span class="w"> </span><span class="nx">r</span>
+<span class="w">    </span><span class="p">}</span><span class="w"> </span><span class="k">else</span><span class="w"> </span><span class="p">{</span>
+<span class="w">         </span><span class="k">return</span><span class="w"> </span><span class="mf">1.0</span>
+<span class="w">    </span><span class="p">}</span>
+<span class="p">}</span>
+
+<span class="kd">func</span><span class="w"> </span><span class="nx">handler</span><span class="p">(</span><span class="nx">resp</span><span class="w"> </span><span class="nx">http</span><span class="p">.</span><span class="nx">ResponseWriter</span><span class="p">,</span><span class="w"> </span><span class="nx">req</span><span class="w"> </span><span class="o">*</span><span class="nx">http</span><span class="p">.</span><span class="nx">Request</span><span class="p">)</span><span class="w"> </span><span class="p">{</span>
+<span class="w">    </span><span class="kd">var</span><span class="w"> </span><span class="nx">r</span><span class="w"> </span><span class="kt">float64</span>
+<span class="w">    </span><span class="k">if</span><span class="w"> </span><span class="nx">r</span><span class="p">,</span><span class="w"> </span><span class="nx">err</span><span class="w"> </span><span class="o">:=</span><span class="w"> </span><span class="nx">floatFromHexBytes</span><span class="p">(</span><span class="nx">req</span><span class="p">.</span><span class="nx">Header</span><span class="p">.</span><span class="nx">Get</span><span class="p">(</span><span class="s">"Sampling-ID"</span><span class="p">));</span><span class="w"> </span><span class="nx">err</span><span class="w"> </span><span class="o">!=</span><span class="w"> </span><span class="kc">nil</span><span class="w"> </span><span class="p">{</span>
+<span class="w">         </span><span class="nx">r</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nx">rand</span><span class="p">.</span><span class="nx">Float64</span><span class="p">()</span>
+<span class="w">    </span><span class="p">}</span>
+
+<span class="w">    </span><span class="nx">start</span><span class="w"> </span><span class="o">:=</span><span class="w"> </span><span class="nx">time</span><span class="p">.</span><span class="nx">Now</span><span class="p">()</span>
+<span class="w">    </span><span class="nx">i</span><span class="p">,</span><span class="w"> </span><span class="nx">err</span><span class="w"> </span><span class="o">:=</span><span class="w"> </span><span class="nx">callAnotherService</span><span class="p">(</span><span class="nx">r</span><span class="p">)</span>
+<span class="w">    </span><span class="nx">resp</span><span class="p">.</span><span class="nx">Write</span><span class="p">(</span><span class="nx">i</span><span class="p">)</span>
+
+<span class="w">    </span><span class="nx">sampleRate</span><span class="w"> </span><span class="o">:=</span><span class="w"> </span><span class="nx">checkSampleRate</span><span class="p">(</span><span class="nx">resp</span><span class="p">,</span><span class="w"> </span><span class="nx">start</span><span class="p">,</span><span class="w"> </span><span class="nx">err</span><span class="p">,</span><span class="w"> </span><span class="nx">sampleRates</span><span class="p">,</span><span class="w"> </span><span class="nx">counts</span><span class="p">)</span>
+<span class="w">    </span><span class="k">if</span><span class="w"> </span><span class="nx">sampleRate</span><span class="w"> </span><span class="o">&gt;</span><span class="w"> </span><span class="mi">0</span><span class="w"> </span><span class="o">&amp;&amp;</span><span class="w"> </span><span class="nx">r</span><span class="w"> </span><span class="o">&lt;</span><span class="w"> </span><span class="mf">1.0</span><span class="w"> </span><span class="o">/</span><span class="w"> </span><span class="nx">sampleRate</span><span class="w"> </span><span class="p">{</span>
+<span class="w">         </span><span class="nx">RecordEvent</span><span class="p">(</span><span class="nx">req</span><span class="p">,</span><span class="w"> </span><span class="nx">sampleRate</span><span class="p">,</span><span class="w"> </span><span class="nx">start</span><span class="p">,</span><span class="w"> </span><span class="nx">err</span><span class="p">)</span>
+<span class="w">    </span><span class="p">}</span>
+<span class="p">}</span>
+</code></pre>
+<ul>
+<li>In practice use a library. <strong>dynsampler-go</strong> keeps a map over any number of keys, gives each novel key a fair share, and offers rate computations with or without explicit targets.</li>
+</ul>
+<h3 id="putting-it-together-head-and-tail-per-key-target-rates">Putting it together: head and tail, per-key target rates</h3>
+<p><img src="/book-digest/observability-engineering/img/oe-15-combined.svg" alt="Combined head and tail decision flow" loading="lazy" /></p>
+<ul>
+<li>The parent passes <strong>both the head decision and its rate</strong> downstream, which forces children to sample. Otherwise each service makes its own tail decision, which it cannot propagate.</li>
+</ul>
+<pre class="hl"><code><span class="c1">// head + tail per-key target-rate sampling</span>
+<span class="kd">var</span><span class="w"> </span><span class="nx">headCounts</span><span class="p">,</span><span class="w"> </span><span class="nx">tailCounts</span><span class="w"> </span><span class="kt">map</span><span class="p">[</span><span class="kd">interface</span><span class="p">{}]</span><span class="kt">int</span>
+<span class="kd">var</span><span class="w"> </span><span class="nx">headSampleRates</span><span class="p">,</span><span class="w"> </span><span class="nx">tailSampleRates</span><span class="w"> </span><span class="kt">map</span><span class="p">[</span><span class="kd">interface</span><span class="p">{}]</span><span class="kt">float64</span>
+
+<span class="c1">// Boilerplate main() and goroutine init to overwrite maps and roll them over</span>
+<span class="c1">// every interval goes here. checkSampleRate() etc. from above as well</span>
+
+<span class="kd">func</span><span class="w"> </span><span class="nx">handler</span><span class="p">(</span><span class="nx">resp</span><span class="w"> </span><span class="nx">http</span><span class="p">.</span><span class="nx">ResponseWriter</span><span class="p">,</span><span class="w"> </span><span class="nx">req</span><span class="w"> </span><span class="o">*</span><span class="nx">http</span><span class="p">.</span><span class="nx">Request</span><span class="p">)</span><span class="w"> </span><span class="p">{</span>
+<span class="w">    </span><span class="kd">var</span><span class="w"> </span><span class="nx">r</span><span class="p">,</span><span class="w"> </span><span class="nx">upstreamSampleRate</span><span class="p">,</span><span class="w"> </span><span class="nx">headSampleRate</span><span class="w"> </span><span class="kt">float64</span>
+<span class="w">    </span><span class="k">if</span><span class="w"> </span><span class="nx">r</span><span class="p">,</span><span class="w"> </span><span class="nx">err</span><span class="w"> </span><span class="o">:=</span><span class="w"> </span><span class="nx">floatFromHexBytes</span><span class="p">(</span><span class="nx">req</span><span class="p">.</span><span class="nx">Header</span><span class="p">.</span><span class="nx">Get</span><span class="p">(</span><span class="s">"Sampling-ID"</span><span class="p">));</span><span class="w"> </span><span class="nx">err</span><span class="w"> </span><span class="o">!=</span><span class="w"> </span><span class="kc">nil</span><span class="w"> </span><span class="p">{</span>
+<span class="w">         </span><span class="nx">r</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nx">rand</span><span class="p">.</span><span class="nx">Float64</span><span class="p">()</span>
+<span class="w">    </span><span class="p">}</span>
+
+<span class="w">    </span><span class="c1">// Check if we have a non-negative upstream sample rate; if so, use it.</span>
+<span class="w">    </span><span class="k">if</span><span class="w"> </span><span class="nx">upstreamSampleRate</span><span class="p">,</span><span class="w"> </span><span class="nx">err</span><span class="w"> </span><span class="o">:=</span><span class="w"> </span><span class="nx">floatFromHexBytes</span><span class="p">(</span>
+<span class="w">         </span><span class="nx">req</span><span class="p">.</span><span class="nx">Header</span><span class="p">.</span><span class="nx">Get</span><span class="p">(</span><span class="s">"Upstream-Sample-Rate"</span><span class="p">)</span>
+<span class="w">    </span><span class="p">);</span><span class="w"> </span><span class="nx">err</span><span class="w"> </span><span class="o">==</span><span class="w"> </span><span class="kc">nil</span><span class="w"> </span><span class="o">&amp;&amp;</span><span class="w"> </span><span class="nx">upstreamSampleRate</span><span class="w"> </span><span class="o">&gt;</span><span class="w"> </span><span class="mf">1.0</span><span class="w"> </span><span class="p">{</span>
+<span class="w">         </span><span class="nx">headSampleRate</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nx">upstreamSampleRate</span>
+<span class="w">    </span><span class="p">}</span><span class="w"> </span><span class="k">else</span><span class="w"> </span><span class="p">{</span>
+<span class="w">         </span><span class="nx">headSampleRate</span><span class="w"> </span><span class="o">:=</span><span class="w"> </span><span class="nx">checkHeadSampleRate</span><span class="p">(</span><span class="nx">req</span><span class="p">,</span><span class="w"> </span><span class="nx">headSampleRates</span><span class="p">,</span><span class="w"> </span><span class="nx">headCounts</span><span class="p">)</span>
+<span class="w">         </span><span class="k">if</span><span class="w"> </span><span class="nx">headSampleRate</span><span class="w"> </span><span class="o">&gt;</span><span class="w"> </span><span class="mi">0</span><span class="w"> </span><span class="o">&amp;&amp;</span><span class="w"> </span><span class="nx">r</span><span class="w"> </span><span class="o">&lt;</span><span class="w"> </span><span class="mf">1.0</span><span class="w"> </span><span class="o">/</span><span class="w"> </span><span class="nx">headSampleRate</span><span class="w"> </span><span class="p">{</span>
+<span class="w">              </span><span class="c1">// We'll sample this when recording event below; propagate the</span>
+<span class="w">              </span><span class="c1">// decision downstream though.</span>
+<span class="w">         </span><span class="p">}</span><span class="w"> </span><span class="k">else</span><span class="w"> </span><span class="p">{</span>
+<span class="w">              </span><span class="c1">// Clear out headSampleRate as this event didn't qualify for</span>
+<span class="w">              </span><span class="c1">// sampling. This is a sentinel value.</span>
+<span class="w">              </span><span class="nx">headSampleRate</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="o">-</span><span class="mf">1.0</span>
+<span class="w">         </span><span class="p">}</span>
+<span class="w">    </span><span class="p">}</span>
+
+<span class="w">    </span><span class="nx">start</span><span class="w"> </span><span class="o">:=</span><span class="w"> </span><span class="nx">time</span><span class="p">.</span><span class="nx">Now</span><span class="p">()</span>
+<span class="w">    </span><span class="nx">i</span><span class="p">,</span><span class="w"> </span><span class="nx">err</span><span class="w"> </span><span class="o">:=</span><span class="w"> </span><span class="nx">callAnotherService</span><span class="p">(</span><span class="nx">r</span><span class="p">,</span><span class="w"> </span><span class="nx">headSampleRate</span><span class="p">)</span>
+<span class="w">    </span><span class="nx">resp</span><span class="p">.</span><span class="nx">Write</span><span class="p">(</span><span class="nx">i</span><span class="p">)</span>
+
+<span class="w">    </span><span class="k">if</span><span class="w"> </span><span class="nx">headSampleRate</span><span class="w"> </span><span class="o">&gt;</span><span class="w"> </span><span class="mi">0</span><span class="w"> </span><span class="p">{</span>
+<span class="w">         </span><span class="nx">RecordEvent</span><span class="p">(</span><span class="nx">req</span><span class="p">,</span><span class="w"> </span><span class="nx">headSampleRate</span><span class="p">,</span><span class="w"> </span><span class="nx">start</span><span class="p">,</span><span class="w"> </span><span class="nx">err</span><span class="p">)</span>
+<span class="w">    </span><span class="p">}</span><span class="w"> </span><span class="k">else</span><span class="w"> </span><span class="p">{</span>
+<span class="w">         </span><span class="c1">// Same as for head sampling, except here we make a tail sampling</span>
+<span class="w">         </span><span class="c1">// decision we can't propagate downstream.</span>
+<span class="w">         </span><span class="nx">tailSampleRate</span><span class="w"> </span><span class="o">:=</span><span class="w"> </span><span class="nx">checkTailSampleRate</span><span class="p">(</span>
+<span class="w">              </span><span class="nx">resp</span><span class="p">,</span><span class="w"> </span><span class="nx">start</span><span class="p">,</span><span class="w"> </span><span class="nx">err</span><span class="p">,</span><span class="w"> </span><span class="nx">tailSampleRates</span><span class="p">,</span><span class="w"> </span><span class="nx">tailCounts</span><span class="p">,</span>
+<span class="w">         </span><span class="p">)</span>
+<span class="w">         </span><span class="k">if</span><span class="w"> </span><span class="nx">tailSampleRate</span><span class="w"> </span><span class="o">&gt;</span><span class="w"> </span><span class="mi">0</span><span class="w"> </span><span class="o">&amp;&amp;</span><span class="w"> </span><span class="nx">r</span><span class="w"> </span><span class="o">&lt;</span><span class="w"> </span><span class="mf">1.0</span><span class="w"> </span><span class="o">/</span><span class="w"> </span><span class="nx">tailSampleRate</span><span class="w"> </span><span class="p">{</span>
+<span class="w">              </span><span class="nx">RecordEvent</span><span class="p">(</span><span class="nx">req</span><span class="p">,</span><span class="w"> </span><span class="nx">tailSampleRate</span><span class="p">,</span><span class="w"> </span><span class="nx">start</span><span class="p">,</span><span class="w"> </span><span class="nx">err</span><span class="p">)</span>
+<span class="w">         </span><span class="p">}</span>
+<span class="w">    </span><span class="p">}</span>
+<span class="p">}</span>
+</code></pre>
+<ul>
+<li>The same shadowing problem appears again: <code>headSampleRate :=</code> in the <code>else</code> branch declares a new variable, so the outer one stays 0 and head-sampled events are never recorded as intended.</li>
+<li>More advanced: raise the head rate when a downstream tail heuristic sees an error, or use <strong>collector-side buffered sampling</strong> to apply head-style completeness to tail-only properties.</li>
+</ul>
+<h2 id="15-5-conclusion">15.5 Conclusion</h2>
+<ul>
+<li>Sampling refines data at any scale, optimising resources while keeping fidelity
+<ul>
+<li>Libraries such as OTel increasingly do this for you, but understand static versus dynamic and head versus tail to choose well</li>
+<li>The fields that make events interesting depend on your business goals</li>
+<li>Next: pipelines for routing telemetry.</li>
+</ul>
+</li>
+</ul>
+<h2 id="summary-points">Summary points</h2>
+<ul>
+<li>Keep representative events plus their rate, not aggregates.</li>
+<li>Weight every aggregate by its rate.</li>
+<li>Per-key and target rates protect rare, important events and bound cost.</li>
+<li>Propagate one sampling ID for whole traces; head propagates, tail buffers.</li>
+<li>Use libraries, but understand the mechanics.</li>
+</ul>
+<details class="callout c-note"><summary>Terms to carry forward</summary><div class="callout-body">
+<ul>
+<li><strong>Sample rate</strong>: how many events one kept event represents.</li>
+<li><strong>Constant, dynamic, per-key, target-rate sampling</strong>: the strategies.</li>
+<li><strong>Consistent sampling</strong>: shared random value so traces are kept whole.</li>
+<li><strong>Head-based / tail-based / buffered sampling</strong>: decide at start / at end / after collecting the whole trace.</li>
+<li><strong>dynsampler-go</strong>: Honeycomb's Go dynamic sampling library.</li>
+</ul>
+</div></details>
+<h2 id="q-a">Q&amp;A</h2>
+<h2 id="source">Source</h2>
+<ul>
+<li>Majors, Fong-Jones, Miranda, with Parker, <em>Observability Engineering</em>, 2nd edition (O'Reilly, 2026), chapter 15: <a href="https://learning.oreilly.com/library/view/observability-engineering-2nd/9781098179915/ch15.html" target="_blank" rel="noopener noreferrer">https://learning.oreilly.com/library/view/observability-engineering-2nd/9781098179915/ch15.html</a></li>
+<li>dynsampler-go: <a href="https://github.com/honeycombio/dynsampler-go" target="_blank" rel="noopener noreferrer">https://github.com/honeycombio/dynsampler-go</a></li>
+<li>W3C Trace Context: <a href="https://www.w3.org/TR/trace-context/" target="_blank" rel="noopener noreferrer">https://www.w3.org/TR/trace-context/</a></li>
+<li>The code problems (variable shadowing, type mismatches, undeclared variables) and the weighted-median check are my own reading of the listings.</li>
+<li>Own-words summary, read in O'Reilly online. Figures 15-1 to 15-4 redrawn; head/tail and combined-flow diagrams drawn here. Go listings reproduced as printed.</li>
+</ul>
+<h2 id="related">Related</h2>
+<ul>
+<li><a href="/book-digest/observability-engineering/oe-04-getting-started-with-instrumentation/">Observability Engineering 4: Getting Started with Instrumentation</a></li>
+<li><a href="/book-digest/observability-engineering/oe-14-efficient-data-storage-with-clickhouse/">Observability Engineering 14: Efficient Data Storage with ClickHouse</a></li>
+<li><a href="/book-digest/observability-engineering/oe-16-telemetry-management-with-pipelines/">Observability Engineering 16: Telemetry Management with Pipelines</a></li>
+</ul>
+<nav class="pager"><a href="/book-digest/observability-engineering/oe-14-efficient-data-storage-with-clickhouse/">&larr; Observability Engineering 14: Efficient Data Storage with ClickHouse</a><a href="/book-digest/observability-engineering/">Contents</a><a href="/book-digest/observability-engineering/oe-16-telemetry-management-with-pipelines/">Observability Engineering 16: Telemetry Management with Pipelines &rarr;</a></nav></main>
+<style>
+main img{cursor:zoom-in}
+#zb{position:fixed;inset:0;background:rgba(0,0,0,.92);z-index:9999;display:none;touch-action:none;overflow:hidden}
+#zb img{position:absolute;left:0;top:0;transform-origin:0 0;max-width:none;background:#fff;border-radius:6px;user-select:none;-webkit-user-drag:none;cursor:grab}
+#zx{position:fixed;top:10px;right:12px;z-index:10000;display:none;font:600 15px system-ui;color:#fff;background:rgba(255,255,255,.18);border:0;border-radius:20px;padding:8px 14px}
+</style>
+<div id="zb"></div><button id="zx" aria-label="Close">Close</button>
+<script>
+(function(){
+var zb=document.getElementById('zb'),zx=document.getElementById('zx'),im=null,s=1,x=0,y=0,mn=1,P={},d0=0,s0=1,last=0,moved=false;
+function ap(){im.style.transform='translate('+x+'px,'+y+'px) scale('+s+')';}
+function fit(){var W=zb.clientWidth,H=zb.clientHeight,w=im.naturalWidth||W,h=im.naturalHeight||H;mn=Math.min(W/w,H/h,1);im.style.width=w+'px';im.style.height=h+'px';s=mn;x=(W-w*s)/2;y=(H-h*s)/2;ap();}
+function clamp(){var W=zb.clientWidth,H=zb.clientHeight,w=im.naturalWidth*s,h=im.naturalHeight*s;x=w<=W?(W-w)/2:Math.min(0,Math.max(W-w,x));y=h<=H?(H-h)/2:Math.min(0,Math.max(H-h,y));}
+function zoomAt(cx,cy,ns){ns=Math.max(mn,Math.min(ns,mn*8));x=cx-(cx-x)*ns/s;y=cy-(cy-y)*ns/s;s=ns;clamp();ap();}
+function open(src,alt){im=new Image();im.alt=alt||'';im.draggable=false;zb.innerHTML='';zb.appendChild(im);zb.style.display='block';zx.style.display='block';document.body.style.overflow='hidden';im.onload=fit;im.src=src;if(im.complete&&im.naturalWidth)fit();}
+function close(){zb.style.display='none';zx.style.display='none';zb.innerHTML='';document.body.style.overflow='';P={};}
+document.addEventListener('click',function(e){var t=e.target;if(t.tagName==='IMG'&&t.closest('main')&&zb.style.display!=='block'){e.preventDefault();open(t.currentSrc||t.src,t.alt);}});
+zx.addEventListener('click',close);
+document.addEventListener('keydown',function(e){if(e.key==='Escape')close();});
+zb.addEventListener('wheel',function(e){e.preventDefault();zoomAt(e.clientX,e.clientY,s*(e.deltaY<0?1.15:1/1.15));},{passive:false});
+zb.addEventListener('pointerdown',function(e){zb.setPointerCapture(e.pointerId);P[e.pointerId]={x:e.clientX,y:e.clientY};moved=false;var k=Object.keys(P);if(k.length===2){var a=P[k[0]],b=P[k[1]];d0=Math.hypot(a.x-b.x,a.y-b.y);s0=s;}});
+zb.addEventListener('pointermove',function(e){if(!P[e.pointerId])return;var k=Object.keys(P),o=P[e.pointerId];if(k.length===1){x+=e.clientX-o.x;y+=e.clientY-o.y;if(Math.abs(e.clientX-o.x)+Math.abs(e.clientY-o.y)>2)moved=true;P[e.pointerId]={x:e.clientX,y:e.clientY};clamp();ap();}else if(k.length===2){P[e.pointerId]={x:e.clientX,y:e.clientY};var a=P[k[0]],b=P[k[1]];moved=true;zoomAt((a.x+b.x)/2,(a.y+b.y)/2,s0*Math.hypot(a.x-b.x,a.y-b.y)/d0);}});
+function up(e){if(!P[e.pointerId])return;var wasOne=Object.keys(P).length===1;delete P[e.pointerId];if(wasOne&&!moved){var n=Date.now();if(n-last<300){zoomAt(e.clientX,e.clientY,s>mn*1.5?mn:mn*3);last=0;}else last=n;}}
+zb.addEventListener('pointerup',up);zb.addEventListener('pointercancel',function(e){delete P[e.pointerId];});
+})();
+</script>
+<script>
+(function(){var d=document.documentElement,b=document.getElementById('th');if(!b)return;
+var mq=window.matchMedia?matchMedia('(prefers-color-scheme: dark)'):null;
+function cur(){return d.getAttribute('data-theme')||(mq&&mq.matches?'dark':'light');}
+function lab(){b.textContent=cur()==='dark'?'Light':'Dark';}
+b.addEventListener('click',function(){var n=cur()==='dark'?'light':'dark';d.setAttribute('data-theme',n);try{localStorage.setItem('theme',n);}catch(e){}lab();});
+if(mq&&mq.addEventListener)mq.addEventListener('change',lab);lab();})();
+</script>
+<script>
+(function(){
+var h=document.documentElement;
+if(!/(^|\s)k(\s|$)/.test(h.className))return;
+try{
+var main=document.querySelector('main');if(!main)return;
+var G=32,W=0,PH=0,pg=0,np=1,fs=1.25,KEY='kpg:'+location.pathname,tm=null;
+function ls(k,v){try{if(v===undefined)return localStorage.getItem(k);localStorage.setItem(k,v);}catch(e){}return null;}
+var s0=parseFloat(ls('kfs'));if(s0>0.8&&s0<2.6)fs=s0;
+var kpn=main.querySelector('#kpn'),dP=kpn?kpn.getAttribute('data-prev'):'',dN=kpn?kpn.getAttribute('data-next'):'',lP=kpn?kpn.getAttribute('data-pl'):'',lN=kpn?kpn.getAttribute('data-nl'):'';
+var kp=document.createElement('div');kp.id='kp';
+while(main.firstChild)kp.appendChild(main.firstChild);
+main.appendChild(kp);
+var f=document.createElement('div');f.id='kf';
+// One bar at the top, so the whole screen below it is for reading: the site's own links (Index, Contents) first, then the page controls
+var nav='',tl=document.querySelectorAll('.top a.btn');
+for(var t=0;t<tl.length;t++){if(tl[t].id==='kt'||tl[t].getAttribute('aria-label'))continue;nav+='<a href="'+tl[t].getAttribute('href')+'">'+(tl[t].textContent||'').replace(/^\s*\u2630\s*/,'')+'</a>';}
+f.innerHTML=nav+'<button id="kfm" type="button">A&minus;</button><button id="kfp" type="button">A+</button><button id="kpv" type="button">&lsaquo; Back</button><span id="kn">1 / 1</span><button id="knx" type="button">Next &rsaquo;</button><a href="?kindle=0">Exit</a>';
+main.parentNode.insertBefore(f,main);
+h.className+=' kp';
+var kn=document.getElementById('kn'),bp=document.getElementById('kpv'),bn=document.getElementById('knx');
+function lay(keep){
+  var fr=np>1?pg/(np-1):0;
+  document.body.style.height=window.innerHeight+'px';
+  document.body.style.fontSize=fs+'em';
+  var cs=getComputedStyle(main);
+  W=Math.floor(main.clientWidth-parseFloat(cs.paddingLeft)-parseFloat(cs.paddingRight));
+  PH=Math.floor(main.clientHeight-parseFloat(cs.paddingTop)-parseFloat(cs.paddingBottom));
+  if(W<100||PH<100)return;
+  kp.style.width=W+'px';kp.style.height=PH+'px';
+  kp.style.webkitColumnWidth=W+'px';kp.style.columnWidth=W+'px';
+  kp.style.webkitColumnGap=G+'px';kp.style.columnGap=G+'px';
+  var im=kp.getElementsByTagName('img');
+  for(var i=0;i<im.length;i++)im[i].style.maxHeight=(PH-12)+'px';
+  var r0=kp.getBoundingClientRect().left,le=kp.lastElementChild,rt=le?le.getBoundingClientRect().right-r0:0;
+  var w=Math.max(kp.scrollWidth,rt);
+  np=Math.max(1,Math.ceil((w+G-4)/(W+G)));
+  pg=keep===false?pg:Math.round(fr*(np-1));
+  pg=Math.max(0,Math.min(np-1,pg));
+}
+function show(){
+  var tx='translateX('+(-pg*(W+G))+'px)';
+  kp.style.webkitTransform=tx;kp.style.transform=tx;
+  kn.textContent=(pg+1)+' / '+np;
+  bp.disabled=pg<=0&&!dP;bn.disabled=pg>=np-1&&!dN;
+  bp.innerHTML=(pg<=0&&dP)?'&lsaquo; Previous '+lP:'&lsaquo; Back';
+  bn.innerHTML=(pg>=np-1&&dN)?'Next '+lN+' &rsaquo;':'Next &rsaquo;';
+  main.scrollLeft=0;main.scrollTop=0;window.scrollTo(0,0);
+  ls(KEY,np>1?String(pg/(np-1)):'0');
+}
+function go(n){pg=Math.max(0,Math.min(np-1,n));show();}
+// At the last page Next goes on to the next chapter (or the next book); at the first page Back goes to the end of the previous one
+function leave(href,toEnd){try{var u=document.createElement('a');u.href=href;ls('kpg:'+u.pathname,toEnd?'1':'0');}catch(e){}location.href=href;}
+function nextP(){if(pg<np-1)go(pg+1);else if(dN)leave(dN,false);}
+function prevP(){if(pg>0)go(pg-1);else if(dP)leave(dP,true);}
+function sched(){clearTimeout(tm);tm=setTimeout(function(){lay(true);show();},60);}
+function toId(id){
+  var el=id&&document.getElementById(id);if(!el)return false;
+  var d=el.getBoundingClientRect().left-kp.getBoundingClientRect().left;
+  go(Math.floor((d+2)/(W+G)));return true;
+}
+function closest(n,sel){
+  var m=Element.prototype.matches||Element.prototype.webkitMatchesSelector||Element.prototype.msMatchesSelector;
+  while(n&&n.nodeType===1){if(m.call(n,sel))return n;n=n.parentNode;}
+  return null;
+}
+lay(false);
+var hid=location.hash?decodeURIComponent(location.hash.slice(1)):'';
+if(!(hid&&toId(hid))){
+  var sv=parseFloat(ls(KEY));
+  if(sv>=0&&sv<=1)pg=Math.round(sv*(np-1));
+  show();
+}
+document.addEventListener('click',function(e){
+  var n=e.target,a=closest(n,'a[href^="#"]');
+  if(a&&closest(a,'#kp')){e.preventDefault();toId(decodeURIComponent(a.getAttribute('href').slice(1)));return;}
+  if(closest(n,'a,button,summary,input,#kf,#zb,#zx,.top')||n.tagName==='IMG')return;
+  if(e.clientX/window.innerWidth<0.3)prevP();else nextP();
+});
+bp.addEventListener('click',prevP);
+bn.addEventListener('click',nextP);
+document.getElementById('kfm').addEventListener('click',function(){fs=Math.max(0.9,Math.round((fs-0.1)*10)/10);ls('kfs',String(fs));lay(true);show();});
+document.getElementById('kfp').addEventListener('click',function(){fs=Math.min(2.4,Math.round((fs+0.1)*10)/10);ls('kfs',String(fs));lay(true);show();});
+document.addEventListener('keydown',function(e){
+  var k=e.key;
+  if(k==='ArrowRight'||k==='PageDown'||k===' ')nextP();
+  else if(k==='ArrowLeft'||k==='PageUp')prevP();
+});
+main.addEventListener('scroll',function(){main.scrollLeft=0;main.scrollTop=0;});
+window.addEventListener('resize',sched);window.addEventListener('orientationchange',sched);window.addEventListener('load',sched);
+document.addEventListener('toggle',sched,true);
+kp.addEventListener('load',function(e){if(e.target&&e.target.tagName==='IMG')sched();},true);
+}catch(err){h.className=h.className.replace(/(^|\s)kp(\s|$)/,' ');}
+})();
+</script></body></html>

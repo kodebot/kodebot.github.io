@@ -1,0 +1,545 @@
+<!doctype html>
+<html lang="en-GB"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex,nofollow,noarchive,nosnippet">
+<meta name="referrer" content="no-referrer">
+<title>Observability Engineering 20: Performance Engineering with Observability</title>
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/book-digest/style.css">
+<script>
+(function(){var d=document.documentElement,q=location.search,m=null;
+try{var th=localStorage.getItem('theme');if(th=='dark'||th=='light')d.setAttribute('data-theme',th);}catch(e){}
+try{if(/[?&]kindle=1/.test(q)){localStorage.setItem('kmode','1');document.cookie='kmode=1;path=/book-digest;max-age=31536000';}
+else if(/[?&]kindle=0/.test(q)){localStorage.setItem('kmode','0');document.cookie='kmode=0;path=/book-digest;max-age=31536000';}}catch(e){}
+try{m=localStorage.getItem('kmode');}catch(e){}
+if(m===null){var c=document.cookie.match(/(?:^|; )kmode=(\d)/);if(c)m=c[1];}
+if(/[?&]kindle=1/.test(q))m='1';else if(/[?&]kindle=0/.test(q))m='0';
+if(m==='1'||(m!=='0'&&/Kindle|Silk|KF[A-Z]{2,}|Kobo/i.test(navigator.userAgent))){d.className+=' k';d.setAttribute('data-theme','light');}})();
+</script></head><body>
+<div class="top"><a class="btn" href="/book-digest/">&#9776; Index</a><a class="btn" href="/book-digest/observability-engineering/">Contents</a><span class="ttl">Observability Engineering</span><span class="sp"></span><a class="btn" href="/book-digest/observability-engineering/oe-19-observability-for-mobile-and-frontend/" aria-label="Previous">&lsaquo; Prev</a><a class="btn" href="/book-digest/observability-engineering/oe-21-observability-for-large-language-models/" aria-label="Next">Next &rsaquo;</a><button class="btn" id="th" type="button" title="Switch between light and dark theme">Dark</button><a class="btn" id="kt" href="?kindle=1" title="Page-turning view for e-readers">Kindle</a></div>
+<main>
+<div id="kpn" hidden data-prev="/book-digest/observability-engineering/oe-19-observability-for-mobile-and-frontend/" data-pl="chapter" data-next="/book-digest/observability-engineering/oe-21-observability-for-large-language-models/" data-nl="chapter"></div><h1 id="observability-engineering-20-performance-engineering-with-observability">Observability Engineering 20: Performance Engineering with Observability</h1>
+<p>Source: Majors, Fong-Jones, Miranda (with Parker), <em>Observability Engineering</em>, 2nd edition (O'Reilly, 2026), chapter 20. Previous: <a href="/book-digest/observability-engineering/oe-19-observability-for-mobile-and-frontend/">Observability Engineering 19: Observability for Mobile and Frontend</a>. Next: <a href="/book-digest/observability-engineering/oe-21-observability-for-large-language-models/">Observability Engineering 21: Observability for Large Language Models</a>.</p>
+<div class="callout c-abstract"><div class="callout-title">Takeaways</div><div class="callout-body">
+<ul>
+<li>Performance engineering is the disciplined pursuit of faster, cheaper, more efficient systems. It shares goals and, ideally, tooling with observability.</li>
+<li>Honeycomb's trigger was a Go profile showing <code>regexp.Compile</code> eating 17% of CPU: the HTTP router was rebuilt on every request. Tracing could not see it; a five-line fix did.</li>
+<li>Hands-off savings, with no application code changes:
+<ul>
+<li>pick the right <strong>compute model</strong>;</li>
+<li>squeeze, rightsize and move to Arm;</li>
+<li>bin-pack Kubernetes sensibly;</li>
+<li>tune serverless memory and cold starts;</li>
+<li>ingest the cloud bill as wide events.</li>
+</ul>
+</li>
+<li><strong>Tracing</strong> finds where time goes across requests; <strong>profiling</strong> (sampled stacks, read as flame graphs) finds which functions burn CPU. Run profiling continuously and tie it to spans to see what was slow, for whom and why.</li>
+<li>Measure, improve, measure, repeat: small gains compound.</li>
+</ul>
+</div></div>
+<h2 id="20-1-the-case-for-performance-engineering">20.1 The case for performance engineering</h2>
+<ul>
+<li>In December 2021 Honeycomb saw load-balancer latency for the ingest endpoint in single-digit milliseconds, while application spans showed tenths of a millisecond
+<ul>
+<li>Single-event POSTs showed it most; batch requests hid the gap in their larger times</li>
+<li>Something outside the traces slowed every request.</li>
+</ul>
+</li>
+<li>To rule out tracing overhead, they ran <code>go tool pprof</code> against the pods' <code>net/http/pprof</code> endpoint and got a flame graph.</li>
+</ul>
+<p><img src="/book-digest/observability-engineering/img/oe-20-flame-router.svg" alt="Figure 20-1 redrawn (schematic): regexp.Compile under mux.newRouteRegexp rivals ServeHTTP" loading="lazy" /></p>
+<ul>
+<li><code>regexp.Compile</code> took 17% of all process CPU
+<ul>
+<li>Regexes should compile once at startup, but the router was discarded after each request instead of reused as a singleton</li>
+<li>Tracing could not catch it, because the tracing hook runs only after the router exists and has matched a route.</li>
+</ul>
+</li>
+<li>The fix (Example 20-1) moves router construction into <code>initializeRouter()</code>, called once from <code>Start()</code>:</li>
+</ul>
+<pre class="hl"><code><span class="gu">@@ -115,6 +115,7 @@ type App struct {</span>
+<span class="w"> </span>    zstdDecoders chan *zstd.Decoder
+
+<span class="w"> </span>    grpcServer *grpc.Server
+<span class="gi">+    router     http.Handler</span>
+<span class="w"> </span>}
+
+<span class="w"> </span>func (a *App) Start(ctx context.Context) error {
+<span class="gu">@@ -149,6 +150,7 @@ func (a *App) Start(ctx context.Context) error {</span>
+<span class="w"> </span>        return err
+<span class="w"> </span>    }
+
+<span class="gi">+    a.initializeRouter()</span>
+<span class="w"> </span>    a.server, err = hd.ListenAndServe(&amp;http.Server{
+<span class="w"> </span>        Addr:    a.Port,
+<span class="w"> </span>        Handler: renameBeelineTraceHeaders(gz(a)),
+<span class="gu">@@ -448,5 +450,8 @@ func (a *App) ServeHTTP() {</span>
+
+<span class="w"> </span>    // Allow cross-origin API operation from browser js
+<span class="w"> </span>    w.Header().Set("Access-Control-Allow-Origin", "*")
+<span class="gi">+    a.router.ServeHTTP(w, r)</span>
+<span class="gi">+}</span>
+
+<span class="gi">+func (a *App) initializeRouter() {</span>
+<span class="w"> </span>    router := mux.NewRouter()
+</code></pre>
+<ul>
+<li>The hunk header prints <code>ServeHTTP()</code> without its <code>w</code> and <code>r</code> parameters, although the body uses them; the real method takes <code>(w http.ResponseWriter, r *http.Request)</code>.</li>
+<li>The episode moved Honeycomb from reactive fixes to team-wide performance skills. Performance engineers and operators long used separate tools for different layers
+<ul>
+<li>unified observability should serve everything from assembly instructions to user journeys.</li>
+</ul>
+</li>
+<li>For depth, the authors point to Brendan Gregg's <em>BPF Performance Tools</em> (Addison-Wesley, 2019) and <em>Systems Performance</em> (Pearson, 2020).</li>
+</ul>
+<h2 id="20-2-building-a-performance-engineering-practice">20.2 Building a performance engineering practice</h2>
+<ul>
+<li>Two business needs drive it:
+<ul>
+<li>lower costs and faster customer experiences</li>
+<li>Before any experiment, baseline performance and cost, check you are working on the highest-impact code, and make the gain quantifiable (latency, bytes, dollars, tonnes of CO2).</li>
+</ul>
+</li>
+<li>Where the cloud bill is small, engineer salaries may outweigh the savings, so avoid premature optimisation
+<ul>
+<li>But no guardrails at all lets waste and latency creep, so the skill is worth having even before investing.</li>
+</ul>
+</li>
+<li>Honeycomb invested because of a high cloud bill relative to headcount and SaaS gross margins
+<ul>
+<li>Its ODD culture helped</li>
+<li>The loop mirrors ODD: find the most impactful change, instrument, change, inspect in production.</li>
+</ul>
+</li>
+<li>Goals: usable tooling, continuous practice, and no siloed knowledge or dedicated performance team.</li>
+</ul>
+<h2 id="20-3-optimising-cost-without-modifying-application-code">20.3 Optimising cost without modifying application code</h2>
+<h3 id="infrastructure-purchasing-models">Infrastructure purchasing models</h3>
+<p><img src="/book-digest/observability-engineering/img/oe-20-compute-models.svg" alt="Six compute models, from owned hardware to functions" loading="lazy" /></p>
+<table>
+<thead>
+<tr>
+<th>Model</th>
+<th>Examples</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Capital expenditure (own data centre)</td>
+<td>Oxide Computer Company</td>
+</tr>
+<tr>
+<td>Reserved capacity</td>
+<td>AWS Savings Plans, Azure savings plans, Google committed or sustained use discounts</td>
+</tr>
+<tr>
+<td>Persistent, defined</td>
+<td>EC2, Azure VMs, Compute Engine</td>
+</tr>
+<tr>
+<td>Interruptible, defined</td>
+<td>EC2 Spot, Azure Spot VMs, Google Preemptible VMs</td>
+</tr>
+<tr>
+<td>Persistent, elastic</td>
+<td>Fargate, Azure Container Apps, Cloud Run</td>
+</tr>
+<tr>
+<td>Interruptible, flexible, short requests</td>
+<td>Lambda, Azure Functions, Cloud Functions</td>
+</tr>
+</tbody>
+</table>
+<ul>
+<li><strong>FaaS</strong> gives perfect utilisation and no system dependencies to manage, but a higher price per CPU-second (the provider carries capacity risk) and cold-start delays.</li>
+<li><strong>VMs</strong>
+<ul>
+<li>keep processes, caches and connections warm, so requests are faster, but you pay while idle and must scale in time</li>
+<li><strong>Bare metal</strong> gives the lowest CPU-hour cost but needs capital outlay and your own provisioning.</li>
+</ul>
+</li>
+<li>Containerisation is partly orthogonal: orchestrators run on anything from bare metal to Fargate.</li>
+<li>Mix them: databases on managed VMs (RDS, Cloud SQL), frontends serverless, workers on Fargate or Cloud Run. Revisit as load changes.</li>
+<li>Spiky load on Lambda can get costly, or cause cold starts and refused connections, unless execution maps to revenue
+<ul>
+<li>Span duration converts directly to price, so you can graph &quot;request cost&quot;.</li>
+</ul>
+</li>
+<li>Observability guides migration:
+<ul>
+<li>concurrency (from provider metrics or concurrent spans) sizes serverless provisioning</li>
+<li>sustained utilisation suggests a server-ful or committed model. Remember the human cost of running real servers.</li>
+</ul>
+</li>
+</ul>
+<h3 id="fleet-wide-optimisation">Fleet-wide optimisation</h3>
+<ul>
+<li>Three techniques: <strong>squeeze</strong>, <strong>optimise</strong>, <strong>migrate architecture</strong>.</li>
+<li><strong>Squeeze.</strong> With SLOs set and chaos engineering healthy, find the fewest machines that still meet SLOs:
+<ul>
+<li>cut task counts and per-task CPU and memory;</li>
+<li>raise autoscaling targets;</li>
+<li>aim to shut VMs down.</li>
+</ul>
+</li>
+<li>Old rules of thumb were about 40% utilisation for SMT (hyperthreaded) Intel and 70 to 80% for Arm or SMT-off, but they may not fit current cores
+<ul>
+<li>Test until latency degrades, watching the tail of complex requests.</li>
+</ul>
+</li>
+<li>The chapter's pointer to &quot;Chapters 10 and 12&quot; for SLOs matches this edition's chapters 11 and 12; chapter 10 is about AI agents.</li>
+<li><strong>Rightsize.</strong>
+<ul>
+<li>Test the newest hardware generation</li>
+<li>Check CPU-to-memory-to-storage ratios: high-RAM shapes and managed block storage (EBS) cost extra</li>
+<li>I/O-bound work may suit local NVMe (AWS <code>-d</code> suffix or <code>i</code> prefix, Azure L-series).</li>
+</ul>
+</li>
+<li><strong>Fleet-wide profiling</strong>
+<ul>
+<li>finds bottlenecks in shared libraries, the kernel or OS code</li>
+<li>1% of 1% is not worth much, but 1% across every workload is real money (Ren et al., &quot;Google-Wide Profiling&quot;, 2010).</li>
+</ul>
+</li>
+<li><strong>Arm.</strong>
+<ul>
+<li>Honeycomb moved to AWS Graviton</li>
+<li>Microsoft offers Cobalt and Google offers Axion. The authors observe roughly 30% price-performance gain per Arm generation, faster than x86 (their reading, unverified). To migrate:</li>
+</ul>
+<ol>
+<li>switch base images to arm64;</li>
+<li>check the build pipeline;</li>
+<li>deploy with representative traffic;</li>
+<li>load-test to saturation.</li>
+</ol>
+</li>
+<li>Without SMT, Arm can often run hotter safely. &quot;Always test to breakage.&quot;</li>
+</ul>
+<h3 id="cost-optimising-kubernetes">Cost optimising Kubernetes</h3>
+<ul>
+<li>Packing mismatched workloads (CPU-heavy with RAM-heavy) avoids stranded capacity.</li>
+<li>Stateless workloads that tolerate a two-minute lame-duck migration suit <strong>spot</strong> instances via Karpenter or autoscaling groups
+<ul>
+<li>Pair them with a Node Termination Handler to drain gracefully.</li>
+</ul>
+</li>
+<li>Measure with the OTel Collector as a DaemonSet, using the <code>kubeletstats</code> receiver and <code>k8sattributes</code> processor.</li>
+</ul>
+<p><img src="/book-digest/observability-engineering/img/oe-20-k8s-views.svg" alt="Figures 20-2 and 20-3 redrawn (schematic): node utilisation heatmap and per-workload usage against reservation" loading="lazy" /></p>
+<ul>
+<li>Pod and node load vary widely, so percentiles mislead. <strong>Heatmaps</strong> show hotspots, idle nodes and CPU &quot;clipping&quot; at 100%. Group outliers by node group, instance type, architecture or AZ.</li>
+<li>Ingest Cluster Autoscaler or Karpenter logs to see why nodes were added or removed. Trim boot volumes when logs are exported anyway, and consider instance NVMe.</li>
+<li>Sum CPU and memory per Deployment, DaemonSet or StatefulSet to find the biggest consumers first: &quot;saving 1% of 10% is better than saving 5% of 1%&quot;.</li>
+<li>Pod CPU utilisation and memory request and limit usage show true demand that bin-packing cannot remove.</li>
+<li>Rollouts make a service look like up to double its pods within an aggregation window. Plot each pod-template hash separately to avoid that artefact.</li>
+<li>Compare reserved with used: some slack protects against OOMs and cascades, but over-reservation inflates the cluster.</li>
+<li>Count overhead DaemonSets per host: Lacework, OTel Collectors, node-local-dns, kube-proxy, CSI drivers.</li>
+</ul>
+<p><img src="/book-digest/observability-engineering/img/oe-20-binpack.svg" alt="Bin-packing 20-vCPU pods on 32-core and 64-core nodes" loading="lazy" /></p>
+<ul>
+<li><strong>Bin-packing arithmetic</strong>: on a 32-core node, one 20-core pod fits, and DaemonSets use at most 1 vCPU, so 11 to 12 cores sit idle (32 − 20 − up to 1). Better options:
+<ul>
+<li>64-core nodes fit three 20-vCPU pods (60 plus about 1);</li>
+<li>15-vCPU pods fit two per 32-core node (30 plus about 1).</li>
+</ul>
+</li>
+<li>Also avoid stranding memory: leave room for the small CPU requests of high-memory jobs.</li>
+</ul>
+<h3 id="cost-optimising-serverless">Cost optimising serverless</h3>
+<ul>
+<li>The cost is duration, plus startup and cold starts, assigned CPU and RAM, and API calls in and out. CloudWatch gives concurrency, invocations and duration.</li>
+<li>Remove excess memory until slower runs or OOMs stop it paying off. <strong>Lambda Power Tuner</strong> runs the function at many sizes to minimise the CPU × duration cost.</li>
+<li>Cold-start initialisation is billed to you. Instrument it:</li>
+</ul>
+<p><img src="/book-digest/observability-engineering/img/oe-20-serverless-spans.svg" alt="Spans for a serverless lifecycle: init, running, sleeping" loading="lazy" /></p>
+<ol>
+<li>a span from the start of <code>main</code> to the end of setup, before handing over to the runtime;</li>
+<li>a &quot;running&quot; span per invocation;</li>
+<li>a &quot;sleeping&quot; span started just before freeze and sent after thaw.</li>
+</ol>
+<ul>
+<li>Data access can dominate: S3 read requests are about 25% of the cost of the Lambda functions behind Retriever (chapter 13).</li>
+<li><strong>Provisioned concurrency</strong> trades money for cold-start latency and is &quot;the worst of all worlds&quot;: manual capacity planning, no real commitment discount, and no amortisation of setup.</li>
+</ul>
+<h3 id="observing-the-costs">Observing the costs</h3>
+<ul>
+<li>Running faster is almost always the best saving, because nothing is saved until you consume less of the billed dimension
+<ul>
+<li>Cost has several dimensions (instance size and type, not just time)</li>
+<li>More memory or faster networking can even make jobs finish faster.</li>
+</ul>
+</li>
+<li><strong>Ingest the cloud bill</strong>
+<ul>
+<li>(cost and usage report) as wide events: cost, service and usage type are fields, and each resource tag becomes a column</li>
+<li>Sum by tag to find the biggest spend and enable chargeback, even per tenant.</li>
+</ul>
+</li>
+<li>Quick wins with no code change:
+<ul>
+<li>savings plans or committed-use discounts sized to the minimum hourly spend;</li>
+<li>topology fixes for load balancers, NAT gateways and cross-AZ transfer. Keep traffic within an AZ; network can outstrip compute or storage.</li>
+</ul>
+</li>
+<li>Observability tooling is itself a cost (chapters 15, 26, 27, 29).</li>
+</ul>
+<h2 id="20-4-how-application-observability-reduces-cost">20.4 How application observability reduces cost</h2>
+<ul>
+<li>Faster code lets you remove resources. Focus only on the most resource-heavy or most user-visible parts.</li>
+<li><strong>Tracing first</strong>:
+<ul>
+<li>wrap remote calls and expensive operations in spans (auto-instrument RPCs, add manual internal spans)</li>
+<li>Concurrency and summed durations reveal the critical path</li>
+<li>Account for time to the nearest 100 ms; long spans with no children are &quot;mystery-meat time&quot; needing subspans.</li>
+</ul>
+</li>
+<li>Spans cost overhead, so units should be tens of milliseconds, not microseconds. Wrapping every function would double the work. Finer detail needs profiling.</li>
+</ul>
+<h3 id="cpu-profiling">CPU profiling</h3>
+<ul>
+<li><strong>How profiling works</strong>:
+<ul>
+<li>interrupt the program periodically with OS signals, record the program counter and stack frames into a ring buffer, and count how often each appears and under which parents</li>
+<li>Symbol tables map counters to functions and lines.</li>
+</ul>
+</li>
+<li>Sampling every 1 ms may cost too much; every 10 ms works. Like trace sampling, many samples approximate reality.</li>
+<li><strong>Go one-off</strong>:
+<ul>
+<li>enable the built-in pprof HTTP handler on a port that is not internet-facing, <code>curl</code> it during the behaviour, wait a minute, then open the file in the web UI</li>
+<li>Supply source directories for line-level detail and the original binary for assembly.</li>
+</ul>
+</li>
+</ul>
+<pre class="hl"><code><span class="c1"># open a saved CPU profile in the pprof web UI</span>
+go<span class="w"> </span>tool<span class="w"> </span>pprof<span class="w"> </span>-http<span class="w"> </span>:8080<span class="w"> </span><span class="s2">"</span><span class="nv">$profile</span><span class="s2">"</span>
+</code></pre>
+<ul>
+<li>The chapter says <code>-profilecpu</code> with <code>go test -bench</code> writes benchmark profiles; Go's actual test flag is <code>-cpuprofile</code>.</li>
+<li>Other runtimes: Java Flight Recorder; otherwise Linux <code>perf</code> or an eBPF agent.</li>
+<li>Default views (annotated source listing, DAG of calls) are obtuse. Prefer the <strong>flame graph</strong>:
+<ul>
+<li>width is time in a function plus its children;</li>
+<li>stacking shows calls;</li>
+<li>each flame groups stack traces sharing the same frames.</li>
+</ul>
+</li>
+<li>A flame graph makes three things glanceable: the most expensive code, whether it is your code or a library, and self time against children.</li>
+<li>Best targets: functions called from many places with medium cost each, or those near the root with little time in children.</li>
+</ul>
+<h3 id="continuous-profiling">Continuous profiling</h3>
+<ul>
+<li>Problems rarely occur while you watch
+<ul>
+<li>Run agents or scrape pprof endpoints continuously</li>
+<li>Data is redundant and compresses well: a one-minute profile may be 5 MB, but two hours costs far less than 120×.</li>
+</ul>
+</li>
+<li>Tools: Grafana Pyroscope, Polar Signals, zymtrace. OpenTelemetry now offers a common profiling agent, SDKs and encoding.</li>
+</ul>
+<h3 id="using-the-signals-together">Using the signals together</h3>
+<ul>
+<li>Engineers optimise prematurely (SQL, early loop exits); experts guess well, but data lets everyone do it. Profiling assumes you already know where to look, so pair it with tracing.</li>
+<li>Tracing is the bird's-eye view and high-cardinality exploration of real customers; profiling is the microscope on &quot;the rings (lines) of the tree (code)&quot;.</li>
+<li>Start with questions:
+<ul>
+<li>Is this endpoint normally slow?</li>
+<li>Is this query slow only from this endpoint?</li>
+<li>When the endpoint is slow, is it always this query?</li>
+</ul>
+</li>
+<li>A change may show in profiles but barely in traces, or the reverse.</li>
+<li><strong>Blend them</strong>: index profiles per second or attach them to spans to see what was slow, for whom, why and how. Profiling keeps paying after &quot;day 2&quot; because new code brings new bugs.</li>
+</ul>
+<p><img src="/book-digest/observability-engineering/img/oe-20-flame-query.svg" alt="Figures 20-4 and 20-5 redrawn (schematic): jsonpb encoding hotspot and nested IF evaluation" loading="lazy" /></p>
+<ul>
+<li>Honeycomb's golden example:
+<ul>
+<li>one user's very complex query, with nested derived columns, was serialised from protobuf to JSON for each of hundreds of thousands of Lambda invocations, on a Retriever merge node already running hot</li>
+<li>That slowed everyone's queries</li>
+<li><strong>Fix</strong>: cache the serialised JSON.</li>
+</ul>
+</li>
+<li>That user's query also ran slowly in Lambda:
+<ul>
+<li>a chain of deeply nested <code>if { } else { if { } ... }</code> blocks with many AST nodes</li>
+<li>Honeycomb added a <code>switch</code> statement to the calculated-field language and refactored the query, which made it &quot;dramatically faster&quot;.</li>
+</ul>
+</li>
+<li>Traces could never show this, because per-record inner-loop functions are too costly to trace; per-customer, high-cardinality profiling could.</li>
+</ul>
+<h2 id="20-5-conclusion">20.5 Conclusion</h2>
+<ul>
+<li>Performance engineering has large early gains and diminishing returns, and needs continuous reinforcement. Gains of 0.5% or 2% compound. The loop is measure, improve, measure, repeat.</li>
+<li>By late 2024, half a dozen Honeycomb teams wanted a say in choosing continuous-profiling tooling
+<ul>
+<li>Finance and engineering jointly modelled future costs from the AWS bill and cluster telemetry, including planned optimisations.</li>
+</ul>
+</li>
+</ul>
+<h2 id="summary-points">Summary points</h2>
+<ul>
+<li>Profiling finds what tracing cannot, such as work done before the first span starts.</li>
+<li>Pick and mix compute models from observed load; squeeze to the SLO, test to saturation, consider Arm.</li>
+<li>Kubernetes: heatmaps, per-workload sums, per-template hashes, bin-pack arithmetic.</li>
+<li>Serverless: tune size, trace cold starts, watch data-access costs.</li>
+<li>The cloud bill is a wide-event dataset.</li>
+</ul>
+<details class="callout c-note"><summary>Terms to carry forward</summary><div class="callout-body">
+<ul>
+<li><strong>Profiling</strong>: statistical sampling of program counters and stacks.</li>
+<li><strong>Flame graph</strong>: width = time including children; stacking = call hierarchy.</li>
+<li><strong>Continuous profiling</strong>: always-on profile collection for later querying.</li>
+<li><strong>SMT</strong>: simultaneous multithreading (hyperthreading).</li>
+<li><strong>Bin-packing</strong>: fitting pods onto nodes to minimise stranded capacity.</li>
+<li><strong>Cold start</strong>: billed initialisation when a function instance starts.</li>
+<li><strong>Provisioned concurrency</strong>: pre-warmed function instances at a fixed cost.</li>
+</ul>
+</div></details>
+<h2 id="q-a">Q&amp;A</h2>
+<h2 id="source">Source</h2>
+<ul>
+<li>Majors, Fong-Jones, Miranda, with Parker, <em>Observability Engineering</em>, 2nd edition (O'Reilly, 2026), chapter 20: <a href="https://learning.oreilly.com/library/view/observability-engineering-2nd/9781098179915/ch20.html" target="_blank" rel="noopener noreferrer">https://learning.oreilly.com/library/view/observability-engineering-2nd/9781098179915/ch20.html</a></li>
+<li>Ren et al., &quot;Google-Wide Profiling: A Continuous Profiling Infrastructure for Data Centers&quot;, IEEE Micro 30(4), 2010: <a href="https://research.google/pubs/google-wide-profiling-a-continuous-profiling-infrastructure-for-data-centers/" target="_blank" rel="noopener noreferrer">https://research.google/pubs/google-wide-profiling-a-continuous-profiling-infrastructure-for-data-centers/</a></li>
+<li>Go <code>testing</code> flags (<code>-cpuprofile</code>): <a href="https://pkg.go.dev/cmd/go#hdr-Testing_flags" target="_blank" rel="noopener noreferrer">https://pkg.go.dev/cmd/go#hdr-Testing_flags</a></li>
+<li><code>net/http/pprof</code>: <a href="https://pkg.go.dev/net/http/pprof" target="_blank" rel="noopener noreferrer">https://pkg.go.dev/net/http/pprof</a></li>
+<li>AWS Lambda Power Tuning: <a href="https://github.com/alexcasalboni/aws-lambda-power-tuning" target="_blank" rel="noopener noreferrer">https://github.com/alexcasalboni/aws-lambda-power-tuning</a></li>
+<li>Brendan Gregg's books: <a href="https://www.brendangregg.com/books.html" target="_blank" rel="noopener noreferrer">https://www.brendangregg.com/books.html</a></li>
+<li>Own-words summary, read in O'Reilly online. Figures 20-1 to 20-5 redrawn as schematics (20-2/20-3 and 20-4/20-5 combined). Example 20-1 reproduced with indentation normalised.</li>
+</ul>
+<h2 id="related">Related</h2>
+<ul>
+<li><a href="/book-digest/observability-engineering/oe-13-efficient-data-storage-with-retriever/">Observability Engineering 13: Efficient Data Storage with Retriever</a></li>
+<li><a href="/book-digest/observability-engineering/oe-18-observability-for-ci-cd-pipelines/">Observability Engineering 18: Observability for CI/CD Pipelines</a></li>
+<li><a href="/book-digest/observability-engineering/oe-21-observability-for-large-language-models/">Observability Engineering 21: Observability for Large Language Models</a></li>
+</ul>
+<nav class="pager"><a href="/book-digest/observability-engineering/oe-19-observability-for-mobile-and-frontend/">&larr; Observability Engineering 19: Observability for Mobile and Frontend</a><a href="/book-digest/observability-engineering/">Contents</a><a href="/book-digest/observability-engineering/oe-21-observability-for-large-language-models/">Observability Engineering 21: Observability for Large Language Models &rarr;</a></nav></main>
+<style>
+main img{cursor:zoom-in}
+#zb{position:fixed;inset:0;background:rgba(0,0,0,.92);z-index:9999;display:none;touch-action:none;overflow:hidden}
+#zb img{position:absolute;left:0;top:0;transform-origin:0 0;max-width:none;background:#fff;border-radius:6px;user-select:none;-webkit-user-drag:none;cursor:grab}
+#zx{position:fixed;top:10px;right:12px;z-index:10000;display:none;font:600 15px system-ui;color:#fff;background:rgba(255,255,255,.18);border:0;border-radius:20px;padding:8px 14px}
+</style>
+<div id="zb"></div><button id="zx" aria-label="Close">Close</button>
+<script>
+(function(){
+var zb=document.getElementById('zb'),zx=document.getElementById('zx'),im=null,s=1,x=0,y=0,mn=1,P={},d0=0,s0=1,last=0,moved=false;
+function ap(){im.style.transform='translate('+x+'px,'+y+'px) scale('+s+')';}
+function fit(){var W=zb.clientWidth,H=zb.clientHeight,w=im.naturalWidth||W,h=im.naturalHeight||H;mn=Math.min(W/w,H/h,1);im.style.width=w+'px';im.style.height=h+'px';s=mn;x=(W-w*s)/2;y=(H-h*s)/2;ap();}
+function clamp(){var W=zb.clientWidth,H=zb.clientHeight,w=im.naturalWidth*s,h=im.naturalHeight*s;x=w<=W?(W-w)/2:Math.min(0,Math.max(W-w,x));y=h<=H?(H-h)/2:Math.min(0,Math.max(H-h,y));}
+function zoomAt(cx,cy,ns){ns=Math.max(mn,Math.min(ns,mn*8));x=cx-(cx-x)*ns/s;y=cy-(cy-y)*ns/s;s=ns;clamp();ap();}
+function open(src,alt){im=new Image();im.alt=alt||'';im.draggable=false;zb.innerHTML='';zb.appendChild(im);zb.style.display='block';zx.style.display='block';document.body.style.overflow='hidden';im.onload=fit;im.src=src;if(im.complete&&im.naturalWidth)fit();}
+function close(){zb.style.display='none';zx.style.display='none';zb.innerHTML='';document.body.style.overflow='';P={};}
+document.addEventListener('click',function(e){var t=e.target;if(t.tagName==='IMG'&&t.closest('main')&&zb.style.display!=='block'){e.preventDefault();open(t.currentSrc||t.src,t.alt);}});
+zx.addEventListener('click',close);
+document.addEventListener('keydown',function(e){if(e.key==='Escape')close();});
+zb.addEventListener('wheel',function(e){e.preventDefault();zoomAt(e.clientX,e.clientY,s*(e.deltaY<0?1.15:1/1.15));},{passive:false});
+zb.addEventListener('pointerdown',function(e){zb.setPointerCapture(e.pointerId);P[e.pointerId]={x:e.clientX,y:e.clientY};moved=false;var k=Object.keys(P);if(k.length===2){var a=P[k[0]],b=P[k[1]];d0=Math.hypot(a.x-b.x,a.y-b.y);s0=s;}});
+zb.addEventListener('pointermove',function(e){if(!P[e.pointerId])return;var k=Object.keys(P),o=P[e.pointerId];if(k.length===1){x+=e.clientX-o.x;y+=e.clientY-o.y;if(Math.abs(e.clientX-o.x)+Math.abs(e.clientY-o.y)>2)moved=true;P[e.pointerId]={x:e.clientX,y:e.clientY};clamp();ap();}else if(k.length===2){P[e.pointerId]={x:e.clientX,y:e.clientY};var a=P[k[0]],b=P[k[1]];moved=true;zoomAt((a.x+b.x)/2,(a.y+b.y)/2,s0*Math.hypot(a.x-b.x,a.y-b.y)/d0);}});
+function up(e){if(!P[e.pointerId])return;var wasOne=Object.keys(P).length===1;delete P[e.pointerId];if(wasOne&&!moved){var n=Date.now();if(n-last<300){zoomAt(e.clientX,e.clientY,s>mn*1.5?mn:mn*3);last=0;}else last=n;}}
+zb.addEventListener('pointerup',up);zb.addEventListener('pointercancel',function(e){delete P[e.pointerId];});
+})();
+</script>
+<script>
+(function(){var d=document.documentElement,b=document.getElementById('th');if(!b)return;
+var mq=window.matchMedia?matchMedia('(prefers-color-scheme: dark)'):null;
+function cur(){return d.getAttribute('data-theme')||(mq&&mq.matches?'dark':'light');}
+function lab(){b.textContent=cur()==='dark'?'Light':'Dark';}
+b.addEventListener('click',function(){var n=cur()==='dark'?'light':'dark';d.setAttribute('data-theme',n);try{localStorage.setItem('theme',n);}catch(e){}lab();});
+if(mq&&mq.addEventListener)mq.addEventListener('change',lab);lab();})();
+</script>
+<script>
+(function(){
+var h=document.documentElement;
+if(!/(^|\s)k(\s|$)/.test(h.className))return;
+try{
+var main=document.querySelector('main');if(!main)return;
+var G=32,W=0,PH=0,pg=0,np=1,fs=1.25,KEY='kpg:'+location.pathname,tm=null;
+function ls(k,v){try{if(v===undefined)return localStorage.getItem(k);localStorage.setItem(k,v);}catch(e){}return null;}
+var s0=parseFloat(ls('kfs'));if(s0>0.8&&s0<2.6)fs=s0;
+var kpn=main.querySelector('#kpn'),dP=kpn?kpn.getAttribute('data-prev'):'',dN=kpn?kpn.getAttribute('data-next'):'',lP=kpn?kpn.getAttribute('data-pl'):'',lN=kpn?kpn.getAttribute('data-nl'):'';
+var kp=document.createElement('div');kp.id='kp';
+while(main.firstChild)kp.appendChild(main.firstChild);
+main.appendChild(kp);
+var f=document.createElement('div');f.id='kf';
+// One bar at the top, so the whole screen below it is for reading: the site's own links (Index, Contents) first, then the page controls
+var nav='',tl=document.querySelectorAll('.top a.btn');
+for(var t=0;t<tl.length;t++){if(tl[t].id==='kt'||tl[t].getAttribute('aria-label'))continue;nav+='<a href="'+tl[t].getAttribute('href')+'">'+(tl[t].textContent||'').replace(/^\s*\u2630\s*/,'')+'</a>';}
+f.innerHTML=nav+'<button id="kfm" type="button">A&minus;</button><button id="kfp" type="button">A+</button><button id="kpv" type="button">&lsaquo; Back</button><span id="kn">1 / 1</span><button id="knx" type="button">Next &rsaquo;</button><a href="?kindle=0">Exit</a>';
+main.parentNode.insertBefore(f,main);
+h.className+=' kp';
+var kn=document.getElementById('kn'),bp=document.getElementById('kpv'),bn=document.getElementById('knx');
+function lay(keep){
+  var fr=np>1?pg/(np-1):0;
+  document.body.style.height=window.innerHeight+'px';
+  document.body.style.fontSize=fs+'em';
+  var cs=getComputedStyle(main);
+  W=Math.floor(main.clientWidth-parseFloat(cs.paddingLeft)-parseFloat(cs.paddingRight));
+  PH=Math.floor(main.clientHeight-parseFloat(cs.paddingTop)-parseFloat(cs.paddingBottom));
+  if(W<100||PH<100)return;
+  kp.style.width=W+'px';kp.style.height=PH+'px';
+  kp.style.webkitColumnWidth=W+'px';kp.style.columnWidth=W+'px';
+  kp.style.webkitColumnGap=G+'px';kp.style.columnGap=G+'px';
+  var im=kp.getElementsByTagName('img');
+  for(var i=0;i<im.length;i++)im[i].style.maxHeight=(PH-12)+'px';
+  var r0=kp.getBoundingClientRect().left,le=kp.lastElementChild,rt=le?le.getBoundingClientRect().right-r0:0;
+  var w=Math.max(kp.scrollWidth,rt);
+  np=Math.max(1,Math.ceil((w+G-4)/(W+G)));
+  pg=keep===false?pg:Math.round(fr*(np-1));
+  pg=Math.max(0,Math.min(np-1,pg));
+}
+function show(){
+  var tx='translateX('+(-pg*(W+G))+'px)';
+  kp.style.webkitTransform=tx;kp.style.transform=tx;
+  kn.textContent=(pg+1)+' / '+np;
+  bp.disabled=pg<=0&&!dP;bn.disabled=pg>=np-1&&!dN;
+  bp.innerHTML=(pg<=0&&dP)?'&lsaquo; Previous '+lP:'&lsaquo; Back';
+  bn.innerHTML=(pg>=np-1&&dN)?'Next '+lN+' &rsaquo;':'Next &rsaquo;';
+  main.scrollLeft=0;main.scrollTop=0;window.scrollTo(0,0);
+  ls(KEY,np>1?String(pg/(np-1)):'0');
+}
+function go(n){pg=Math.max(0,Math.min(np-1,n));show();}
+// At the last page Next goes on to the next chapter (or the next book); at the first page Back goes to the end of the previous one
+function leave(href,toEnd){try{var u=document.createElement('a');u.href=href;ls('kpg:'+u.pathname,toEnd?'1':'0');}catch(e){}location.href=href;}
+function nextP(){if(pg<np-1)go(pg+1);else if(dN)leave(dN,false);}
+function prevP(){if(pg>0)go(pg-1);else if(dP)leave(dP,true);}
+function sched(){clearTimeout(tm);tm=setTimeout(function(){lay(true);show();},60);}
+function toId(id){
+  var el=id&&document.getElementById(id);if(!el)return false;
+  var d=el.getBoundingClientRect().left-kp.getBoundingClientRect().left;
+  go(Math.floor((d+2)/(W+G)));return true;
+}
+function closest(n,sel){
+  var m=Element.prototype.matches||Element.prototype.webkitMatchesSelector||Element.prototype.msMatchesSelector;
+  while(n&&n.nodeType===1){if(m.call(n,sel))return n;n=n.parentNode;}
+  return null;
+}
+lay(false);
+var hid=location.hash?decodeURIComponent(location.hash.slice(1)):'';
+if(!(hid&&toId(hid))){
+  var sv=parseFloat(ls(KEY));
+  if(sv>=0&&sv<=1)pg=Math.round(sv*(np-1));
+  show();
+}
+document.addEventListener('click',function(e){
+  var n=e.target,a=closest(n,'a[href^="#"]');
+  if(a&&closest(a,'#kp')){e.preventDefault();toId(decodeURIComponent(a.getAttribute('href').slice(1)));return;}
+  if(closest(n,'a,button,summary,input,#kf,#zb,#zx,.top')||n.tagName==='IMG')return;
+  if(e.clientX/window.innerWidth<0.3)prevP();else nextP();
+});
+bp.addEventListener('click',prevP);
+bn.addEventListener('click',nextP);
+document.getElementById('kfm').addEventListener('click',function(){fs=Math.max(0.9,Math.round((fs-0.1)*10)/10);ls('kfs',String(fs));lay(true);show();});
+document.getElementById('kfp').addEventListener('click',function(){fs=Math.min(2.4,Math.round((fs+0.1)*10)/10);ls('kfs',String(fs));lay(true);show();});
+document.addEventListener('keydown',function(e){
+  var k=e.key;
+  if(k==='ArrowRight'||k==='PageDown'||k===' ')nextP();
+  else if(k==='ArrowLeft'||k==='PageUp')prevP();
+});
+main.addEventListener('scroll',function(){main.scrollLeft=0;main.scrollTop=0;});
+window.addEventListener('resize',sched);window.addEventListener('orientationchange',sched);window.addEventListener('load',sched);
+document.addEventListener('toggle',sched,true);
+kp.addEventListener('load',function(e){if(e.target&&e.target.tagName==='IMG')sched();},true);
+}catch(err){h.className=h.className.replace(/(^|\s)kp(\s|$)/,' ');}
+})();
+</script></body></html>

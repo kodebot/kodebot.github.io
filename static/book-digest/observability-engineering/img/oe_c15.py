@@ -1,0 +1,72 @@
+import os
+os.environ.setdefault("STYLE", "excalidraw")
+from dlib import *
+
+s = Svg(1000, 340)
+T(s, 500, 26, "When the sampling decision is made", 12, bold=True)
+T(s, 250, 60, "head-based", 11, bold=True)
+s.box(40, 80, 140, 50, ["root: decide"], "core")
+s.box(220, 80, 120, 50, ["svc B"], "info"); s.box(370, 80, 110, 50, ["svc C"], "info")
+s.line(180, 105, 220, 105); s.line(340, 105, 370, 105)
+T(s, 260, 155, "keep bit + rate propagated; uses fields known at start", 9)
+T(s, 750, 60, "tail-based", 11, bold=True)
+s.box(540, 80, 120, 50, ["spans"], "info"); s.box(700, 80, 120, 50, ["buffer"], "warn")
+s.box(850, 80, 120, 50, ["decide"], "core")
+s.line(660, 105, 700, 105); s.line(820, 105, 850, 105)
+T(s, 755, 155, "needs status/latency; buffer at the collector", 9)
+s.box(40, 200, 920, 60, ["head: cheap, complete traces, blind to outcome | tail: outcome-aware, costly buffering"], "plain")
+s.save("oe-15-head-tail.svg")
+
+s = Svg(1000, 280)
+T(s, 500, 26, "Each event carries the rate it was sampled at (figure 15-1)", 12, bold=True)
+for i, (a, b, r) in enumerate([("GET /home 200", "sampleRate = 1000", "info"), ("POST /order 200", "sampleRate = 10", "good"),
+                              ("GET /home 500", "sampleRate = 1", "bad")]):
+    s.box(40 + i * 320, 90, 280, 80, [a, b], r)
+T(s, 500, 220, "rates differ between services and within one service", 10)
+s.save("oe-15-rates.svg")
+
+s = Svg(1000, 300)
+T(s, 500, 26, "Weighted totals (figure 15-2, values illustrative)", 12, bold=True)
+for i, (a, rt) in enumerate([("err event", 10), ("err event", 10), ("err event", 1)]):
+    s.box(80 + i * 220, 80, 190, 60, [a, "rate %d" % rt], "bad")
+s.box(760, 80, 200, 60, ["count(err) = 21"], "core")
+s.frame(65, 68, 655, 84)
+s.line(720, 110, 760, 110)
+T(s, 500, 200, "count = sum of rates; sum(duration) = sum of duration x rate", 10)
+s.save("oe-15-weighted.svg")
+
+s = Svg(1000, 320)
+T(s, 500, 26, "Consistent sampling: one propagated Sampling-ID (figure 15-3)", 12, bold=True)
+s.box(40, 70, 220, 70, ["root", "Sampling-ID r = 0.004"], "core")
+s.box(380, 70, 250, 70, ["parent svc, rate 10", "0.004 < 0.1: keep"], "good")
+s.box(720, 70, 250, 70, ["Redis child, rate 1000", "0.004 < 0.001? drop"], "plain")
+s.line(260, 105, 380, 105); s.line(630, 105, 720, 105)
+T(s, 500, 200, "same r everywhere: a child kept implies its sparser-or-equal parents kept", 10)
+T(s, 500, 222, "(no orphan children; values illustrative)", 9)
+s.save("oe-15-consistent.svg")
+
+s = Svg(1000, 330)
+T(s, 500, 26, "Target-rate sampling (figure 15-4, schematic)", 12, bold=True)
+s.line(80, 260, 920, 260, arrow=False); s.line(80, 260, 80, 60, arrow=False)
+T(s, 500, 285, "minutes", 9)
+pts_in = [(80, 220), (240, 200), (400, 90), (560, 110), (720, 210), (920, 200)]
+for a, b in zip(pts_in, pts_in[1:]):
+    s.line(a[0], a[1], b[0], b[1], arrow=False)
+T(s, 420, 75, "incoming requests", 9, bold=True)
+s.line(80, 235, 920, 235, arrow=False, dashed=True)
+T(s, 820, 225, "sampled ~ target/s", 9, bold=True)
+T(s, 500, 315, "rate = requests last minute / (60 x target), at least 1", 10)
+s.save("oe-15-target-rate.svg")
+
+s = Svg(1000, 380)
+T(s, 500, 26, "Head and tail per-key target-rate sampling", 12, bold=True)
+s.box(40, 60, 260, 70, ["Upstream-Sample-Rate", "header present?"], "plain")
+s.box(400, 40, 260, 60, ["yes: forced head sample"], "good")
+s.box(400, 130, 260, 60, ["no: head rate by key"], "info")
+s.box(740, 40, 220, 60, ["record + propagate"], "good")
+s.box(740, 130, 220, 60, ["chosen: propagate"], "good")
+s.box(400, 250, 260, 70, ["not chosen: after response,", "tail rate by key"], "warn")
+s.box(740, 250, 220, 70, ["record if r < 1/rate", "(not propagated)"], "warn")
+s.line(300, 85, 400, 70); s.line(300, 105, 400, 160); s.line(660, 70, 740, 70); s.line(660, 160, 740, 160)
+s.line(530, 190, 530, 250); s.line(660, 285, 740, 285)
+s.save("oe-15-combined.svg")

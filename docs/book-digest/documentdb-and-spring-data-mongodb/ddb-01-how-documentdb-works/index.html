@@ -1,0 +1,366 @@
+<!doctype html>
+<html lang="en-GB"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex,nofollow,noarchive,nosnippet">
+<meta name="referrer" content="no-referrer">
+<title>DocumentDB and Spring Data 1: How DocumentDB Works</title>
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/book-digest/style.css">
+<script>
+(function(){var d=document.documentElement,q=location.search,m=null;
+try{var th=localStorage.getItem('theme');if(th=='dark'||th=='light')d.setAttribute('data-theme',th);}catch(e){}
+try{if(/[?&]kindle=1/.test(q)){localStorage.setItem('kmode','1');document.cookie='kmode=1;path=/book-digest;max-age=31536000';}
+else if(/[?&]kindle=0/.test(q)){localStorage.setItem('kmode','0');document.cookie='kmode=0;path=/book-digest;max-age=31536000';}}catch(e){}
+try{m=localStorage.getItem('kmode');}catch(e){}
+if(m===null){var c=document.cookie.match(/(?:^|; )kmode=(\d)/);if(c)m=c[1];}
+if(/[?&]kindle=1/.test(q))m='1';else if(/[?&]kindle=0/.test(q))m='0';
+if(m==='1'||(m!=='0'&&/Kindle|Silk|KF[A-Z]{2,}|Kobo/i.test(navigator.userAgent))){d.className+=' k';d.setAttribute('data-theme','light');}})();
+</script></head><body>
+<div class="top"><a class="btn" href="/book-digest/">&#9776; Index</a><a class="btn" href="/book-digest/documentdb-and-spring-data-mongodb/">Contents</a><span class="ttl">Documentdb And Spring Data Mongodb</span><span class="sp"></span><a class="btn" href="/book-digest/documentdb-and-spring-data-mongodb/ddb-02-compatibility-gaps/" aria-label="Next">Next &rsaquo;</a><button class="btn" id="th" type="button" title="Switch between light and dark theme">Dark</button><a class="btn" id="kt" href="?kindle=1" title="Page-turning view for e-readers">Kindle</a></div>
+<main>
+<div id="kpn" hidden data-prev="/book-digest/practical-packet-analysis/ppa-12-packet-analysis-for-security/" data-pl="book" data-next="/book-digest/documentdb-and-spring-data-mongodb/ddb-02-compatibility-gaps/" data-nl="chapter"></div><h1 id="documentdb-and-spring-data-1-how-documentdb-works">DocumentDB and Spring Data 1: How DocumentDB Works</h1>
+<p>Source: AWS, <em>Amazon DocumentDB Developer Guide</em>, &quot;Amazon DocumentDB: how it works&quot;, &quot;Using Amazon DocumentDB elastic clusters&quot; and &quot;Best practices&quot;. Own-words summary, much shorter than the source. Next: <a href="/book-digest/documentdb-and-spring-data-mongodb/ddb-02-compatibility-gaps/">DocumentDB and Spring Data 2: Compatibility Gaps</a>.</p>
+<div class="callout c-abstract"><div class="callout-title">Takeaways</div><div class="callout-body">
+<ul>
+<li>DocumentDB <strong>emulates the MongoDB API</strong> (3.6, 4.0, 5.0 and 8.0) on an engine AWS built itself; it is not MongoDB underneath.</li>
+<li><strong>Storage and compute are separate</strong>: one cluster volume keeps six copies of the data across three Availability Zones, and 0 to 16 instances read and write it.</li>
+<li>One <strong>primary</strong> takes every write; up to 15 <strong>replicas</strong> serve reads, usually under 100 ms behind, and are failover targets.</li>
+<li>Connect to the <strong>cluster endpoint in replica set mode</strong> (<code>replicaSet=rs0</code>); choose a <strong>read preference</strong> to trade read-after-write consistency for read scaling.</li>
+<li>Writes are always durable (effectively <code>w: 3, j: true</code>); you cannot turn durability down.</li>
+</ul>
+</div></div>
+<h2 id="1-1-what-it-is">1.1 What it is</h2>
+<ul>
+<li>AWS describes DocumentDB as a fully managed, MongoDB-compatible database: applications keep their MongoDB drivers and tools.</li>
+<li>Compatibility is with the MongoDB <strong>3.6, 4.0, 5.0 and 8.0 APIs</strong>, emulated &quot;on a purpose-built database engine&quot; with a distributed, self-healing storage system
+<ul>
+<li>That is why some behaviours differ (chapter 2): the wire protocol matches, the engine does not.</li>
+</ul>
+</li>
+<li>Versions from 5.0 use <code>major.major.minor.patch</code>. The first two numbers are the MongoDB compatibility level
+<ul>
+<li>moving between them (4.0 to 5.0) is a <strong>major version upgrade</strong>. Patches arrive in the cluster's maintenance window.</li>
+</ul>
+</li>
+</ul>
+<h2 id="1-2-cluster-volume-and-instances">1.2 Cluster, volume and instances</h2>
+<p><img src="/book-digest/documentdb-and-spring-data-mongodb/img/ddb-01-cluster.svg" alt="A DocumentDB cluster: one volume, one primary, replicas" loading="lazy" /></p>
+<table>
+<thead>
+<tr>
+<th>Part</th>
+<th>What it does</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><strong>Cluster volume</strong></td>
+<td>one per cluster; SSD storage replicated <strong>six ways across three AZs</strong>; grows automatically up to 256 TiB (engine 8.0 and later; 128 TiB before)</td>
+</tr>
+<tr>
+<td><strong>Primary instance</strong></td>
+<td>exactly one; the only instance that writes</td>
+</tr>
+<tr>
+<td><strong>Replica instances</strong></td>
+<td>up to 15; read only; failover targets</td>
+</tr>
+</tbody>
+</table>
+<ul>
+<li>Instances can be different classes and come and go independently: compute scales separately from storage.</li>
+<li>On a write, the primary writes durably to the volume and then sends replicas the <strong>state</strong> of the write, not the data. Replicas never process writes, so all their capacity goes to reads.</li>
+<li>Replica reads are <strong>eventually consistent</strong>, &quot;usually less than 100 milliseconds&quot; behind, and always in write order. Heavy writing can raise the lag (watch the <code>ReplicationLag</code> metric).</li>
+<li>Billing: you pay for storage used. From 4.0, dropping collections or indexes shrinks the allocation; in 3.6 the volume never shrinks (a &quot;high water mark&quot;).</li>
+</ul>
+<h2 id="1-3-endpoints">1.3 Endpoints</h2>
+<table>
+<thead>
+<tr>
+<th>Endpoint</th>
+<th>Connects to</th>
+<th>Use</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><strong>Cluster endpoint</strong></td>
+<td>the current primary; follows failover</td>
+<td><strong>the default</strong>, in replica set mode</td>
+</tr>
+<tr>
+<td><strong>Reader endpoint</strong></td>
+<td>load balances <strong>connections</strong> (not requests) across replicas</td>
+<td>rarely; uneven connections mean uneven load</td>
+</tr>
+<tr>
+<td><strong>Instance endpoint</strong></td>
+<td>one named instance</td>
+<td>special jobs, such as a temporary large replica for analytics; never production apps, because roles change on failover</td>
+</tr>
+</tbody>
+</table>
+<ul>
+<li><strong>Replica set mode</strong>:
+<ul>
+<li>add <code>replicaSet=rs0</code> (the name is fixed)</li>
+<li>The cluster then looks like a MongoDB replica set to the driver, instances added or removed appear automatically, and read preference, read concern and write concern become available.</li>
+</ul>
+</li>
+<li>AWS recommends the cluster endpoint in replica set mode with <code>secondaryPreferred</code> to spread reads, rather than the reader endpoint.</li>
+</ul>
+<h2 id="1-4-durability-isolation-and-consistency">1.4 Durability, isolation and consistency</h2>
+<ul>
+<li><strong>Writes</strong>:
+<ul>
+<li>acknowledged only once durably recorded on a majority of the six storage copies</li>
+<li>DocumentDB ignores any <code>w</code> value and is &quot;effectively <code>w: 3</code> and <code>j: true</code>&quot;; there is no faster, less durable option</li>
+<li><code>wtimeout</code> is ignored.</li>
+<li>Because durability lives in storage, a <strong>one-instance cluster is as durable as a three-instance one</strong>; more instances buy availability and read capacity, not durability.</li>
+<li>A single write is atomic within one document.</li>
+</ul>
+</li>
+<li><strong>Read isolation</strong>: a read sees only data durable before the query began; no dirty reads.</li>
+<li><strong>Read consistency</strong> depends on where the read goes:</li>
+</ul>
+<table>
+<thead>
+<tr>
+<th>Read preference</th>
+<th>Goes to</th>
+<th>Consistency</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>primary</code></td>
+<td>primary only; fails if it is down</td>
+<td>read-after-write</td>
+</tr>
+<tr>
+<td><code>primaryPreferred</code></td>
+<td>primary; a replica during failover</td>
+<td>read-after-write, except during failover</td>
+</tr>
+<tr>
+<td><code>secondary</code></td>
+<td>replicas only; fails if none</td>
+<td>eventual</td>
+</tr>
+<tr>
+<td><code>secondaryPreferred</code></td>
+<td>a replica if any is active</td>
+<td>eventual on a replica, read-after-write on the primary</td>
+</tr>
+<tr>
+<td><code>nearest</code></td>
+<td>lowest measured latency</td>
+<td>as above, by where it lands</td>
+</tr>
+</tbody>
+</table>
+<ul>
+<li>Read preference works only through the cluster endpoint in replica set mode; elsewhere the result is &quot;undefined&quot;. Tag sets are not supported.</li>
+</ul>
+<p><img src="/book-digest/documentdb-and-spring-data-mongodb/img/ddb-01-read-preference.svg" alt="Where a read goes under each read preference" loading="lazy" /></p>
+<div class="callout c-example"><div class="callout-title">Choosing a read preference (illustrative)</div><div class="callout-body">
+<p>A transfer service writes a payment and immediately shows the new balance. With <code>secondaryPreferred</code> the read may land on a replica 50 ms behind and show the old balance. Read that screen with <code>primary</code>, and send reporting queries to replicas.</p>
+</div></div>
+<h2 id="1-5-availability">1.5 Availability</h2>
+<ul>
+<li>If the primary fails, a replica is <strong>promoted</strong>, with &quot;a brief interruption&quot; in which reads and writes to the primary fail
+<ul>
+<li>With no replica, the primary is <strong>re-created</strong>, which is much slower.</li>
+</ul>
+</li>
+<li>Failover replicas should match the primary's instance class and sit in other AZs. You can set which replicas are preferred.</li>
+<li>AWS's operational guidelines (which its SLA requires):
+<ul>
+<li>at least two instances in two AZs; <strong>three instances in three AZs for production</strong>;</li>
+<li>monitor memory, CPU, connections and storage with CloudWatch alarms;</li>
+<li>set backup retention to match your recovery point objective, and <strong>test failover</strong> to learn how long it takes;</li>
+<li>retry <strong>transient</strong> errors with exponential backoff, keeping data consistency in mind;</li>
+<li>enable <strong>deletion protection</strong> and take a final snapshot before deleting.</li>
+</ul>
+</li>
+<li>Reliability features:
+<ul>
+<li>storage segments repair themselves from the other copies</li>
+<li>the page cache lives in a separate process and survives a database restart</li>
+<li>crash recovery runs in parallel so the database opens almost at once. Under memory pressure it <strong>throttles</strong> requests (metrics <code>LowMemThrottleQueueDepth</code> and related)</li>
+<li>sustained throttling means scale up.</li>
+</ul>
+</li>
+</ul>
+<h2 id="1-6-elastic-clusters">1.6 Elastic clusters</h2>
+<ul>
+<li>A second, sharded flavour for &quot;millions of reads/writes per second and petabytes of storage&quot;, with no instances to choose or upgrade.</li>
+<li>They use a <strong>MongoDB 5.0-compatible</strong> wire protocol and are <strong>not supported on engine 8.0</strong>, so features this digest describes for 8.0 (retryable writes, correlated <code>$lookup</code>) do not apply to them
+<ul>
+<li>IAM authentication is also documented for instance-based clusters only (chapter 4).</li>
+</ul>
+</li>
+</ul>
+<h2 id="summary-points">Summary points</h2>
+<ul>
+<li>Separate storage (six copies, three AZs) from compute (one primary, up to 15 replicas).</li>
+<li>Use the cluster endpoint with <code>replicaSet=rs0</code>; pick read preference per use case.</li>
+<li>Durability is fixed and high; availability comes from replicas in other AZs.</li>
+<li>Production: three instances in three AZs, tested failover, deletion protection.</li>
+</ul>
+<details class="callout c-note"><summary>Terms to carry forward</summary><div class="callout-body">
+<ul>
+<li><strong>Cluster volume</strong>: the shared, six-way replicated storage.</li>
+<li><strong>Primary / replica</strong>: the writer / read-only failover targets.</li>
+<li><strong>Cluster, reader, instance endpoint</strong>: primary with failover / replica connection balancer / one instance.</li>
+<li><strong>Replica set mode</strong>: connecting with <code>replicaSet=rs0</code> so drivers see a replica set.</li>
+<li><strong>Read preference</strong>: where the driver sends reads.</li>
+<li><strong>Replica lag</strong>: how far a replica trails the primary.</li>
+<li><strong>Elastic cluster</strong>: the sharded, instance-free flavour (MongoDB 5.0 API).</li>
+</ul>
+</div></details>
+<h2 id="q-a">Q&amp;A</h2>
+<h2 id="source">Source</h2>
+<ul>
+<li>AWS, <em>Amazon DocumentDB Developer Guide</em>, &quot;Amazon DocumentDB: how it works&quot; (versions, cluster, endpoints, storage, replication, reliability, read preference): <a href="https://docs.aws.amazon.com/documentdb/latest/developerguide/how-it-works.html" target="_blank" rel="noopener noreferrer">https://docs.aws.amazon.com/documentdb/latest/developerguide/how-it-works.html</a></li>
+<li>AWS, &quot;What is Amazon DocumentDB&quot;: <a href="https://docs.aws.amazon.com/documentdb/latest/developerguide/what-is.html" target="_blank" rel="noopener noreferrer">https://docs.aws.amazon.com/documentdb/latest/developerguide/what-is.html</a></li>
+<li>AWS, &quot;Best practices for Amazon DocumentDB&quot; (operational guidelines): <a href="https://docs.aws.amazon.com/documentdb/latest/developerguide/best_practices.html" target="_blank" rel="noopener noreferrer">https://docs.aws.amazon.com/documentdb/latest/developerguide/best_practices.html</a></li>
+<li>AWS, &quot;Using Amazon DocumentDB elastic clusters&quot;: <a href="https://docs.aws.amazon.com/documentdb/latest/developerguide/docdb-using-elastic-clusters.html" target="_blank" rel="noopener noreferrer">https://docs.aws.amazon.com/documentdb/latest/developerguide/docdb-using-elastic-clusters.html</a></li>
+<li>Read on 2026-12-29. Own-words summary; diagrams drawn here, not AWS figures.</li>
+</ul>
+<h2 id="related">Related</h2>
+<ul>
+<li><a href="/book-digest/documentdb-and-spring-data-mongodb/ddb-02-compatibility-gaps/">DocumentDB and Spring Data 2: Compatibility Gaps</a></li>
+<li><a href="/book-digest/designing-data-intensive-applications/">Designing Data Intensive Applications: contents</a></li>
+<li><a href="/book-digest/aws-security-pillar/">Aws Security Pillar: contents</a></li>
+</ul>
+<nav class="pager"><span></span><a href="/book-digest/documentdb-and-spring-data-mongodb/">Contents</a><a href="/book-digest/documentdb-and-spring-data-mongodb/ddb-02-compatibility-gaps/">DocumentDB and Spring Data 2: Compatibility Gaps &rarr;</a></nav></main>
+<style>
+main img{cursor:zoom-in}
+#zb{position:fixed;inset:0;background:rgba(0,0,0,.92);z-index:9999;display:none;touch-action:none;overflow:hidden}
+#zb img{position:absolute;left:0;top:0;transform-origin:0 0;max-width:none;background:#fff;border-radius:6px;user-select:none;-webkit-user-drag:none;cursor:grab}
+#zx{position:fixed;top:10px;right:12px;z-index:10000;display:none;font:600 15px system-ui;color:#fff;background:rgba(255,255,255,.18);border:0;border-radius:20px;padding:8px 14px}
+</style>
+<div id="zb"></div><button id="zx" aria-label="Close">Close</button>
+<script>
+(function(){
+var zb=document.getElementById('zb'),zx=document.getElementById('zx'),im=null,s=1,x=0,y=0,mn=1,P={},d0=0,s0=1,last=0,moved=false;
+function ap(){im.style.transform='translate('+x+'px,'+y+'px) scale('+s+')';}
+function fit(){var W=zb.clientWidth,H=zb.clientHeight,w=im.naturalWidth||W,h=im.naturalHeight||H;mn=Math.min(W/w,H/h,1);im.style.width=w+'px';im.style.height=h+'px';s=mn;x=(W-w*s)/2;y=(H-h*s)/2;ap();}
+function clamp(){var W=zb.clientWidth,H=zb.clientHeight,w=im.naturalWidth*s,h=im.naturalHeight*s;x=w<=W?(W-w)/2:Math.min(0,Math.max(W-w,x));y=h<=H?(H-h)/2:Math.min(0,Math.max(H-h,y));}
+function zoomAt(cx,cy,ns){ns=Math.max(mn,Math.min(ns,mn*8));x=cx-(cx-x)*ns/s;y=cy-(cy-y)*ns/s;s=ns;clamp();ap();}
+function open(src,alt){im=new Image();im.alt=alt||'';im.draggable=false;zb.innerHTML='';zb.appendChild(im);zb.style.display='block';zx.style.display='block';document.body.style.overflow='hidden';im.onload=fit;im.src=src;if(im.complete&&im.naturalWidth)fit();}
+function close(){zb.style.display='none';zx.style.display='none';zb.innerHTML='';document.body.style.overflow='';P={};}
+document.addEventListener('click',function(e){var t=e.target;if(t.tagName==='IMG'&&t.closest('main')&&zb.style.display!=='block'){e.preventDefault();open(t.currentSrc||t.src,t.alt);}});
+zx.addEventListener('click',close);
+document.addEventListener('keydown',function(e){if(e.key==='Escape')close();});
+zb.addEventListener('wheel',function(e){e.preventDefault();zoomAt(e.clientX,e.clientY,s*(e.deltaY<0?1.15:1/1.15));},{passive:false});
+zb.addEventListener('pointerdown',function(e){zb.setPointerCapture(e.pointerId);P[e.pointerId]={x:e.clientX,y:e.clientY};moved=false;var k=Object.keys(P);if(k.length===2){var a=P[k[0]],b=P[k[1]];d0=Math.hypot(a.x-b.x,a.y-b.y);s0=s;}});
+zb.addEventListener('pointermove',function(e){if(!P[e.pointerId])return;var k=Object.keys(P),o=P[e.pointerId];if(k.length===1){x+=e.clientX-o.x;y+=e.clientY-o.y;if(Math.abs(e.clientX-o.x)+Math.abs(e.clientY-o.y)>2)moved=true;P[e.pointerId]={x:e.clientX,y:e.clientY};clamp();ap();}else if(k.length===2){P[e.pointerId]={x:e.clientX,y:e.clientY};var a=P[k[0]],b=P[k[1]];moved=true;zoomAt((a.x+b.x)/2,(a.y+b.y)/2,s0*Math.hypot(a.x-b.x,a.y-b.y)/d0);}});
+function up(e){if(!P[e.pointerId])return;var wasOne=Object.keys(P).length===1;delete P[e.pointerId];if(wasOne&&!moved){var n=Date.now();if(n-last<300){zoomAt(e.clientX,e.clientY,s>mn*1.5?mn:mn*3);last=0;}else last=n;}}
+zb.addEventListener('pointerup',up);zb.addEventListener('pointercancel',function(e){delete P[e.pointerId];});
+})();
+</script>
+<script>
+(function(){var d=document.documentElement,b=document.getElementById('th');if(!b)return;
+var mq=window.matchMedia?matchMedia('(prefers-color-scheme: dark)'):null;
+function cur(){return d.getAttribute('data-theme')||(mq&&mq.matches?'dark':'light');}
+function lab(){b.textContent=cur()==='dark'?'Light':'Dark';}
+b.addEventListener('click',function(){var n=cur()==='dark'?'light':'dark';d.setAttribute('data-theme',n);try{localStorage.setItem('theme',n);}catch(e){}lab();});
+if(mq&&mq.addEventListener)mq.addEventListener('change',lab);lab();})();
+</script>
+<script>
+(function(){
+var h=document.documentElement;
+if(!/(^|\s)k(\s|$)/.test(h.className))return;
+try{
+var main=document.querySelector('main');if(!main)return;
+var G=32,W=0,PH=0,pg=0,np=1,fs=1.25,KEY='kpg:'+location.pathname,tm=null;
+function ls(k,v){try{if(v===undefined)return localStorage.getItem(k);localStorage.setItem(k,v);}catch(e){}return null;}
+var s0=parseFloat(ls('kfs'));if(s0>0.8&&s0<2.6)fs=s0;
+var kpn=main.querySelector('#kpn'),dP=kpn?kpn.getAttribute('data-prev'):'',dN=kpn?kpn.getAttribute('data-next'):'',lP=kpn?kpn.getAttribute('data-pl'):'',lN=kpn?kpn.getAttribute('data-nl'):'';
+var kp=document.createElement('div');kp.id='kp';
+while(main.firstChild)kp.appendChild(main.firstChild);
+main.appendChild(kp);
+var f=document.createElement('div');f.id='kf';
+// One bar at the top, so the whole screen below it is for reading: the site's own links (Index, Contents) first, then the page controls
+var nav='',tl=document.querySelectorAll('.top a.btn');
+for(var t=0;t<tl.length;t++){if(tl[t].id==='kt'||tl[t].getAttribute('aria-label'))continue;nav+='<a href="'+tl[t].getAttribute('href')+'">'+(tl[t].textContent||'').replace(/^\s*\u2630\s*/,'')+'</a>';}
+f.innerHTML=nav+'<button id="kfm" type="button">A&minus;</button><button id="kfp" type="button">A+</button><button id="kpv" type="button">&lsaquo; Back</button><span id="kn">1 / 1</span><button id="knx" type="button">Next &rsaquo;</button><a href="?kindle=0">Exit</a>';
+main.parentNode.insertBefore(f,main);
+h.className+=' kp';
+var kn=document.getElementById('kn'),bp=document.getElementById('kpv'),bn=document.getElementById('knx');
+function lay(keep){
+  var fr=np>1?pg/(np-1):0;
+  document.body.style.height=window.innerHeight+'px';
+  document.body.style.fontSize=fs+'em';
+  var cs=getComputedStyle(main);
+  W=Math.floor(main.clientWidth-parseFloat(cs.paddingLeft)-parseFloat(cs.paddingRight));
+  PH=Math.floor(main.clientHeight-parseFloat(cs.paddingTop)-parseFloat(cs.paddingBottom));
+  if(W<100||PH<100)return;
+  kp.style.width=W+'px';kp.style.height=PH+'px';
+  kp.style.webkitColumnWidth=W+'px';kp.style.columnWidth=W+'px';
+  kp.style.webkitColumnGap=G+'px';kp.style.columnGap=G+'px';
+  var im=kp.getElementsByTagName('img');
+  for(var i=0;i<im.length;i++)im[i].style.maxHeight=(PH-12)+'px';
+  var r0=kp.getBoundingClientRect().left,le=kp.lastElementChild,rt=le?le.getBoundingClientRect().right-r0:0;
+  var w=Math.max(kp.scrollWidth,rt);
+  np=Math.max(1,Math.ceil((w+G-4)/(W+G)));
+  pg=keep===false?pg:Math.round(fr*(np-1));
+  pg=Math.max(0,Math.min(np-1,pg));
+}
+function show(){
+  var tx='translateX('+(-pg*(W+G))+'px)';
+  kp.style.webkitTransform=tx;kp.style.transform=tx;
+  kn.textContent=(pg+1)+' / '+np;
+  bp.disabled=pg<=0&&!dP;bn.disabled=pg>=np-1&&!dN;
+  bp.innerHTML=(pg<=0&&dP)?'&lsaquo; Previous '+lP:'&lsaquo; Back';
+  bn.innerHTML=(pg>=np-1&&dN)?'Next '+lN+' &rsaquo;':'Next &rsaquo;';
+  main.scrollLeft=0;main.scrollTop=0;window.scrollTo(0,0);
+  ls(KEY,np>1?String(pg/(np-1)):'0');
+}
+function go(n){pg=Math.max(0,Math.min(np-1,n));show();}
+// At the last page Next goes on to the next chapter (or the next book); at the first page Back goes to the end of the previous one
+function leave(href,toEnd){try{var u=document.createElement('a');u.href=href;ls('kpg:'+u.pathname,toEnd?'1':'0');}catch(e){}location.href=href;}
+function nextP(){if(pg<np-1)go(pg+1);else if(dN)leave(dN,false);}
+function prevP(){if(pg>0)go(pg-1);else if(dP)leave(dP,true);}
+function sched(){clearTimeout(tm);tm=setTimeout(function(){lay(true);show();},60);}
+function toId(id){
+  var el=id&&document.getElementById(id);if(!el)return false;
+  var d=el.getBoundingClientRect().left-kp.getBoundingClientRect().left;
+  go(Math.floor((d+2)/(W+G)));return true;
+}
+function closest(n,sel){
+  var m=Element.prototype.matches||Element.prototype.webkitMatchesSelector||Element.prototype.msMatchesSelector;
+  while(n&&n.nodeType===1){if(m.call(n,sel))return n;n=n.parentNode;}
+  return null;
+}
+lay(false);
+var hid=location.hash?decodeURIComponent(location.hash.slice(1)):'';
+if(!(hid&&toId(hid))){
+  var sv=parseFloat(ls(KEY));
+  if(sv>=0&&sv<=1)pg=Math.round(sv*(np-1));
+  show();
+}
+document.addEventListener('click',function(e){
+  var n=e.target,a=closest(n,'a[href^="#"]');
+  if(a&&closest(a,'#kp')){e.preventDefault();toId(decodeURIComponent(a.getAttribute('href').slice(1)));return;}
+  if(closest(n,'a,button,summary,input,#kf,#zb,#zx,.top')||n.tagName==='IMG')return;
+  if(e.clientX/window.innerWidth<0.3)prevP();else nextP();
+});
+bp.addEventListener('click',prevP);
+bn.addEventListener('click',nextP);
+document.getElementById('kfm').addEventListener('click',function(){fs=Math.max(0.9,Math.round((fs-0.1)*10)/10);ls('kfs',String(fs));lay(true);show();});
+document.getElementById('kfp').addEventListener('click',function(){fs=Math.min(2.4,Math.round((fs+0.1)*10)/10);ls('kfs',String(fs));lay(true);show();});
+document.addEventListener('keydown',function(e){
+  var k=e.key;
+  if(k==='ArrowRight'||k==='PageDown'||k===' ')nextP();
+  else if(k==='ArrowLeft'||k==='PageUp')prevP();
+});
+main.addEventListener('scroll',function(){main.scrollLeft=0;main.scrollTop=0;});
+window.addEventListener('resize',sched);window.addEventListener('orientationchange',sched);window.addEventListener('load',sched);
+document.addEventListener('toggle',sched,true);
+kp.addEventListener('load',function(e){if(e.target&&e.target.tagName==='IMG')sched();},true);
+}catch(err){h.className=h.className.replace(/(^|\s)kp(\s|$)/,' ');}
+})();
+</script></body></html>

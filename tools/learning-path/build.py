@@ -307,7 +307,8 @@ ROUTINE = '''## Every session
 HEAD = '''<!doctype html>
 <html lang="en-GB"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<meta name="robots" content="noindex,nofollow">
+<meta name="robots" content="noindex">
+<link rel="alternate" type="text/plain" title="Plain text for AI tools" href="plan.txt">
 <title>{title}</title>
 <link rel="icon" href="/favicon.svg" type="image/svg+xml">
 <link rel="stylesheet" href="/learning-path/style.css">
@@ -320,7 +321,7 @@ FOOT = '''
 </main><script src="/learning-path/page.js"></script></body></html>
 '''
 def share(p, what):
-    return f'''<div class="share"><strong>{what}</strong><p class="pt">{html.escape(p)}</p><button class="btn cp" type="button" data-p="{html.escape(p)}">Copy prompt</button></div>\n'''
+    return f'''<div class="share"><strong>{what}</strong><p class="pt">{html.escape(p)}</p><button class="btn cp" type="button" data-p="{html.escape(p)}">Copy prompt</button> <a class="txt" href="plan.txt">Plain text for AI tools</a></div>\n'''
 
 def write(slug, title, body, text, nav=''):
     d = OUT / slug if slug else OUT

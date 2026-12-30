@@ -1,0 +1,743 @@
+<!doctype html>
+<html lang="en-GB"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex,nofollow,noarchive,nosnippet">
+<meta name="referrer" content="no-referrer">
+<title>Software Engineering at Google 13: Test Doubles</title>
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/book-digest/style.css">
+<script>
+(function(){var d=document.documentElement,q=location.search,m=null;
+try{var th=localStorage.getItem('theme');if(th=='dark'||th=='light')d.setAttribute('data-theme',th);}catch(e){}
+try{if(/[?&]kindle=1/.test(q)){localStorage.setItem('kmode','1');document.cookie='kmode=1;path=/book-digest;max-age=31536000';}
+else if(/[?&]kindle=0/.test(q)){localStorage.setItem('kmode','0');document.cookie='kmode=0;path=/book-digest;max-age=31536000';}}catch(e){}
+try{m=localStorage.getItem('kmode');}catch(e){}
+if(m===null){var c=document.cookie.match(/(?:^|; )kmode=(\d)/);if(c)m=c[1];}
+if(/[?&]kindle=1/.test(q))m='1';else if(/[?&]kindle=0/.test(q))m='0';
+if(m==='1'||(m!=='0'&&/Kindle|Silk|KF[A-Z]{2,}|Kobo/i.test(navigator.userAgent))){d.className+=' k';d.setAttribute('data-theme','light');}})();
+</script></head><body>
+<div class="top"><a class="btn" href="/book-digest/">&#9776; Index</a><a class="btn" href="/book-digest/software-engineering-at-google/">Contents</a><span class="ttl">Software Engineering At Google</span><span class="sp"></span><a class="btn" href="/book-digest/software-engineering-at-google/seag-12-unit-testing/" aria-label="Previous">&lsaquo; Prev</a><a class="btn" href="/book-digest/software-engineering-at-google/seag-14-larger-testing/" aria-label="Next">Next &rsaquo;</a><button class="btn" id="th" type="button" title="Switch between light and dark theme">Dark</button><a class="btn" id="kt" href="?kindle=1" title="Page-turning view for e-readers">Kindle</a></div>
+<main>
+<div id="kpn" hidden data-prev="/book-digest/software-engineering-at-google/seag-12-unit-testing/" data-pl="chapter" data-next="/book-digest/software-engineering-at-google/seag-14-larger-testing/" data-nl="chapter"></div><h1 id="software-engineering-at-google-13-test-doubles">Software Engineering at Google 13: Test Doubles</h1>
+<p>Source: Andrew Trenk and Dillon Bly (authors), Tom Manshreck (editor), <em>Software Engineering at Google</em> (O'Reilly, 2020), chapter 13. Previous: <a href="/book-digest/software-engineering-at-google/seag-12-unit-testing/">Software Engineering at Google 12: Unit Testing</a>. Next: <a href="/book-digest/software-engineering-at-google/seag-14-larger-testing/">Software Engineering at Google 14: Larger Testing</a>.</p>
+<div class="callout c-abstract"><div class="callout-title">Takeaways</div><div class="callout-body">
+<ul>
+<li>A <strong>test double</strong> stands in for a real implementation, as a stunt double stands in for an actor; it lets slow or remote dependencies fit inside small tests.</li>
+<li>Order of preference: <strong>real implementation</strong> (if fast, deterministic, simple to build), then a <strong>fake</strong>, then <strong>stubbing</strong>, then <strong>interaction testing</strong>.</li>
+<li>Google learned the hard way that overusing <strong>mocking frameworks</strong> gives tests that are easy to write, costly to maintain and rarely find bugs.</li>
+<li>Fakes should be written and <strong>tested</strong> (contract tests) by the API's owners, with fidelity to the API contract from the test's point of view.</li>
+<li>Stub only what the assertions need; verify interactions only for <strong>state-changing</strong> calls, and don't overspecify.</li>
+</ul>
+</div></div>
+<h2 id="13-1-why-test-doubles">13.1 Why test doubles</h2>
+<ul>
+<li>Testing a function that calls an external server and stores the result in a database is doable a few times
+<ul>
+<li>across thousands of tests it takes hours and flakes (network failures, tests overwriting each other's data).</li>
+</ul>
+</li>
+<li>A double can be a simpler implementation (an in-memory database), trigger a rare error, or confirm a heavyweight function is called without running it.</li>
+<li>The chapter avoids the word <strong>mocking</strong>, which also names more specific techniques.</li>
+</ul>
+<h3 id="the-impact-of-test-doubles">The impact of test doubles</h3>
+<table>
+<thead>
+<tr>
+<th>Concern</th>
+<th>What it means</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Testability</td>
+<td>code must let tests swap real implementations for doubles; retrofitting this can need major refactoring</td>
+</tr>
+<tr>
+<td>Applicability</td>
+<td>misused doubles make tests brittle, complex and less effective; often a real implementation is better</td>
+</tr>
+<tr>
+<td>Fidelity</td>
+<td>how closely the double behaves like the real thing; a database double that always returns empty results is useless, but perfect fidelity is rarely feasible, so add larger tests</td>
+</tr>
+</tbody>
+</table>
+<h3 id="test-doubles-at-google">Test doubles at Google</h3>
+<ul>
+<li>Mocking frameworks first looked like &quot;a hammer fit for every nail&quot;
+<ul>
+<li>Years and countless tests later, those tests needed constant maintenance and rarely found bugs</li>
+<li>The pendulum is swinging towards more realistic tests.</li>
+</ul>
+</li>
+<li>Practice still varies by team: inconsistent knowledge, inertia in old code, short-term convenience.</li>
+</ul>
+<h2 id="13-2-basic-concepts">13.2 Basic concepts</h2>
+<h3 id="an-example-test-double">An example test double</h3>
+<ul>
+<li>Example 13-1, a payment processor:</li>
+</ul>
+<pre class="hl"><code><span class="kd">class</span> <span class="nc">PaymentProcessor</span><span class="w"> </span><span class="p">{</span>
+<span class="w">  </span><span class="kd">private</span><span class="w"> </span><span class="n">CreditCardService</span><span class="w"> </span><span class="n">creditCardService</span><span class="p">;</span>
+<span class="w">  </span><span class="p">...</span>
+<span class="w">  </span><span class="kt">boolean</span><span class="w"> </span><span class="nf">makePayment</span><span class="p">(</span><span class="n">CreditCard</span><span class="w"> </span><span class="n">creditCard</span><span class="p">,</span><span class="w"> </span><span class="n">Money</span><span class="w"> </span><span class="n">amount</span><span class="p">)</span><span class="w"> </span><span class="p">{</span>
+<span class="w">    </span><span class="k">if</span><span class="w"> </span><span class="p">(</span><span class="n">creditCard</span><span class="p">.</span><span class="na">isExpired</span><span class="p">())</span><span class="w"> </span><span class="p">{</span>
+<span class="w">      </span><span class="k">return</span><span class="w"> </span><span class="kc">false</span><span class="p">;</span>
+<span class="w">    </span><span class="p">}</span>
+<span class="w">    </span><span class="kt">boolean</span><span class="w"> </span><span class="n">success</span><span class="w"> </span><span class="o">=</span>
+<span class="w">        </span><span class="n">creditCardService</span><span class="p">.</span><span class="na">chargeCreditCard</span><span class="p">(</span><span class="n">creditCard</span><span class="p">,</span><span class="w"> </span><span class="n">amount</span><span class="p">);</span>
+<span class="w">    </span><span class="k">return</span><span class="w"> </span><span class="n">success</span><span class="p">;</span>
+<span class="w">  </span><span class="p">}</span>
+<span class="p">}</span>
+</code></pre>
+<ul>
+<li>A real credit card service in tests is infeasible (imagine the transaction fees). Example 13-2, a trivial double:</li>
+</ul>
+<pre class="hl"><code><span class="kd">class</span> <span class="nc">TestDoubleCreditCardService</span><span class="w"> </span><span class="kd">implements</span><span class="w"> </span><span class="n">CreditCardService</span><span class="w"> </span><span class="p">{</span>
+<span class="w">  </span><span class="nd">@Override</span>
+<span class="w">  </span><span class="kd">public</span><span class="w"> </span><span class="kt">boolean</span><span class="w"> </span><span class="nf">chargeCreditCard</span><span class="p">(</span><span class="n">CreditCard</span><span class="w"> </span><span class="n">creditCard</span><span class="p">,</span><span class="w"> </span><span class="n">Money</span><span class="w"> </span><span class="n">amount</span><span class="p">)</span><span class="w"> </span><span class="p">{</span>
+<span class="w">    </span><span class="k">return</span><span class="w"> </span><span class="kc">true</span><span class="p">;</span>
+<span class="w">  </span><span class="p">}</span>
+<span class="p">}</span>
+</code></pre>
+<ul>
+<li>Example 13-3 still tests the expired-card path, which never touches the service:</li>
+</ul>
+<pre class="hl"><code><span class="nd">@Test</span>
+<span class="kd">public</span><span class="w"> </span><span class="kt">void</span><span class="w"> </span><span class="nf">cardIsExpired_returnFalse</span><span class="p">()</span><span class="w"> </span><span class="p">{</span>
+<span class="w">  </span><span class="kt">boolean</span><span class="w"> </span><span class="n">success</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">paymentProcessor</span><span class="p">.</span><span class="na">makePayment</span><span class="p">(</span><span class="n">EXPIRED_CARD</span><span class="p">,</span><span class="w"> </span><span class="n">AMOUNT</span><span class="p">);</span>
+<span class="w">  </span><span class="n">assertThat</span><span class="p">(</span><span class="n">success</span><span class="p">).</span><span class="na">isFalse</span><span class="p">();</span>
+<span class="p">}</span>
+</code></pre>
+<h3 id="seams">Seams</h3>
+<ul>
+<li>Code is <strong>testable</strong> if unit tests can be written for it. A <strong>seam</strong> lets a test use different dependencies from production.</li>
+<li><strong>Dependency injection</strong> creates seams: dependencies are passed in, not constructed inside. Example 13-4:</li>
+</ul>
+<pre class="hl"><code><span class="kd">class</span> <span class="nc">PaymentProcessor</span><span class="w"> </span><span class="p">{</span>
+<span class="w">  </span><span class="kd">private</span><span class="w"> </span><span class="n">CreditCardService</span><span class="w"> </span><span class="n">creditCardService</span><span class="p">;</span>
+
+<span class="w">  </span><span class="n">PaymentProcessor</span><span class="p">(</span><span class="n">CreditCardService</span><span class="w"> </span><span class="n">creditCardService</span><span class="p">)</span><span class="w"> </span><span class="p">{</span>
+<span class="w">    </span><span class="k">this</span><span class="p">.</span><span class="na">creditCardService</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">creditCardService</span><span class="p">;</span>
+<span class="w">  </span><span class="p">}</span>
+<span class="w">  </span><span class="p">...</span>
+<span class="p">}</span>
+</code></pre>
+<ul>
+<li>Example 13-5, the test passes a double:</li>
+</ul>
+<pre class="hl"><code><span class="n">PaymentProcessor</span><span class="w"> </span><span class="n">paymentProcessor</span><span class="w"> </span><span class="o">=</span>
+<span class="w">    </span><span class="k">new</span><span class="w"> </span><span class="n">PaymentProcessor</span><span class="p">(</span><span class="k">new</span><span class="w"> </span><span class="n">TestDoubleCreditCardService</span><span class="p">());</span>
+</code></pre>
+<ul>
+<li><strong>Guice</strong> and <strong>Dagger</strong> automate dependency injection for Java at Google.</li>
+<li>In Python or JavaScript you can replace individual functions at runtime, so DI matters less: keep real dependencies and override only unsuitable methods.</li>
+<li>Testability is an upfront investment; the later it comes, the harder.</li>
+</ul>
+<h3 id="mocking-frameworks">Mocking frameworks</h3>
+<ul>
+<li>A <strong>mocking framework</strong> creates doubles inline; a <strong>mock</strong> is a double whose behaviour is specified in the test, saving a class per double. Example 13-6 (Mockito):</li>
+</ul>
+<pre class="hl"><code><span class="kd">class</span> <span class="nc">PaymentProcessorTest</span><span class="w"> </span><span class="p">{</span>
+<span class="w">  </span><span class="p">...</span>
+<span class="w">  </span><span class="n">PaymentProcessor</span><span class="w"> </span><span class="n">paymentProcessor</span><span class="p">;</span>
+
+<span class="w">  </span><span class="c1">// Create a test double of CreditCardService with just one line of code.</span>
+<span class="w">  </span><span class="nd">@Mock</span><span class="w"> </span><span class="n">CreditCardService</span><span class="w"> </span><span class="n">mockCreditCardService</span><span class="p">;</span>
+
+<span class="w">  </span><span class="nd">@Before</span>
+<span class="w">  </span><span class="kd">public</span><span class="w"> </span><span class="kt">void</span><span class="w"> </span><span class="nf">setUp</span><span class="p">()</span><span class="w"> </span><span class="p">{</span>
+<span class="w">    </span><span class="c1">// Pass in the test double to the system under test.</span>
+<span class="w">    </span><span class="n">paymentProcessor</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="k">new</span><span class="w"> </span><span class="n">PaymentProcessor</span><span class="p">(</span><span class="n">mockCreditCardService</span><span class="p">);</span>
+<span class="w">  </span><span class="p">}</span>
+
+<span class="w">  </span><span class="nd">@Test</span>
+<span class="w">  </span><span class="kd">public</span><span class="w"> </span><span class="kt">void</span><span class="w"> </span><span class="nf">chargeCreditCardFails_returnFalse</span><span class="p">()</span><span class="w"> </span><span class="p">{</span>
+<span class="w">    </span><span class="c1">// Give some behavior to the test double: it will return false</span>
+<span class="w">    </span><span class="c1">// anytime the chargeCreditCard() method is called. The usage of</span>
+<span class="w">    </span><span class="c1">// "any()" for the method's arguments tells the test double to</span>
+<span class="w">    </span><span class="c1">// return false regardless of which arguments are passed.</span>
+<span class="w">    </span><span class="n">when</span><span class="p">(</span><span class="n">mockCreditCardService</span><span class="p">.</span><span class="na">chargeCreditCard</span><span class="p">(</span><span class="n">any</span><span class="p">(),</span><span class="w"> </span><span class="n">any</span><span class="p">()))</span>
+<span class="w">        </span><span class="p">.</span><span class="na">thenReturn</span><span class="p">(</span><span class="kc">false</span><span class="p">);</span>
+<span class="w">    </span><span class="kt">boolean</span><span class="w"> </span><span class="n">success</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">paymentProcessor</span><span class="p">.</span><span class="na">makePayment</span><span class="p">(</span><span class="n">CREDIT_CARD</span><span class="p">,</span><span class="w"> </span><span class="n">AMOUNT</span><span class="p">);</span>
+<span class="w">    </span><span class="n">assertThat</span><span class="p">(</span><span class="n">success</span><span class="p">).</span><span class="na">isFalse</span><span class="p">();</span>
+<span class="w">  </span><span class="p">}</span>
+<span class="p">}</span>
+</code></pre>
+<ul>
+<li>Google uses <strong>Mockito</strong> (Java), <strong>googlemock</strong> in Googletest (C++), <strong>unittest.mock</strong> (Python). Overuse makes codebases harder to maintain.</li>
+</ul>
+<h2 id="13-3-techniques-for-using-test-doubles">13.3 Techniques for using test doubles</h2>
+<table>
+<thead>
+<tr>
+<th>Technique</th>
+<th>What it does</th>
+<th>Example</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Faking</td>
+<td>a lightweight working implementation, unfit for production</td>
+<td>an in-memory database</td>
+</tr>
+<tr>
+<td>Stubbing</td>
+<td>hardcodes return values for a function with no behaviour of its own</td>
+<td><code>when(...).thenReturn(...)</code></td>
+</tr>
+<tr>
+<td>Interaction testing</td>
+<td>checks how a function was called (at all, how often, with which arguments) without running it</td>
+<td><code>verify(...)</code></td>
+</tr>
+</tbody>
+</table>
+<ul>
+<li>Example 13-7, a fake:</li>
+</ul>
+<pre class="hl"><code><span class="c1">// Creating the fake is fast and easy.</span>
+<span class="n">AuthorizationService</span><span class="w"> </span><span class="n">fakeAuthorizationService</span><span class="w"> </span><span class="o">=</span>
+<span class="w">    </span><span class="k">new</span><span class="w"> </span><span class="n">FakeAuthorizationService</span><span class="p">();</span>
+<span class="n">AccessManager</span><span class="w"> </span><span class="n">accessManager</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="k">new</span><span class="w"> </span><span class="n">AccessManager</span><span class="p">(</span><span class="n">fakeAuthorizationService</span><span class="p">);</span>
+
+<span class="c1">// Unknown user IDs shouldn't have access.</span>
+<span class="n">assertFalse</span><span class="p">(</span><span class="n">accessManager</span><span class="p">.</span><span class="na">userHasAccess</span><span class="p">(</span><span class="n">USER_ID</span><span class="p">));</span>
+
+<span class="c1">// The user ID should have access after it is added to</span>
+<span class="c1">// the authorization service.</span>
+<span class="n">fakeAuthorizationService</span><span class="p">.</span><span class="na">addAuthorizedUser</span><span class="p">(</span><span class="k">new</span><span class="w"> </span><span class="n">User</span><span class="p">(</span><span class="n">USER_ID</span><span class="p">));</span>
+<span class="n">assertThat</span><span class="p">(</span><span class="n">accessManager</span><span class="p">.</span><span class="na">userHasAccess</span><span class="p">(</span><span class="n">USER_ID</span><span class="p">)).</span><span class="na">isTrue</span><span class="p">();</span>
+</code></pre>
+<ul>
+<li>Example 13-8, stubbing:</li>
+</ul>
+<pre class="hl"><code><span class="c1">// Pass in a test double that was created by a mocking framework.</span>
+<span class="n">AccessManager</span><span class="w"> </span><span class="n">accessManager</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="k">new</span><span class="w"> </span><span class="n">AccessManager</span><span class="p">(</span><span class="n">mockAuthorizationService</span><span class="p">);</span>
+
+<span class="c1">// The user ID shouldn't have access if null is returned.</span>
+<span class="n">when</span><span class="p">(</span><span class="n">mockAuthorizationService</span><span class="p">.</span><span class="na">lookupUser</span><span class="p">(</span><span class="n">USER_ID</span><span class="p">)).</span><span class="na">thenReturn</span><span class="p">(</span><span class="kc">null</span><span class="p">);</span>
+<span class="n">assertThat</span><span class="p">(</span><span class="n">accessManager</span><span class="p">.</span><span class="na">userHasAccess</span><span class="p">(</span><span class="n">USER_ID</span><span class="p">)).</span><span class="na">isFalse</span><span class="p">();</span>
+
+<span class="c1">// The user ID should have access if a non-null value is returned.</span>
+<span class="n">when</span><span class="p">(</span><span class="n">mockAuthorizationService</span><span class="p">.</span><span class="na">lookupUser</span><span class="p">(</span><span class="n">USER_ID</span><span class="p">)).</span><span class="na">thenReturn</span><span class="p">(</span><span class="n">USER</span><span class="p">);</span>
+<span class="n">assertThat</span><span class="p">(</span><span class="n">accessManager</span><span class="p">.</span><span class="na">userHasAccess</span><span class="p">(</span><span class="n">USER_ID</span><span class="p">)).</span><span class="na">isTrue</span><span class="p">();</span>
+</code></pre>
+<ul>
+<li>Example 13-9, interaction testing:</li>
+</ul>
+<pre class="hl"><code><span class="c1">// Pass in a test double that was created by a mocking framework.</span>
+<span class="n">AccessManager</span><span class="w"> </span><span class="n">accessManager</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="k">new</span><span class="w"> </span><span class="n">AccessManager</span><span class="p">(</span><span class="n">mockAuthorizationService</span><span class="p">);</span>
+<span class="n">accessManager</span><span class="p">.</span><span class="na">userHasAccess</span><span class="p">(</span><span class="n">USER_ID</span><span class="p">);</span>
+
+<span class="c1">// The test will fail if accessManager.userHasAccess(USER_ID) didn't call</span>
+<span class="c1">// mockAuthorizationService.lookupUser(USER_ID).</span>
+<span class="n">verify</span><span class="p">(</span><span class="n">mockAuthorizationService</span><span class="p">).</span><span class="na">lookupUser</span><span class="p">(</span><span class="n">USER_ID</span><span class="p">);</span>
+</code></pre>
+<ul>
+<li>Interaction testing is sometimes called &quot;mocking&quot;; the chapter avoids that, since mocking frameworks do stubbing too.</li>
+</ul>
+<p><img src="/book-digest/software-engineering-at-google/img/seag-13-ladder.svg" alt="Preference order for dependencies in tests" loading="lazy" /></p>
+<h2 id="13-4-real-implementations">13.4 Real implementations</h2>
+<ul>
+<li>First choice: the <strong>real implementation</strong> used in production, for higher fidelity. Overused mocks polluted tests with repetitive code that drifted from reality and blocked refactoring.</li>
+<li><strong>Classical testing</strong>
+<ul>
+<li>prefers real implementations</li>
+<li><strong>mockist testing</strong> prefers mocking frameworks (practised by, among others, the creators of the first mocking frameworks; see Freeman et al., &quot;Mock Roles, not Objects&quot;, 2004). Google found mockist testing hard to scale: it needs strict design guidelines, and most Google code suits the classical style.</li>
+</ul>
+</li>
+</ul>
+<h3 id="prefer-realism-over-isolation">Prefer realism over isolation</h3>
+<ul>
+<li>Realistic tests give more confidence; heavy doubles push engineers to integration tests or manual checks, or let bugs slip if they skip them.</li>
+<li>Replacing every dependency arbitrarily isolates the code that happens to sit in one class. Good tests follow the API, not how the implementation is split.</li>
+<li>A bug in a real dependency failing your test is <strong>good</strong>: your code wouldn't work in production. Cascades are traced quickly with CI.</li>
+</ul>
+<h3 id="case-study-donotmock">Case study: @DoNotMock</h3>
+<ul>
+<li>Google created <code>@DoNotMock</code> (in Error Prone) so API owners can say &quot;this type should not be mocked because better alternatives exist&quot;
+<ul>
+<li>Mocking it produces an error pointing to a real implementation or fake</li>
+<li>Example 13-10:</li>
+</ul>
+</li>
+</ul>
+<pre class="hl"><code><span class="nd">@DoNotMock</span><span class="p">(</span><span class="s">"Use SimpleQuery.create() instead of mocking."</span><span class="p">)</span>
+<span class="kd">public</span><span class="w"> </span><span class="kd">abstract</span><span class="w"> </span><span class="kd">class</span> <span class="nc">Query</span><span class="w"> </span><span class="p">{</span>
+<span class="w">  </span><span class="kd">public</span><span class="w"> </span><span class="kd">abstract</span><span class="w"> </span><span class="n">String</span><span class="w"> </span><span class="nf">getQueryValue</span><span class="p">();</span>
+<span class="p">}</span>
+</code></pre>
+<ul>
+<li>Used mostly for simple value objects and APIs with good fakes.</li>
+<li>Why owners care:
+<ul>
+<li>each mock duplicates API behaviour</li>
+<li>A type mocked tens of thousands of times, often violating its contract (returning <code>null</code> where it never can), blocks changes until thousands of flawed tests are fixed.</li>
+</ul>
+</li>
+</ul>
+<h3 id="when-to-use-a-real-implementation">When to use a real implementation</h3>
+<ul>
+<li>Prefer it if <strong>fast, deterministic and simple to build</strong>; always for <strong>value objects</strong> (money, a date, an address, a list or map).</li>
+<li><strong>Execution time</strong>:
+<ul>
+<li>1 ms per test is fine</li>
+<li>1 second is fine for 5 tests, not 500. In borderline cases, use the real one until it's too slow. Google parallelises tests across servers (more CPU, less developer time)</li>
+<li>real dependencies also lengthen builds, which Bazel's caching mitigates.</li>
+</ul>
+</li>
+<li><strong>Determinism</strong>: a deterministic test always passes or always fails for a given version. Occasional flakiness may be tolerable; frequent flakiness justifies a double. Sources:
+<ul>
+<li>multithreading where output depends on thread order;</li>
+<li><strong>non-hermetic</strong> code depending on external services (an overloaded HTTP server; use a double or a hermetic server instance, chapter 14);</li>
+<li>the system clock (use a double with a fixed time).</li>
+</ul>
+</li>
+<li><strong>Dependency construction</strong>: a real object needs its whole dependency tree:</li>
+</ul>
+<pre class="hl"><code><span class="n">Foo</span><span class="w"> </span><span class="n">foo</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="k">new</span><span class="w"> </span><span class="n">Foo</span><span class="p">(</span><span class="k">new</span><span class="w"> </span><span class="n">A</span><span class="p">(</span><span class="k">new</span><span class="w"> </span><span class="n">B</span><span class="p">(</span><span class="k">new</span><span class="w"> </span><span class="n">C</span><span class="p">()),</span><span class="w"> </span><span class="k">new</span><span class="w"> </span><span class="n">D</span><span class="p">()),</span><span class="w"> </span><span class="k">new</span><span class="w"> </span><span class="n">E</span><span class="p">(),</span><span class="w"> </span><span class="p">...,</span><span class="w"> </span><span class="k">new</span><span class="w"> </span><span class="n">Z</span><span class="p">());</span>
+</code></pre>
+<ul>
+<li>A Mockito double is one line:</li>
+</ul>
+<pre class="hl"><code><span class="nd">@Mock</span><span class="w"> </span><span class="n">Foo</span><span class="w"> </span><span class="n">mockFoo</span><span class="p">;</span>
+</code></pre>
+<ul>
+<li>Better: reuse production construction code (a factory or automated DI), made flexible enough to accept doubles.</li>
+</ul>
+<p><img src="/book-digest/software-engineering-at-google/img/seag-13-decide.svg" alt="Real implementation or double?" loading="lazy" /></p>
+<h2 id="13-5-faking">13.5 Faking</h2>
+<ul>
+<li>If the real implementation isn't feasible, a <strong>fake</strong> is usually best: the system under test shouldn't be able to tell the difference. Example 13-11:</li>
+</ul>
+<pre class="hl"><code><span class="c1">// This fake implements the FileSystem interface. This interface is also</span>
+<span class="c1">// used by the real implementation.</span>
+<span class="kd">public</span><span class="w"> </span><span class="kd">class</span> <span class="nc">FakeFileSystem</span><span class="w"> </span><span class="kd">implements</span><span class="w"> </span><span class="n">FileSystem</span><span class="w"> </span><span class="p">{</span>
+<span class="w">  </span><span class="c1">// Stores a map of file name to file contents. The files are stored in</span>
+<span class="w">  </span><span class="c1">// memory instead of on disk since tests shouldn't need to do disk I/O.</span>
+<span class="w">  </span><span class="kd">private</span><span class="w"> </span><span class="n">Map</span><span class="o">&lt;</span><span class="n">String</span><span class="p">,</span><span class="w"> </span><span class="n">String</span><span class="o">&gt;</span><span class="w"> </span><span class="n">files</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="k">new</span><span class="w"> </span><span class="n">HashMap</span><span class="o">&lt;&gt;</span><span class="p">();</span>
+
+<span class="w">  </span><span class="nd">@Override</span>
+<span class="w">  </span><span class="kd">public</span><span class="w"> </span><span class="kt">void</span><span class="w"> </span><span class="nf">writeFile</span><span class="p">(</span><span class="n">String</span><span class="w"> </span><span class="n">fileName</span><span class="p">,</span><span class="w"> </span><span class="n">String</span><span class="w"> </span><span class="n">contents</span><span class="p">)</span><span class="w"> </span><span class="p">{</span>
+<span class="w">    </span><span class="c1">// Add the file name and contents to the map.</span>
+<span class="w">    </span><span class="n">files</span><span class="p">.</span><span class="na">add</span><span class="p">(</span><span class="n">fileName</span><span class="p">,</span><span class="w"> </span><span class="n">contents</span><span class="p">);</span>
+<span class="w">  </span><span class="p">}</span>
+
+<span class="w">  </span><span class="nd">@Override</span>
+<span class="w">  </span><span class="kd">public</span><span class="w"> </span><span class="n">String</span><span class="w"> </span><span class="nf">readFile</span><span class="p">(</span><span class="n">String</span><span class="w"> </span><span class="n">fileName</span><span class="p">)</span><span class="w"> </span><span class="p">{</span>
+<span class="w">    </span><span class="n">String</span><span class="w"> </span><span class="n">contents</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">files</span><span class="p">.</span><span class="na">get</span><span class="p">(</span><span class="n">fileName</span><span class="p">);</span>
+<span class="w">    </span><span class="c1">// The real implementation will throw this exception if the</span>
+<span class="w">    </span><span class="c1">// file isn't found, so the fake must throw it too.</span>
+<span class="w">    </span><span class="k">if</span><span class="w"> </span><span class="p">(</span><span class="n">contents</span><span class="w"> </span><span class="o">==</span><span class="w"> </span><span class="kc">null</span><span class="p">)</span><span class="w"> </span><span class="p">{</span>
+<span class="w">      </span><span class="k">throw</span><span class="w"> </span><span class="k">new</span><span class="w"> </span><span class="n">FileNotFoundException</span><span class="p">(</span><span class="n">fileName</span><span class="p">);</span>
+<span class="w">    </span><span class="p">}</span>
+<span class="w">    </span><span class="k">return</span><span class="w"> </span><span class="n">contents</span><span class="p">;</span>
+<span class="w">  </span><span class="p">}</span>
+<span class="p">}</span>
+</code></pre>
+<h3 id="why-fakes-matter">Why fakes matter</h3>
+<ul>
+<li>Fast, without real-implementation drawbacks
+<ul>
+<li>One good fake radically improves testing of an API; many fakes boost a whole organisation</li>
+<li>Where fakes are rare, engineers suffer slow, flaky tests or fall back to brittle stubbing and interaction tests.</li>
+</ul>
+</li>
+</ul>
+<h3 id="when-to-write-fakes">When to write fakes</h3>
+<ul>
+<li>They need effort, domain knowledge and maintenance as the real implementation changes, so <strong>the owning team should write and maintain the fake</strong>.</li>
+<li>Worth it with hundreds of users, perhaps not with a handful.</li>
+<li>Fake at the <strong>root</strong>: fake the database API, not every class that calls it.</li>
+<li>For multi-language client libraries, one <strong>fake service</strong> that clients talk to avoids duplicating the fake per language; heavier (cross-process) but fine if fast.</li>
+</ul>
+<h3 id="fidelity-of-fakes">Fidelity of fakes</h3>
+<ul>
+<li>A low-fidelity fake lets tests pass where the real code fails. Perfect fidelity isn't possible (a fake database stores in memory, not on disk).</li>
+<li>A fake must keep fidelity to the <strong>API contract</strong>: same output and state changes for each input. If <code>database.save(itemId)</code> errors on an existing ID, so must the fake.</li>
+<li>Perfect fidelity &quot;only from the perspective of the test&quot;:
+<ul>
+<li>a hashing fake needn't match real hash values if the contract only promises uniqueness</li>
+<li>Latency and resource use usually needn't match, but then the fake can't serve performance tests.</li>
+</ul>
+</li>
+<li>A fake may omit rarely needed behaviour, but should <strong>fail fast</strong> (raise an error) on unsupported paths.</li>
+</ul>
+<h3 id="fakes-should-be-tested">Fakes should be tested</h3>
+<ul>
+<li>Without tests a fake drifts. <strong>Contract tests</strong> run the same public-API tests against the real implementation and the fake; only the fake's owners pay for the slow real runs.</li>
+</ul>
+<p><img src="/book-digest/software-engineering-at-google/img/seag-13-contract.svg" alt="Contract tests keep a fake honest" loading="lazy" /></p>
+<h3 id="if-no-fake-is-available">If no fake is available</h3>
+<ol>
+<li>Ask the API owners to create one; they may not know the benefit.</li>
+<li>Otherwise wrap all calls to the API in one class and fake that class (often only a subset is needed). Some Google teams contributed such fakes back to the owners.</li>
+<li>Or settle for the real implementation, or other double techniques, with their trade-offs.</li>
+</ol>
+<ul>
+<li>A fake can be an optimisation: worth it only if the speedup outweighs the cost of building and maintaining it.</li>
+</ul>
+<h2 id="13-6-stubbing">13.6 Stubbing</h2>
+<ul>
+<li>Hardcodes behaviour for a function that has none. Example 13-12:</li>
+</ul>
+<pre class="hl"><code><span class="nd">@Test</span>
+<span class="kd">public</span><span class="w"> </span><span class="kt">void</span><span class="w"> </span><span class="nf">getTransactionCount</span><span class="p">()</span><span class="w"> </span><span class="p">{</span>
+<span class="w">  </span><span class="n">transactionCounter</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="k">new</span><span class="w"> </span><span class="n">TransactionCounter</span><span class="p">(</span><span class="n">mockCreditCardServer</span><span class="p">);</span>
+<span class="w">  </span><span class="c1">// Use stubbing to return three transactions.</span>
+<span class="w">  </span><span class="n">when</span><span class="p">(</span><span class="n">mockCreditCardServer</span><span class="p">.</span><span class="na">getTransactions</span><span class="p">()).</span><span class="na">thenReturn</span><span class="p">(</span>
+<span class="w">      </span><span class="n">newList</span><span class="p">(</span><span class="n">TRANSACTION_1</span><span class="p">,</span><span class="w"> </span><span class="n">TRANSACTION_2</span><span class="p">,</span><span class="w"> </span><span class="n">TRANSACTION_3</span><span class="p">));</span>
+<span class="w">  </span><span class="n">assertThat</span><span class="p">(</span><span class="n">transactionCounter</span><span class="p">.</span><span class="na">getTransactionCount</span><span class="p">()).</span><span class="na">isEqualTo</span><span class="p">(</span><span class="mi">3</span><span class="p">);</span>
+<span class="p">}</span>
+</code></pre>
+<h3 id="dangers-of-overusing-stubbing">Dangers of overusing stubbing</h3>
+<ul>
+<li><strong>Unclear</strong>: extra code obscures intent; a warning sign is mentally stepping through the system under test to see why things are stubbed.</li>
+<li><strong>Brittle</strong>: stubs leak implementation details, so tests change when the implementation changes.</li>
+<li><strong>Less effective</strong>: a stub hardcodes part of a contract with no guarantee it is right:</li>
+</ul>
+<pre class="hl"><code><span class="n">when</span><span class="p">(</span><span class="n">stubCalculator</span><span class="p">.</span><span class="na">add</span><span class="p">(</span><span class="mi">1</span><span class="p">,</span><span class="w"> </span><span class="mi">2</span><span class="p">)).</span><span class="na">thenReturn</span><span class="p">(</span><span class="mi">3</span><span class="p">);</span>
+</code></pre>
+<ul>
+<li>Stubs hold no <strong>state</strong>: after <code>database.save(item)</code>, a real implementation or fake can return it from <code>database.get(item.id())</code>; a stub can't.</li>
+<li>Example 13-13, overuse:</li>
+</ul>
+<pre class="hl"><code><span class="nd">@Test</span>
+<span class="kd">public</span><span class="w"> </span><span class="kt">void</span><span class="w"> </span><span class="nf">creditCardIsCharged</span><span class="p">()</span><span class="w"> </span><span class="p">{</span>
+<span class="w">  </span><span class="c1">// Pass in test doubles that were created by a mocking framework.</span>
+<span class="w">  </span><span class="n">paymentProcessor</span><span class="w"> </span><span class="o">=</span>
+<span class="w">      </span><span class="k">new</span><span class="w"> </span><span class="n">PaymentProcessor</span><span class="p">(</span><span class="n">mockCreditCardServer</span><span class="p">,</span><span class="w"> </span><span class="n">mockTransactionProcessor</span><span class="p">);</span>
+<span class="w">  </span><span class="c1">// Set up stubbing for these test doubles.</span>
+<span class="w">  </span><span class="n">when</span><span class="p">(</span><span class="n">mockCreditCardServer</span><span class="p">.</span><span class="na">isServerAvailable</span><span class="p">()).</span><span class="na">thenReturn</span><span class="p">(</span><span class="kc">true</span><span class="p">);</span>
+<span class="w">  </span><span class="n">when</span><span class="p">(</span><span class="n">mockTransactionProcessor</span><span class="p">.</span><span class="na">beginTransaction</span><span class="p">()).</span><span class="na">thenReturn</span><span class="p">(</span><span class="n">transaction</span><span class="p">);</span>
+<span class="w">  </span><span class="n">when</span><span class="p">(</span><span class="n">mockCreditCardServer</span><span class="p">.</span><span class="na">initTransaction</span><span class="p">(</span><span class="n">transaction</span><span class="p">)).</span><span class="na">thenReturn</span><span class="p">(</span><span class="kc">true</span><span class="p">);</span>
+<span class="w">  </span><span class="n">when</span><span class="p">(</span><span class="n">mockCreditCardServer</span><span class="p">.</span><span class="na">pay</span><span class="p">(</span><span class="n">transaction</span><span class="p">,</span><span class="w"> </span><span class="n">creditCard</span><span class="p">,</span><span class="w"> </span><span class="mi">500</span><span class="p">))</span>
+<span class="w">      </span><span class="p">.</span><span class="na">thenReturn</span><span class="p">(</span><span class="kc">false</span><span class="p">);</span>
+<span class="w">  </span><span class="n">when</span><span class="p">(</span><span class="n">mockTransactionProcessor</span><span class="p">.</span><span class="na">endTransaction</span><span class="p">()).</span><span class="na">thenReturn</span><span class="p">(</span><span class="kc">true</span><span class="p">);</span>
+<span class="w">  </span><span class="c1">// Call the system under test.</span>
+<span class="w">  </span><span class="n">paymentProcessor</span><span class="p">.</span><span class="na">processPayment</span><span class="p">(</span><span class="n">creditCard</span><span class="p">,</span><span class="w"> </span><span class="n">Money</span><span class="p">.</span><span class="na">dollars</span><span class="p">(</span><span class="mi">500</span><span class="p">));</span>
+<span class="w">  </span><span class="c1">// There is no way to tell if the pay() method actually carried out the</span>
+<span class="w">  </span><span class="c1">// transaction, so the only thing the test can do is verify that the</span>
+<span class="w">  </span><span class="c1">// pay() method was called.</span>
+<span class="w">  </span><span class="n">verify</span><span class="p">(</span><span class="n">mockCreditCardServer</span><span class="p">).</span><span class="na">pay</span><span class="p">(</span><span class="n">transaction</span><span class="p">,</span><span class="w"> </span><span class="n">creditCard</span><span class="p">,</span><span class="w"> </span><span class="mi">500</span><span class="p">);</span>
+<span class="p">}</span>
+</code></pre>
+<ul>
+<li>Example 13-14, without stubbing: shorter, no implementation details, and it checks state:</li>
+</ul>
+<pre class="hl"><code><span class="nd">@Test</span>
+<span class="kd">public</span><span class="w"> </span><span class="kt">void</span><span class="w"> </span><span class="nf">creditCardIsCharged</span><span class="p">()</span><span class="w"> </span><span class="p">{</span>
+<span class="w">  </span><span class="n">paymentProcessor</span><span class="w"> </span><span class="o">=</span>
+<span class="w">      </span><span class="k">new</span><span class="w"> </span><span class="n">PaymentProcessor</span><span class="p">(</span><span class="n">creditCardServer</span><span class="p">,</span><span class="w"> </span><span class="n">transactionProcessor</span><span class="p">);</span>
+<span class="w">  </span><span class="c1">// Call the system under test.</span>
+<span class="w">  </span><span class="n">paymentProcessor</span><span class="p">.</span><span class="na">processPayment</span><span class="p">(</span><span class="n">creditCard</span><span class="p">,</span><span class="w"> </span><span class="n">Money</span><span class="p">.</span><span class="na">dollars</span><span class="p">(</span><span class="mi">500</span><span class="p">));</span>
+<span class="w">  </span><span class="c1">// Query the credit card server state to see if the payment went through.</span>
+<span class="w">  </span><span class="n">assertThat</span><span class="p">(</span><span class="n">creditCardServer</span><span class="p">.</span><span class="na">getMostRecentCharge</span><span class="p">(</span><span class="n">creditCard</span><span class="p">))</span>
+<span class="w">      </span><span class="p">.</span><span class="na">isEqualTo</span><span class="p">(</span><span class="mi">500</span><span class="p">);</span>
+<span class="p">}</span>
+</code></pre>
+<ul>
+<li>Use a fake credit card server, or a real client against a <strong>hermetic</strong> server (slower; chapter 14).</li>
+</ul>
+<h3 id="when-stubbing-is-appropriate">When stubbing is appropriate</h3>
+<ul>
+<li>To return a specific value that puts the system into a state (Example 13-12 needs a non-empty list), or to simulate errors a real implementation or fake can't easily produce.</li>
+<li>Each stub should relate directly to the assertions; many stubs signal overuse or an overly complex system under test.</li>
+<li>Even then, real implementations or fakes are preferred.</li>
+</ul>
+<h2 id="13-7-interaction-testing">13.7 Interaction testing</h2>
+<h3 id="prefer-state-testing">Prefer state testing</h3>
+<ul>
+<li>Example 13-15, state testing: any sorting algorithm passes if the result is right:</li>
+</ul>
+<pre class="hl"><code><span class="nd">@Test</span>
+<span class="kd">public</span><span class="w"> </span><span class="kt">void</span><span class="w"> </span><span class="nf">sortNumbers</span><span class="p">()</span><span class="w"> </span><span class="p">{</span>
+<span class="w">  </span><span class="n">NumberSorter</span><span class="w"> </span><span class="n">numberSorter</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="k">new</span><span class="w"> </span><span class="n">NumberSorter</span><span class="p">(</span><span class="n">quicksort</span><span class="p">,</span><span class="w"> </span><span class="n">bubbleSort</span><span class="p">);</span>
+<span class="w">  </span><span class="c1">// Call the system under test.</span>
+<span class="w">  </span><span class="n">List</span><span class="w"> </span><span class="n">sortedList</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">numberSorter</span><span class="p">.</span><span class="na">sortNumbers</span><span class="p">(</span><span class="n">newList</span><span class="p">(</span><span class="mi">3</span><span class="p">,</span><span class="w"> </span><span class="mi">1</span><span class="p">,</span><span class="w"> </span><span class="mi">2</span><span class="p">));</span>
+<span class="w">  </span><span class="c1">// Validate that the returned list is sorted. It doesn't matter which</span>
+<span class="w">  </span><span class="c1">// sorting algorithm is used, as long as the right result was returned.</span>
+<span class="w">  </span><span class="n">assertThat</span><span class="p">(</span><span class="n">sortedList</span><span class="p">).</span><span class="na">isEqualTo</span><span class="p">(</span><span class="n">newList</span><span class="p">(</span><span class="mi">1</span><span class="p">,</span><span class="w"> </span><span class="mi">2</span><span class="p">,</span><span class="w"> </span><span class="mi">3</span><span class="p">));</span>
+<span class="p">}</span>
+</code></pre>
+<ul>
+<li>Example 13-16, interaction testing: it can only tell that quicksort was <em>called</em>, not that the list is sorted:</li>
+</ul>
+<pre class="hl"><code><span class="nd">@Test</span>
+<span class="kd">public</span><span class="w"> </span><span class="kt">void</span><span class="w"> </span><span class="nf">sortNumbers_quicksortIsUsed</span><span class="p">()</span><span class="w"> </span><span class="p">{</span>
+<span class="w">  </span><span class="c1">// Pass in test doubles that were created by a mocking framework.</span>
+<span class="w">  </span><span class="n">NumberSorter</span><span class="w"> </span><span class="n">numberSorter</span><span class="w"> </span><span class="o">=</span>
+<span class="w">      </span><span class="k">new</span><span class="w"> </span><span class="n">NumberSorter</span><span class="p">(</span><span class="n">mockQuicksort</span><span class="p">,</span><span class="w"> </span><span class="n">mockBubbleSort</span><span class="p">);</span>
+
+<span class="w">  </span><span class="c1">// Call the system under test.</span>
+<span class="w">  </span><span class="n">numberSorter</span><span class="p">.</span><span class="na">sortNumbers</span><span class="p">(</span><span class="n">newList</span><span class="p">(</span><span class="mi">3</span><span class="p">,</span><span class="w"> </span><span class="mi">1</span><span class="p">,</span><span class="w"> </span><span class="mi">2</span><span class="p">));</span>
+
+<span class="w">  </span><span class="c1">// Validate that numberSorter.sortNumbers() used quicksort. The test</span>
+<span class="w">  </span><span class="c1">// will fail if mockQuicksort.sort() is never called (e.g., if</span>
+<span class="w">  </span><span class="c1">// mockBubbleSort is used) or if it's called with the wrong arguments.</span>
+<span class="w">  </span><span class="n">verify</span><span class="p">(</span><span class="n">mockQuicksort</span><span class="p">).</span><span class="na">sort</span><span class="p">(</span><span class="n">newList</span><span class="p">(</span><span class="mi">3</span><span class="p">,</span><span class="w"> </span><span class="mi">1</span><span class="p">,</span><span class="w"> </span><span class="mi">2</span><span class="p">));</span>
+<span class="p">}</span>
+</code></pre>
+<ul>
+<li>Interaction tests assume (&quot;if <code>save</code> is called, the item is saved&quot;); state tests verify. They also leak implementation details; some Googlers jokingly call them <strong>change-detector tests</strong>.</li>
+</ul>
+<h3 id="when-interaction-testing-is-appropriate">When interaction testing is appropriate</h3>
+<ul>
+<li>You can't do state testing (no fake, real one too slow): a fallback giving some confidence.</li>
+<li>The <strong>number or order</strong> of calls matters, e.g. a cache should reduce database reads:</li>
+</ul>
+<pre class="hl"><code><span class="n">verify</span><span class="p">(</span><span class="n">databaseReader</span><span class="p">,</span><span class="w"> </span><span class="n">atMostOnce</span><span class="p">()).</span><span class="na">selectRecords</span><span class="p">();</span>
+</code></pre>
+<ul>
+<li>Supplement with larger tests that check state against a real database (chapter 14).</li>
+</ul>
+<h3 id="best-practices-for-interaction-testing">Best practices for interaction testing</h3>
+<ul>
+<li>Verify only <strong>state-changing</strong> calls (<code>sendEmail()</code>, <code>saveRecord()</code>, <code>logAccess()</code>), not <strong>non-state-changing</strong> ones (<code>getUser()</code>, <code>findResults()</code>, <code>readFile()</code>), whose results already show up in assertable output
+<ul>
+<li>Example 13-17:</li>
+</ul>
+</li>
+</ul>
+<pre class="hl"><code><span class="nd">@Test</span>
+<span class="kd">public</span><span class="w"> </span><span class="kt">void</span><span class="w"> </span><span class="nf">grantUserPermission</span><span class="p">()</span><span class="w"> </span><span class="p">{</span>
+<span class="w">  </span><span class="n">UserAuthorizer</span><span class="w"> </span><span class="n">userAuthorizer</span><span class="w"> </span><span class="o">=</span>
+<span class="w">      </span><span class="k">new</span><span class="w"> </span><span class="n">UserAuthorizer</span><span class="p">(</span><span class="n">mockUserService</span><span class="p">,</span><span class="w"> </span><span class="n">mockPermissionDatabase</span><span class="p">);</span>
+<span class="w">  </span><span class="n">when</span><span class="p">(</span><span class="n">mockPermissionService</span><span class="p">.</span><span class="na">getPermission</span><span class="p">(</span><span class="n">FAKE_USER</span><span class="p">)).</span><span class="na">thenReturn</span><span class="p">(</span><span class="n">EMPTY</span><span class="p">);</span>
+
+<span class="w">  </span><span class="c1">// Call the system under test.</span>
+<span class="w">  </span><span class="n">userAuthorizer</span><span class="p">.</span><span class="na">grantPermission</span><span class="p">(</span><span class="n">USER_ACCESS</span><span class="p">);</span>
+
+<span class="w">  </span><span class="c1">// addPermission() is state-changing, so it is reasonable to perform</span>
+<span class="w">  </span><span class="c1">// interaction testing to validate that it was called.</span>
+<span class="w">  </span><span class="n">verify</span><span class="p">(</span><span class="n">mockPermissionDatabase</span><span class="p">).</span><span class="na">addPermission</span><span class="p">(</span><span class="n">FAKE_USER</span><span class="p">,</span><span class="w"> </span><span class="n">USER_ACCESS</span><span class="p">);</span>
+
+<span class="w">  </span><span class="c1">// getPermission() is non-state-changing, so this line of code isn't</span>
+<span class="w">  </span><span class="c1">// needed. One clue that interaction testing may not be needed:</span>
+<span class="w">  </span><span class="c1">// getPermission() was already stubbed earlier in this test.</span>
+<span class="w">  </span><span class="n">verify</span><span class="p">(</span><span class="n">mockPermissionDatabase</span><span class="p">).</span><span class="na">getPermission</span><span class="p">(</span><span class="n">FAKE_USER</span><span class="p">);</span>
+<span class="p">}</span>
+</code></pre>
+<ul>
+<li><strong>Avoid overspecification</strong>: verify only the functions and arguments the behaviour needs. Example 13-18, overspecified:</li>
+</ul>
+<pre class="hl"><code><span class="nd">@Test</span>
+<span class="kd">public</span><span class="w"> </span><span class="kt">void</span><span class="w"> </span><span class="nf">displayGreeting_renderUserName</span><span class="p">()</span><span class="w"> </span><span class="p">{</span>
+<span class="w">  </span><span class="n">when</span><span class="p">(</span><span class="n">mockUserService</span><span class="p">.</span><span class="na">getUserName</span><span class="p">()).</span><span class="na">thenReturn</span><span class="p">(</span><span class="s">"Fake User"</span><span class="p">);</span>
+<span class="w">  </span><span class="n">userGreeter</span><span class="p">.</span><span class="na">displayGreeting</span><span class="p">();</span><span class="w"> </span><span class="c1">// Call the system under test.</span>
+
+<span class="w">  </span><span class="c1">// The test will fail if any of the arguments to setText() are changed.</span>
+<span class="w">  </span><span class="n">verify</span><span class="p">(</span><span class="n">userPrompt</span><span class="p">).</span><span class="na">setText</span><span class="p">(</span><span class="s">"Fake User"</span><span class="p">,</span><span class="w"> </span><span class="s">"Good morning!"</span><span class="p">,</span><span class="w"> </span><span class="s">"Version 2.1"</span><span class="p">);</span>
+
+<span class="w">  </span><span class="c1">// The test will fail if setIcon() is not called, even though this</span>
+<span class="w">  </span><span class="c1">// behavior is incidental to the test since it is not related to</span>
+<span class="w">  </span><span class="c1">// validating the user name.</span>
+<span class="w">  </span><span class="n">verify</span><span class="p">(</span><span class="n">userPrompt</span><span class="p">).</span><span class="na">setIcon</span><span class="p">(</span><span class="n">IMAGE_SUNSHINE</span><span class="p">);</span>
+<span class="p">}</span>
+</code></pre>
+<ul>
+<li>Example 13-19, well specified, split by behaviour:</li>
+</ul>
+<pre class="hl"><code><span class="nd">@Test</span>
+<span class="kd">public</span><span class="w"> </span><span class="kt">void</span><span class="w"> </span><span class="nf">displayGreeting_renderUserName</span><span class="p">()</span><span class="w"> </span><span class="p">{</span>
+<span class="w">  </span><span class="n">when</span><span class="p">(</span><span class="n">mockUserService</span><span class="p">.</span><span class="na">getUserName</span><span class="p">()).</span><span class="na">thenReturn</span><span class="p">(</span><span class="s">"Fake User"</span><span class="p">);</span>
+<span class="w">  </span><span class="n">userGreeter</span><span class="p">.</span><span class="na">displayGreeting</span><span class="p">();</span><span class="w"> </span><span class="c1">// Call the system under test.</span>
+<span class="w">  </span><span class="n">verify</span><span class="p">(</span><span class="n">userPrompter</span><span class="p">).</span><span class="na">setText</span><span class="p">(</span><span class="n">eq</span><span class="p">(</span><span class="s">"Fake User"</span><span class="p">),</span><span class="w"> </span><span class="n">any</span><span class="p">(),</span><span class="w"> </span><span class="n">any</span><span class="p">());</span>
+<span class="p">}</span>
+
+<span class="nd">@Test</span>
+<span class="kd">public</span><span class="w"> </span><span class="kt">void</span><span class="w"> </span><span class="nf">displayGreeting_timeIsMorning_useMorningSettings</span><span class="p">()</span><span class="w"> </span><span class="p">{</span>
+<span class="w">  </span><span class="n">setTimeOfDay</span><span class="p">(</span><span class="n">TIME_MORNING</span><span class="p">);</span>
+<span class="w">  </span><span class="n">userGreeter</span><span class="p">.</span><span class="na">displayGreeting</span><span class="p">();</span><span class="w"> </span><span class="c1">// Call the system under test.</span>
+<span class="w">  </span><span class="n">verify</span><span class="p">(</span><span class="n">userPrompt</span><span class="p">).</span><span class="na">setText</span><span class="p">(</span><span class="n">any</span><span class="p">(),</span><span class="w"> </span><span class="n">eq</span><span class="p">(</span><span class="s">"Good morning!"</span><span class="p">),</span><span class="w"> </span><span class="n">any</span><span class="p">());</span>
+<span class="w">  </span><span class="n">verify</span><span class="p">(</span><span class="n">userPrompt</span><span class="p">).</span><span class="na">setIcon</span><span class="p">(</span><span class="n">IMAGE_SUNSHINE</span><span class="p">);</span>
+<span class="p">}</span>
+</code></pre>
+<div class="callout c-warning"><div class="callout-title">Typos in the printed listings</div><div class="callout-body">
+<p>Listings are reproduced with layout fixed but otherwise as printed, and several would not compile:</p>
+<ul>
+<li>Example 13-6 is missing a <code>)</code> after <code>chargeCreditCard(any(), any())</code> in the book; it is added here.</li>
+<li>Examples 13-7 and 13-8 end the <code>AccessManager</code> line with <code>:</code> in the book; shown here with <code>;</code>.</li>
+<li>Example 13-11 calls <code>files.add(...)</code> on a <code>Map</code>; Java's <code>Map</code> uses <code>put</code>. <code>FileNotFoundException</code> is also a checked exception, so <code>readFile</code> would need a <code>throws</code> clause.</li>
+<li>Example 13-17 stubs <code>mockPermissionService</code> but constructs with <code>mockUserService</code> and verifies on <code>mockPermissionDatabase</code>.</li>
+<li>Example 13-19 uses both <code>userPrompter</code> and <code>userPrompt</code>.</li>
+</ul>
+<p>The testing points are unaffected.</p>
+</div></div>
+<h2 id="13-8-conclusion">13.8 Conclusion</h2>
+<ul>
+<li>Doubles are crucial for fast, comprehensive tests; misuse makes tests unclear, brittle and less effective. There is often no exact answer, only trade-offs.</li>
+<li>To maximise confidence you still need to exercise real dependencies somewhere: larger tests (chapter 14).</li>
+</ul>
+<h2 id="summary-points">Summary points</h2>
+<ul>
+<li>Prefer a real implementation over a test double.</li>
+<li>A fake is often ideal when a real implementation can't be used.</li>
+<li>Overusing stubbing makes tests unclear and brittle.</li>
+<li>Avoid interaction testing when possible: it exposes implementation details and makes tests brittle.</li>
+</ul>
+<details class="callout c-note"><summary>Terms to carry forward</summary><div class="callout-body">
+<ul>
+<li><strong>Test double</strong>: stands in for a real implementation in tests.</li>
+<li><strong>Seam / dependency injection</strong>: where a test can swap in a double.</li>
+<li><strong>Fake, stub, interaction test</strong>: working stand-in, hardcoded returns, call verification.</li>
+<li><strong>Fidelity</strong>: how closely a double matches the real thing.</li>
+<li><strong>Classical vs mockist testing</strong>: real implementations first versus mocks first.</li>
+<li><strong>@DoNotMock</strong>: Error Prone annotation forbidding mocks of a type.</li>
+<li><strong>Contract tests</strong>: one test suite run against real and fake.</li>
+<li><strong>Change-detector test</strong>: fails on any implementation change.</li>
+<li><strong>State-changing vs non-state-changing call</strong>: has side effects or only reads.</li>
+</ul>
+</div></details>
+<h2 id="q-a">Q&amp;A</h2>
+<h2 id="source">Source</h2>
+<ul>
+<li>Andrew Trenk and Dillon Bly, chapter 13 &quot;Test Doubles&quot;, in <em>Software Engineering at Google</em> (O'Reilly, 2020): <a href="https://abseil.io/resources/swe-book/html/ch13.html" target="_blank" rel="noopener noreferrer">https://abseil.io/resources/swe-book/html/ch13.html</a> (CC BY-NC-ND 4.0)</li>
+<li>Steve Freeman, Tim Mackinnon, Nat Pryce, Joe Walnes, &quot;Mock Roles, not Objects&quot; (OOPSLA 2004): <a href="http://jmock.org/oopsla2004.pdf" target="_blank" rel="noopener noreferrer">http://jmock.org/oopsla2004.pdf</a></li>
+<li>Error Prone <code>DoNotMock</code>: <a href="https://errorprone.info/bugpattern/DoNotMock" target="_blank" rel="noopener noreferrer">https://errorprone.info/bugpattern/DoNotMock</a> and <a href="https://github.com/google/error-prone" target="_blank" rel="noopener noreferrer">https://github.com/google/error-prone</a></li>
+<li>Mockito: <a href="https://site.mockito.org" target="_blank" rel="noopener noreferrer">https://site.mockito.org</a></li>
+<li>Googletest (googlemock): <a href="https://github.com/google/googletest" target="_blank" rel="noopener noreferrer">https://github.com/google/googletest</a></li>
+<li>Python unittest.mock: <a href="https://docs.python.org/3/library/unittest.mock.html" target="_blank" rel="noopener noreferrer">https://docs.python.org/3/library/unittest.mock.html</a></li>
+<li>Guice: <a href="https://github.com/google/guice" target="_blank" rel="noopener noreferrer">https://github.com/google/guice</a></li>
+<li>Dagger: <a href="https://google.github.io/dagger" target="_blank" rel="noopener noreferrer">https://google.github.io/dagger</a></li>
+<li>Bazel: <a href="https://bazel.build" target="_blank" rel="noopener noreferrer">https://bazel.build</a></li>
+<li>Own-words summary, read in the free online edition. The chapter has no figures; diagrams drawn here from the text. Listings re-indented, one statement per line.</li>
+</ul>
+<h2 id="related">Related</h2>
+<ul>
+<li><a href="/book-digest/software-engineering-at-google/seag-11-testing-overview/">Software Engineering at Google 11: Testing Overview</a></li>
+<li><a href="/book-digest/software-engineering-at-google/seag-12-unit-testing/">Software Engineering at Google 12: Unit Testing</a></li>
+<li><a href="/book-digest/software-engineering-at-google/seag-14-larger-testing/">Software Engineering at Google 14: Larger Testing</a></li>
+</ul>
+<nav class="pager"><a href="/book-digest/software-engineering-at-google/seag-12-unit-testing/">&larr; Software Engineering at Google 12: Unit Testing</a><a href="/book-digest/software-engineering-at-google/">Contents</a><a href="/book-digest/software-engineering-at-google/seag-14-larger-testing/">Software Engineering at Google 14: Larger Testing &rarr;</a></nav></main>
+<style>
+main img{cursor:zoom-in}
+#zb{position:fixed;inset:0;background:rgba(0,0,0,.92);z-index:9999;display:none;touch-action:none;overflow:hidden}
+#zb img{position:absolute;left:0;top:0;transform-origin:0 0;max-width:none;background:#fff;border-radius:6px;user-select:none;-webkit-user-drag:none;cursor:grab}
+#zx{position:fixed;top:10px;right:12px;z-index:10000;display:none;font:600 15px system-ui;color:#fff;background:rgba(255,255,255,.18);border:0;border-radius:20px;padding:8px 14px}
+</style>
+<div id="zb"></div><button id="zx" aria-label="Close">Close</button>
+<script>
+(function(){
+var zb=document.getElementById('zb'),zx=document.getElementById('zx'),im=null,s=1,x=0,y=0,mn=1,P={},d0=0,s0=1,last=0,moved=false;
+function ap(){im.style.transform='translate('+x+'px,'+y+'px) scale('+s+')';}
+function fit(){var W=zb.clientWidth,H=zb.clientHeight,w=im.naturalWidth||W,h=im.naturalHeight||H;mn=Math.min(W/w,H/h,1);im.style.width=w+'px';im.style.height=h+'px';s=mn;x=(W-w*s)/2;y=(H-h*s)/2;ap();}
+function clamp(){var W=zb.clientWidth,H=zb.clientHeight,w=im.naturalWidth*s,h=im.naturalHeight*s;x=w<=W?(W-w)/2:Math.min(0,Math.max(W-w,x));y=h<=H?(H-h)/2:Math.min(0,Math.max(H-h,y));}
+function zoomAt(cx,cy,ns){ns=Math.max(mn,Math.min(ns,mn*8));x=cx-(cx-x)*ns/s;y=cy-(cy-y)*ns/s;s=ns;clamp();ap();}
+function open(src,alt){im=new Image();im.alt=alt||'';im.draggable=false;zb.innerHTML='';zb.appendChild(im);zb.style.display='block';zx.style.display='block';document.body.style.overflow='hidden';im.onload=fit;im.src=src;if(im.complete&&im.naturalWidth)fit();}
+function close(){zb.style.display='none';zx.style.display='none';zb.innerHTML='';document.body.style.overflow='';P={};}
+document.addEventListener('click',function(e){var t=e.target;if(t.tagName==='IMG'&&t.closest('main')&&zb.style.display!=='block'){e.preventDefault();open(t.currentSrc||t.src,t.alt);}});
+zx.addEventListener('click',close);
+document.addEventListener('keydown',function(e){if(e.key==='Escape')close();});
+zb.addEventListener('wheel',function(e){e.preventDefault();zoomAt(e.clientX,e.clientY,s*(e.deltaY<0?1.15:1/1.15));},{passive:false});
+zb.addEventListener('pointerdown',function(e){zb.setPointerCapture(e.pointerId);P[e.pointerId]={x:e.clientX,y:e.clientY};moved=false;var k=Object.keys(P);if(k.length===2){var a=P[k[0]],b=P[k[1]];d0=Math.hypot(a.x-b.x,a.y-b.y);s0=s;}});
+zb.addEventListener('pointermove',function(e){if(!P[e.pointerId])return;var k=Object.keys(P),o=P[e.pointerId];if(k.length===1){x+=e.clientX-o.x;y+=e.clientY-o.y;if(Math.abs(e.clientX-o.x)+Math.abs(e.clientY-o.y)>2)moved=true;P[e.pointerId]={x:e.clientX,y:e.clientY};clamp();ap();}else if(k.length===2){P[e.pointerId]={x:e.clientX,y:e.clientY};var a=P[k[0]],b=P[k[1]];moved=true;zoomAt((a.x+b.x)/2,(a.y+b.y)/2,s0*Math.hypot(a.x-b.x,a.y-b.y)/d0);}});
+function up(e){if(!P[e.pointerId])return;var wasOne=Object.keys(P).length===1;delete P[e.pointerId];if(wasOne&&!moved){var n=Date.now();if(n-last<300){zoomAt(e.clientX,e.clientY,s>mn*1.5?mn:mn*3);last=0;}else last=n;}}
+zb.addEventListener('pointerup',up);zb.addEventListener('pointercancel',function(e){delete P[e.pointerId];});
+})();
+</script>
+<script>
+(function(){var d=document.documentElement,b=document.getElementById('th');if(!b)return;
+var mq=window.matchMedia?matchMedia('(prefers-color-scheme: dark)'):null;
+function cur(){return d.getAttribute('data-theme')||(mq&&mq.matches?'dark':'light');}
+function lab(){b.textContent=cur()==='dark'?'Light':'Dark';}
+b.addEventListener('click',function(){var n=cur()==='dark'?'light':'dark';d.setAttribute('data-theme',n);try{localStorage.setItem('theme',n);}catch(e){}lab();});
+if(mq&&mq.addEventListener)mq.addEventListener('change',lab);lab();})();
+</script>
+<script>
+(function(){
+var h=document.documentElement;
+if(!/(^|\s)k(\s|$)/.test(h.className))return;
+try{
+var main=document.querySelector('main');if(!main)return;
+var G=32,W=0,PH=0,pg=0,np=1,fs=1.25,KEY='kpg:'+location.pathname,tm=null;
+function ls(k,v){try{if(v===undefined)return localStorage.getItem(k);localStorage.setItem(k,v);}catch(e){}return null;}
+var s0=parseFloat(ls('kfs'));if(s0>0.8&&s0<2.6)fs=s0;
+var kpn=main.querySelector('#kpn'),dP=kpn?kpn.getAttribute('data-prev'):'',dN=kpn?kpn.getAttribute('data-next'):'',lP=kpn?kpn.getAttribute('data-pl'):'',lN=kpn?kpn.getAttribute('data-nl'):'';
+var kp=document.createElement('div');kp.id='kp';
+while(main.firstChild)kp.appendChild(main.firstChild);
+main.appendChild(kp);
+var f=document.createElement('div');f.id='kf';
+// One bar at the top, so the whole screen below it is for reading: the site's own links (Index, Contents) first, then the page controls
+var nav='',tl=document.querySelectorAll('.top a.btn');
+for(var t=0;t<tl.length;t++){if(tl[t].id==='kt'||tl[t].getAttribute('aria-label'))continue;nav+='<a href="'+tl[t].getAttribute('href')+'">'+(tl[t].textContent||'').replace(/^\s*\u2630\s*/,'')+'</a>';}
+f.innerHTML=nav+'<button id="kfm" type="button">A&minus;</button><button id="kfp" type="button">A+</button><button id="kpv" type="button">&lsaquo; Back</button><span id="kn">1 / 1</span><button id="knx" type="button">Next &rsaquo;</button><a href="?kindle=0">Exit</a>';
+main.parentNode.insertBefore(f,main);
+h.className+=' kp';
+var kn=document.getElementById('kn'),bp=document.getElementById('kpv'),bn=document.getElementById('knx');
+function lay(keep){
+  var fr=np>1?pg/(np-1):0;
+  document.body.style.height=window.innerHeight+'px';
+  document.body.style.fontSize=fs+'em';
+  var cs=getComputedStyle(main);
+  W=Math.floor(main.clientWidth-parseFloat(cs.paddingLeft)-parseFloat(cs.paddingRight));
+  PH=Math.floor(main.clientHeight-parseFloat(cs.paddingTop)-parseFloat(cs.paddingBottom));
+  if(W<100||PH<100)return;
+  kp.style.width=W+'px';kp.style.height=PH+'px';
+  kp.style.webkitColumnWidth=W+'px';kp.style.columnWidth=W+'px';
+  kp.style.webkitColumnGap=G+'px';kp.style.columnGap=G+'px';
+  var im=kp.getElementsByTagName('img');
+  for(var i=0;i<im.length;i++)im[i].style.maxHeight=(PH-12)+'px';
+  var r0=kp.getBoundingClientRect().left,le=kp.lastElementChild,rt=le?le.getBoundingClientRect().right-r0:0;
+  var w=Math.max(kp.scrollWidth,rt);
+  np=Math.max(1,Math.ceil((w+G-4)/(W+G)));
+  pg=keep===false?pg:Math.round(fr*(np-1));
+  pg=Math.max(0,Math.min(np-1,pg));
+}
+function show(){
+  var tx='translateX('+(-pg*(W+G))+'px)';
+  kp.style.webkitTransform=tx;kp.style.transform=tx;
+  kn.textContent=(pg+1)+' / '+np;
+  bp.disabled=pg<=0&&!dP;bn.disabled=pg>=np-1&&!dN;
+  bp.innerHTML=(pg<=0&&dP)?'&lsaquo; Previous '+lP:'&lsaquo; Back';
+  bn.innerHTML=(pg>=np-1&&dN)?'Next '+lN+' &rsaquo;':'Next &rsaquo;';
+  main.scrollLeft=0;main.scrollTop=0;window.scrollTo(0,0);
+  ls(KEY,np>1?String(pg/(np-1)):'0');
+}
+function go(n){pg=Math.max(0,Math.min(np-1,n));show();}
+// At the last page Next goes on to the next chapter (or the next book); at the first page Back goes to the end of the previous one
+function leave(href,toEnd){try{var u=document.createElement('a');u.href=href;ls('kpg:'+u.pathname,toEnd?'1':'0');}catch(e){}location.href=href;}
+function nextP(){if(pg<np-1)go(pg+1);else if(dN)leave(dN,false);}
+function prevP(){if(pg>0)go(pg-1);else if(dP)leave(dP,true);}
+function sched(){clearTimeout(tm);tm=setTimeout(function(){lay(true);show();},60);}
+function toId(id){
+  var el=id&&document.getElementById(id);if(!el)return false;
+  var d=el.getBoundingClientRect().left-kp.getBoundingClientRect().left;
+  go(Math.floor((d+2)/(W+G)));return true;
+}
+function closest(n,sel){
+  var m=Element.prototype.matches||Element.prototype.webkitMatchesSelector||Element.prototype.msMatchesSelector;
+  while(n&&n.nodeType===1){if(m.call(n,sel))return n;n=n.parentNode;}
+  return null;
+}
+lay(false);
+var hid=location.hash?decodeURIComponent(location.hash.slice(1)):'';
+if(!(hid&&toId(hid))){
+  var sv=parseFloat(ls(KEY));
+  if(sv>=0&&sv<=1)pg=Math.round(sv*(np-1));
+  show();
+}
+document.addEventListener('click',function(e){
+  var n=e.target,a=closest(n,'a[href^="#"]');
+  if(a&&closest(a,'#kp')){e.preventDefault();toId(decodeURIComponent(a.getAttribute('href').slice(1)));return;}
+  if(closest(n,'a,button,summary,input,#kf,#zb,#zx,.top')||n.tagName==='IMG')return;
+  if(e.clientX/window.innerWidth<0.3)prevP();else nextP();
+});
+bp.addEventListener('click',prevP);
+bn.addEventListener('click',nextP);
+document.getElementById('kfm').addEventListener('click',function(){fs=Math.max(0.9,Math.round((fs-0.1)*10)/10);ls('kfs',String(fs));lay(true);show();});
+document.getElementById('kfp').addEventListener('click',function(){fs=Math.min(2.4,Math.round((fs+0.1)*10)/10);ls('kfs',String(fs));lay(true);show();});
+document.addEventListener('keydown',function(e){
+  var k=e.key;
+  if(k==='ArrowRight'||k==='PageDown'||k===' ')nextP();
+  else if(k==='ArrowLeft'||k==='PageUp')prevP();
+});
+main.addEventListener('scroll',function(){main.scrollLeft=0;main.scrollTop=0;});
+window.addEventListener('resize',sched);window.addEventListener('orientationchange',sched);window.addEventListener('load',sched);
+document.addEventListener('toggle',sched,true);
+kp.addEventListener('load',function(e){if(e.target&&e.target.tagName==='IMG')sched();},true);
+}catch(err){h.className=h.className.replace(/(^|\s)kp(\s|$)/,' ');}
+})();
+</script></body></html>

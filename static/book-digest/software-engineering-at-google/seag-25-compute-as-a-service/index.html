@@ -1,0 +1,790 @@
+<!doctype html>
+<html lang="en-GB"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex,nofollow,noarchive,nosnippet">
+<meta name="referrer" content="no-referrer">
+<title>Software Engineering at Google 25: Compute as a Service</title>
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/book-digest/style.css">
+<script>
+(function(){var d=document.documentElement,q=location.search,m=null;
+try{var th=localStorage.getItem('theme');if(th=='dark'||th=='light')d.setAttribute('data-theme',th);}catch(e){}
+try{if(/[?&]kindle=1/.test(q)){localStorage.setItem('kmode','1');document.cookie='kmode=1;path=/book-digest;max-age=31536000';}
+else if(/[?&]kindle=0/.test(q)){localStorage.setItem('kmode','0');document.cookie='kmode=0;path=/book-digest;max-age=31536000';}}catch(e){}
+try{m=localStorage.getItem('kmode');}catch(e){}
+if(m===null){var c=document.cookie.match(/(?:^|; )kmode=(\d)/);if(c)m=c[1];}
+if(/[?&]kindle=1/.test(q))m='1';else if(/[?&]kindle=0/.test(q))m='0';
+if(m==='1'||(m!=='0'&&/Kindle|Silk|KF[A-Z]{2,}|Kobo/i.test(navigator.userAgent))){d.className+=' k';d.setAttribute('data-theme','light');}})();
+</script></head><body>
+<div class="top"><a class="btn" href="/book-digest/">&#9776; Index</a><a class="btn" href="/book-digest/software-engineering-at-google/">Contents</a><span class="ttl">Software Engineering At Google</span><span class="sp"></span><a class="btn" href="/book-digest/software-engineering-at-google/seag-24-continuous-delivery/" aria-label="Previous">&lsaquo; Prev</a><a class="btn" href="/book-digest/software-engineering-at-google/seag-26-afterword/" aria-label="Next">Next &rsaquo;</a><button class="btn" id="th" type="button" title="Switch between light and dark theme">Dark</button><a class="btn" id="kt" href="?kindle=1" title="Page-turning view for e-readers">Kindle</a></div>
+<main>
+<div id="kpn" hidden data-prev="/book-digest/software-engineering-at-google/seag-24-continuous-delivery/" data-pl="chapter" data-next="/book-digest/software-engineering-at-google/seag-26-afterword/" data-nl="chapter"></div><h1 id="software-engineering-at-google-25-compute-as-a-service">Software Engineering at Google 25: Compute as a Service</h1>
+<p>Source: Onufry Wojtaszczyk (author), Lisa Carey (editor), <em>Software Engineering at Google</em> (O'Reilly, 2020), chapter 25. Previous: <a href="/book-digest/software-engineering-at-google/seag-24-continuous-delivery/">Software Engineering at Google 24: Continuous Delivery</a>. Next: <a href="/book-digest/software-engineering-at-google/seag-26-afterword/">Software Engineering at Google 26: Afterword</a>.</p>
+<div class="callout c-abstract"><div class="callout-title">Takeaways</div><div class="callout-body">
+<ul>
+<li><strong>Compute as a Service (CaaS)</strong> means &quot;just give me the hardware to run my stuff&quot;, turned into a system that survives growth. Google's <strong>Borg</strong> preceded Kubernetes and Mesos.</li>
+<li>Taming compute is a ladder of automation: scripts and health checks, then <strong>automated scheduling</strong>, then <strong>containers and multitenancy</strong> (bin-packing with isolation), then <strong>rightsizing</strong>.</li>
+<li>Managed compute changes how you write software: design for <strong>cattle, not pets</strong>. That means dynamic work assignment, state held elsewhere, service discovery, and idempotent retries.</li>
+<li>Over time, containers become an <strong>abstraction</strong> subject to Hyrum's Law (the PID saga). <strong>One shared pool</strong> for batch and serving jobs runs batch &quot;effectively for free&quot;. Configuration belongs in a <strong>standard language</strong>.</li>
+<li>Choosing a service involves high lock-in and trade-offs: centralisation versus customisation, serverless versus persistent containers, public versus private (multicloud, hybrid).</li>
+</ul>
+</div></div>
+<h2 id="25-1-overview">25.1 Overview</h2>
+<ul>
+<li>Barbara Liskov is quoted at the start: &quot;I don't try to understand computers. I try to understand the programs.&quot; (unverified source)</li>
+<li><strong>CaaS</strong>:
+<ul>
+<li>you buy or rent compute to run your programs</li>
+<li>This chapter is about turning that simple wish into a system that scales with the organisation</li>
+<li>Software that runs on customers' own hardware (a boxed game) is out of scope.</li>
+</ul>
+</li>
+<li>It has four parts:
+<ul>
+<li>taming the compute environment;</li>
+<li>writing software for managed compute;</li>
+<li>CaaS over time and scale;</li>
+<li>choosing a compute service.</li>
+</ul>
+</li>
+</ul>
+<h2 id="25-2-taming-the-compute-environment">25.2 Taming the compute environment</h2>
+<h3 id="automation-of-toil">Automation of toil</h3>
+<ul>
+<li>Around 2000, a student deployed code by SFTP and SSH to a lab machine
+<ul>
+<li>Many organisations evolve a scaled-up version of this</li>
+<li>In a <strong>2002</strong> design document for the <strong>Global WorkQueue</strong>, <strong>Jeff Dean</strong> wrote that running a data-processing task meant listing 50+ machines, starting and monitoring a process on each, with no automatic migration when a machine died, and a &quot;human-implemented 'sign up' file&quot; to throttle machine use</li>
+<li>That was a &quot;logistical, time-consuming nightmare&quot;.</li>
+</ul>
+</li>
+</ul>
+<h4 id="simple-automations">Simple automations</h4>
+<ul>
+<li>Script the deployment to 50+ machines, then make it a robust parallel tool.</li>
+<li><strong>Automate monitoring</strong>:
+<ul>
+<li>export metrics (&quot;process is alive&quot;, &quot;documents processed&quot;) to shared storage or a monitoring service</li>
+<li>Today that might be a Grafana or Prometheus dashboard (the chapter spells it &quot;Graphana&quot;).</li>
+</ul>
+</li>
+<li><strong>Automate recovery</strong>:
+<ul>
+<li>an on-machine agent kills a process that hasn't reported alive for five minutes, or processed nothing for ten;</li>
+<li>a wrapper restarts it: <code>while true; do run &amp;&amp; break; done</code>;</li>
+<li>in the cloud, an <strong>autohealing policy</strong> recreates a VM or container that fails a health check.</li>
+</ul>
+</li>
+<li>This doesn't solve throttling or moving work to new machines.</li>
+</ul>
+<h4 id="automated-scheduling">Automated scheduling</h4>
+<ul>
+<li>A central service knows all machines, picks free ones on demand, and deploys your binary. This replaces the sign-up file and recalls time-sharing systems.</li>
+<li>Combine it with failure handling:
+<ul>
+<li>scan machine logs for bad health (mass disk read errors);</li>
+<li>stop scheduling there and flag it for repair;</li>
+<li>try automatic fixes first (reboot, disk scan).</li>
+</ul>
+</li>
+<li>When a machine breaks, the scheduler allocates a new one and restarts the work there.</li>
+<li>SFTP and SSH suit one machine; hundreds or thousands need automation.</li>
+</ul>
+<h3 id="containerisation-and-multitenancy">Containerisation and multitenancy</h3>
+<ul>
+<li>One program per machine wastes resources, for three reasons:
+<ul>
+<li>there are more job types than machine types, so machines are provisioned for the largest job;</li>
+<li>machines take months to obtain while needs grow, so new machines are oversized for future growth (less true when renting from a public cloud);</li>
+<li>old machines remain, leaving a heterogeneous fleet.</li>
+</ul>
+</li>
+<li>The fix: each program declares CPU, RAM and disk, and the scheduler <strong>bin-packs</strong> replicas onto the pool.</li>
+</ul>
+<h4 id="my-neighbor-s-dog-barks-in-my-ram">&quot;My neighbor's dog barks in my RAM&quot;</h4>
+<ul>
+<li>This works only if everyone behaves. A job declared at one CPU and 200 MB that grows (through a bug or organically) starves its neighbours:
+<ul>
+<li>CPU overuse causes latency blips for serving jobs;</li>
+<li>RAM overuse causes OOM kills or swap latency. Google always chooses an <strong>OOM kill</strong> and migration over swapping.</li>
+</ul>
+</li>
+<li>Other clashes:
+<ul>
+<li>conflicting dependency versions;</li>
+<li>assumptions about exclusive system resources (<code>/tmp</code>);</li>
+<li><strong>security</strong>: sensitive data must be hidden from co-tenants.</li>
+</ul>
+</li>
+<li>So multitenancy needs <strong>isolation</strong>
+<ul>
+<li>VMs isolate but cost resources and boot time (a full OS), which is poor for small, short batch jobs</li>
+<li>In <strong>2003</strong>, Borg's designers chose <strong>containers</strong>: <strong>cgroups</strong> (contributed by Google engineers to Linux in 2007) plus chroot jails, bind mounts and union or overlay filesystems</li>
+<li>Open source examples are Docker and LMCTFY.</li>
+</ul>
+</li>
+<li>New isolation failures keep appearing
+<ul>
+<li>In <strong>2011</strong>, Borg found <strong>PID space exhaustion</strong> (default 32,000) was an isolation failure, so per-replica process and thread limits were added (see 25.4).</li>
+</ul>
+</li>
+</ul>
+<h4 id="rightsizing-and-autoscaling">Rightsizing and autoscaling</h4>
+<ul>
+<li>The Borg of <strong>2006</strong> scheduled on engineer-supplied replica counts and resource needs
+<ul>
+<li>But humans don't think in these numbers</li>
+<li>Setting them costs time at launch, the cost grows with every service, and programs outgrow their settings until spikes eat the slack and cause an outage.</li>
+</ul>
+</li>
+<li>Automating sizing is surprisingly tricky
+<ul>
+<li>Only recently did <strong>more than half of Borg fleet usage</strong> come under <strong>rightsizing automation</strong></li>
+<li>That covers a larger share of configurations, so most engineers no longer size containers: &quot;easy things should be easy, and complex things should be possible&quot;.</li>
+</ul>
+</li>
+</ul>
+<h3 id="summary">Summary</h3>
+<ul>
+<li>Growth comes along three axes:
+<ul>
+<li>the number of different applications;</li>
+<li>the number of copies of each;</li>
+<li>the size of the largest.</li>
+</ul>
+</li>
+<li>Automation must keep up and grow more involved
+<ul>
+<li>For example, <strong>GPU and TPU</strong> scheduling has been a major Borg change in the past 10 years</li>
+<li>Manual work must be automated before it collapses the organisation.</li>
+</ul>
+</li>
+<li>An example still in progress:
+<ul>
+<li><strong>datacenter turn-up</strong></li>
+<li>Ten years earlier, each datacenter was managed by hand, and turn-up took weeks of risky specialist work</li>
+<li>It is moving to automation with no human intervention.</li>
+</ul>
+</li>
+</ul>
+<p><img src="/book-digest/software-engineering-at-google/img/seag-25-ladder.svg" alt="Taming the compute environment (schematic)" loading="lazy" /></p>
+<h2 id="25-3-writing-software-for-managed-compute">25.3 Writing software for managed compute</h2>
+<h3 id="architecting-for-failure">Architecting for failure</h3>
+<ul>
+<li>An example: validating <strong>one million documents</strong> at one second each takes one machine about <strong>12 days</strong>. Sharding across <strong>200 machines</strong> cuts this to <strong>100 minutes</strong>.</li>
+<li>Borg can kill any worker and move it, for concrete reasons (kernel updates, bad disks, rebalancing), which the author shouldn't need to know
+<ul>
+<li>A new instance must be stamped out automatically, with no human SSH or package installs.</li>
+</ul>
+</li>
+<li><strong>Pets versus cattle</strong> (credited to <strong>Bill Baker</strong> by <strong>Randy Bias</strong>):
+<ul>
+<li><strong>pets</strong> are nursed back to health by panicking humans and are hard to replace, so maintenance grows linearly or superlinearly with the fleet;</li>
+<li><strong>cattle</strong> are named <code>replica001</code> to <code>replica100</code>, and automation replaces failures. Easy stamping-out enables <strong>self-healing</strong>. This applies to containers from images as well as VMs.</li>
+</ul>
+</li>
+<li>Cattle alone isn't enough
+<ul>
+<li>With 200 workers, Borg kills are likely, each adding about 50 minutes if work is assigned statically</li>
+<li>Instead, split the work into <strong>1,000 chunks of 1,000</strong> documents</li>
+<li>Workers report results and pick up the next chunk, so a failure loses at most one chunk</li>
+<li>Google's data processing already assigned work <strong>dynamically</strong>.</li>
+</ul>
+</li>
+<li>For <strong>serving</strong>, Borg gives notice before a planned reschedule
+<ul>
+<li>The container refuses new requests and finishes in-flight ones, and the load balancer must understand &quot;I cannot accept new requests&quot;.</li>
+</ul>
+</li>
+</ul>
+<p><img src="/book-digest/software-engineering-at-google/img/seag-25-chunks.svg" alt="Static versus dynamic work assignment (schematic)" loading="lazy" /></p>
+<h3 id="batch-versus-serving">Batch versus serving</h3>
+<table>
+<thead>
+<tr>
+<th></th>
+<th>Batch job</th>
+<th>Serving job</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Example</td>
+<td>logs analysis, ML model training</td>
+<td>serving search queries from a prebuilt index</td>
+</tr>
+<tr>
+<td>Cares about</td>
+<td><strong>throughput</strong></td>
+<td><strong>latency</strong> per request</td>
+</tr>
+<tr>
+<td>Lifetime</td>
+<td>minutes to hours</td>
+<td>long-lived (restarted with releases)</td>
+</tr>
+<tr>
+<td>Start-up</td>
+<td>short</td>
+<td>may be long</td>
+</tr>
+<tr>
+<td>Failure tolerance</td>
+<td>chunk the work, assign dynamically (<strong>MapReduce</strong>, later <strong>Flume</strong>)</td>
+<td>requests are naturally small, dynamically balanced chunks</td>
+</tr>
+</tbody>
+</table>
+<ul>
+<li>The categories aren't perfect, but they are useful.</li>
+<li>Serving jobs that resist cattle treatment:
+<ul>
+<li><strong>leaders</strong> holding system state in memory or on local disk;</li>
+<li><strong>statically sharded data</strong>, such as 100 servers holding 1% each; one dies and part of the data is unavailable;</li>
+<li>servers known by <strong>hostname</strong>.</li>
+</ul>
+</li>
+</ul>
+<h3 id="managing-state">Managing state</h3>
+<ul>
+<li>Replacing cattle loses in-process state and local disk. Treat local state as <strong>transient</strong> and keep real storage elsewhere. If local state is immutable, failure resistance is easy.</li>
+<li>Is persistent storage cattle too? Yes, through <strong>replication</strong>, much as RAID treats disks as transient
+<ul>
+<li>Data is copied 3 to 5 times with consensus for writes</li>
+<li>This is hard, so Google built specialised storage systems (GFS, Bigtable, Spanner).</li>
+</ul>
+</li>
+<li>Acceptable local state:
+<ul>
+<li><strong>caches</strong>:
+<ul>
+<li>provision the cache for <strong>latency</strong> goals and the core application for <strong>total load</strong>, so losing the cache raises latency but doesn't cause an outage</li>
+<li>How much to spend on that redundancy is a trade-off</li>
+</ul>
+</li>
+<li><strong>warm-up</strong> data pulled from storage to cut latency;</li>
+<li><strong>batched writes</strong>, where losing some data is acceptable (monitoring) or recoverable (re-run a batch chunk). Long computations can <strong>checkpoint</strong> periodically.</li>
+</ul>
+</li>
+</ul>
+<h3 id="connecting-to-a-service">Connecting to a service</h3>
+<ul>
+<li>A hardcoded or configured hostname means your replicas aren't cattle
+<ul>
+<li>Add <strong>indirection</strong>: clients use a durable identifier that the scheduler resolves when it places your job</li>
+<li>Clients look it up at start-up and watch it</li>
+<li>This is <strong>service discovery</strong>, usually bundled with <strong>load balancing</strong>.</li>
+</ul>
+</li>
+<li>Servers may vanish mid-request, so clients must <strong>retry</strong>, even from a server to its database
+<ul>
+<li>Retries need backoff, jitter and graceful degradation, best built into the RPC library (see the SRE book chapter on cascading failures)</li>
+<li>APIs need <strong>idempotency</strong></li>
+<li>A tool for this is <strong>client-assigned identifiers</strong>: a pizza order carries a client ID, and a repeat ID is reported as success, optionally checking that the parameters match.</li>
+</ul>
+</li>
+<li><strong>Duplicate replicas</strong>:
+<ul>
+<li>the scheduler loses contact with a machine, reschedules its work, and the machine returns</li>
+<li>Now two processes think they are <code>replica072</code></li>
+<li>The one the address resolver points to wins, and the other should terminate</li>
+<li>This is another source of duplicate requests.</li>
+</ul>
+</li>
+</ul>
+<h3 id="one-off-code">One-off code</h3>
+<ul>
+<li>Analyses, prototypes and custom pipelines need compute too
+<ul>
+<li>A workstation handles <strong>1 GB</strong> of logs with a short Python script</li>
+<li><strong>1 TB</strong> would take about a day locally, but minutes on a few hundred cores</li>
+<li>For iterative work, the difference may be &quot;done in a day&quot; versus &quot;not done at all&quot;.</li>
+</ul>
+</li>
+<li>The waste worry is a conscious trade-off:
+<ul>
+<li>&quot;it's unlikely that a thousand core hours costs anything close to a day of engineering work&quot;</li>
+<li>Like whiteboard markers (chapter 1), approval processes cost more than they save.</li>
+</ul>
+</li>
+<li>Unlike markers, you can take a thousand machines by accident
+<ul>
+<li>At Google, someone left load testing on a thousand GCE VMs over a holiday, and a new hire's debug binary spawned <strong>8,000 full-machine workers</strong></li>
+<li>Quotas are one answer</li>
+<li>Google instead gives engineers <strong>almost unlimited low-priority batch quota</strong>, because low-priority batch runs effectively free (see 25.4).</li>
+</ul>
+</li>
+</ul>
+<h2 id="25-4-caas-over-time-and-scale">25.4 CaaS over time and scale</h2>
+<h3 id="containers-as-an-abstraction">Containers as an abstraction</h3>
+<ul>
+<li>Containers began as isolation, but they also <strong>abstract</strong> the machine. When machines change, only the container layer (one team) adapts, not every application.</li>
+<li>A <strong>filesystem abstraction</strong> lets you onboard open source software or acquisitions
+<ul>
+<li>Otherwise, a binary expecting <code>/bin/foo/bar</code> forces you to change every machine, fragment the fleet, or modify the software (perhaps impossible under its licence)</li>
+<li>It also lets software <strong>prepackage its dependencies</strong>, instead of sharing machine-installed libraries that make upgrades hard.</li>
+</ul>
+</li>
+<li><strong>Named resources</strong> such as ports and accelerators:
+<ul>
+<li>Borg originally left ports out, so binaries found free ports themselves. <code>PickUnusedPortOrDie</code> has <strong>more than 20,000</strong> uses in Google's C++;</li>
+<li>Docker uses Linux namespaces to give each container a virtual NIC and maps host ports to container ports;</li>
+<li>Kubernetes gives each <strong>pod</strong> a real IP, so any app can use any port. This matters for open source software, which configures ports inconsistently.</li>
+</ul>
+</li>
+</ul>
+<h4 id="containers-and-implicit-dependencies">Containers and implicit dependencies</h4>
+<ul>
+<li><strong>Hyrum's Law</strong> applies strongly: almost everything runs on Borg, and users don't see the filesystem as an API.</li>
+<li><strong>The PID saga</strong>:
+<ul>
+<li>Linux assigns PIDs in <code>[0, PID_MAX − 1]</code>, and PID_MAX can be raised with one config change</li>
+<li>But Borg jobs came to depend on PIDs fitting in five digits</li>
+<li>For example, log storage broke on six-digit PIDs because record names grew too long</li>
+<li>The fix ran in phases:</li>
+</ul>
+<ol>
+<li>a temporary cap on PIDs per container, so one thread-leaking job can't make a machine unusable;</li>
+<li>split thread and process PID spaces, since few depended on the limit for threads; raise it for threads and keep 32,000 for processes;</li>
+<li>introduce <strong>PID namespaces</strong>. But many systems assume <code>{hostname, timestamp, pid}</code> uniquely identifies a process. Finding and fixing them was <strong>still ongoing eight years later</strong>.</li>
+</ol>
+</li>
+<li>The lesson isn't &quot;use PID namespaces&quot;
+<ul>
+<li>Borg's 2003 designers couldn't have foreseen it, and some resources are still under-isolated</li>
+<li><strong>Prefer a container system used by a broad community</strong>, which has already absorbed such lessons.</li>
+</ul>
+</li>
+</ul>
+<div class="callout c-warning"><div class="callout-title">Default value</div><div class="callout-body">
+<p>The chapter gives PID_MAX's default as 32,000. The Linux <code>proc_sys_kernel(5)</code> man page gives the default <code>pid_max</code> as <strong>32768</strong>.</p>
+</div></div>
+<h3 id="one-service-to-rule-them-all">One service to rule them all</h3>
+<ul>
+<li>WorkQueue served some batch jobs in a shared pool, while each serving job had a dedicated pool, like a separate Kubernetes cluster per workload type
+<ul>
+<li><strong>Borg (started 2003)</strong> merged them into <strong>one pool per datacenter</strong>, like one big Kubernetes cluster per location</li>
+<li>There are two gains:</li>
+<li><strong>serving machines become cattle</strong>
+<ul>
+<li>The Borg design doc: &quot;Machines are anonymous: programs don't care which machine they run on as long as it has the right characteristics.&quot; Per-team pools would multiply management overhead and diverge, making fleet-wide changes (new server architecture, datacenter moves) ever harder</li>
+<li>With Borg there is one practice, not <em>n</em></li>
+<li>Exceptions exist, but most engineers never touch non-Borg machines</li>
+</ul>
+</li>
+<li><strong>batch and serving complement each other</strong>
+<ul>
+<li>Serving jobs are overprovisioned for spikes and outages, so a machine fully <em>reserved</em> by serving jobs may be <strong>30% utilised</strong></li>
+<li>Overcommitting serving defeats the slack</li>
+<li>Borg fills the spare <strong>70% with batch</strong>, reclaiming it on demand (freezing for CPU, killing for RAM)</li>
+<li>Batch cares about aggregate throughput and its replicas are cattle</li>
+<li>Either batch runs on free resources, or serving pays only for what it uses</li>
+<li>For Google, batch runs <strong>effectively for free</strong> most of the time.</li>
+</ul>
+</li>
+</ul>
+</li>
+</ul>
+<p><img src="/book-digest/software-engineering-at-google/img/seag-25-pool.svg" alt="Batch soaks up serving slack (schematic)" loading="lazy" /></p>
+<h4 id="multitenancy-for-serving-jobs">Multitenancy for serving jobs</h4>
+<ul>
+<li>Serving needs a discovery service, plus two more things:
+<ul>
+<li><strong>throttled rescheduling</strong>: killing 50% of a batch job's replicas is a blip, but 50% of a serving job's leaves too few to serve traffic;</li>
+<li><strong>warning before kills</strong>: several seconds to finish in-flight requests and refuse new ones.</li>
+</ul>
+</li>
+<li>Many offerings split batch (a shared pool) from serving (dedicated stable pools). Both benefit from being cattle either way.</li>
+</ul>
+<h3 id="submitted-configuration">Submitted configuration</h3>
+<ul>
+<li>Borg receives job configuration via <strong>RPC</strong>
+<ul>
+<li>Running the CLI from docs or memory decays (chapter 3)</li>
+<li>A local wrapper script is better, but still inferior to a <strong>dedicated configuration language</strong>.</li>
+</ul>
+</li>
+<li>Services grow in several ways:
+<ul>
+<li>across <strong>multiple datacenters</strong> (user affinity, failure resistance);</li>
+<li>into <strong>staging and development</strong> environments;</li>
+<li>with <strong>attached services</strong>, such as memcached.</li>
+</ul>
+</li>
+<li>A standard language expresses standard operations, such as &quot;update to the new binary, taking down no more than 5% of capacity at a time&quot;
+<ul>
+<li>It also gives <strong>shared configuration</strong> others can include</li>
+<li>If every team hand-rolls memcached, swapping implementations (for performance or licensing) or pushing a security fix becomes very hard</li>
+<li>It is also a prerequisite for deployment automation (chapter 24).</li>
+</ul>
+</li>
+</ul>
+<h2 id="25-5-choosing-a-compute-service">25.5 Choosing a compute service</h2>
+<ul>
+<li>Few organisations will build their own as Google did. Options include:
+<ul>
+<li>open source <strong>Kubernetes</strong> or <strong>Mesos</strong>, or at a higher level <strong>OpenWhisk</strong> or <strong>Knative</strong>;</li>
+<li>managed cloud services: GCP Managed Instance Groups, AWS EC2 autoscaling, managed containers (AKS, GKE), and serverless (AWS Lambda, Google Cloud Functions).</li>
+</ul>
+</li>
+<li><strong>Lock-in is high</strong>:
+<ul>
+<li>Hyrum's Law makes code exploit every property: teams tweak VM images or call cluster-manager APIs. If the platform allows pets, teams make pets, and moving to cattle gets hard;</li>
+<li><strong>the shell example</strong>:
+<ul>
+<li>Borg ran user commands as <code>/usr/bin/bash -c $USER_COMMAND</code>, so shell scripts worked</li>
+<li>To save memory at scale, it switched to <code>ash</code></li>
+<li>But some memory-conscious teams had already replaced <code>bash</code> in their filesystem overlays with tiny custom &quot;execute the second argument&quot; code</li>
+<li>Under <code>ash</code>, which they hadn't replaced, their memory rose, alerts fired, the change was rolled back, and there was &quot;a certain amount of unhappiness&quot;</li>
+</ul>
+</li>
+<li>an ecosystem of helper tools grows around any service (logging, monitoring, debugging, alerting, visualisation, analysis, config languages, UIs), and all must be rewritten on a switch
+<ul>
+<li>Even listing them is hard.</li>
+</ul>
+</li>
+</ul>
+</li>
+<li>The chapter's footnote: <code>while true; do ./my_binary; done</code> is actively harmful under Borg, because it hides failures from Borg's own handling.</li>
+</ul>
+<h3 id="centralisation-versus-customisation">Centralisation versus customisation</h3>
+<ul>
+<li>For management overhead and efficiency, the best path is <strong>one CaaS for the whole fleet</strong>, with only its tools. That is Google's approach with Borg.</li>
+<li><strong>Customisation needs</strong> grow:
+<ul>
+<li><strong>Google Compute Engine (2012)</strong>:
+<ul>
+<li>each customer VM ran in a Borg container, but customers don't treat VMs as cattle (&quot;my mail server is not interchangeable with your graphics rendering job&quot;)</li>
+<li>Cloud built <strong>live migration</strong> (copy a VM to another machine and switch traffic without noticeable downtime; it also allows host patching without disruption, where other vendors send maintenance notices)</li>
+<li>Borg stopped killing VM containers at will and tuned scheduling to reduce rescheduling risk</li>
+<li>These changes applied only to cloud machines, a small but real bifurcation</li>
+<li>Customers who opt out of live migration get notices, and Borg avoids evicting them</li>
+</ul>
+</li>
+<li><strong>Search (around 2011)</strong>:
+<ul>
+<li>a container serving the less-accessed index from local disks took hours to fill</li>
+<li>Borg rescheduled a container whenever any of its disks failed, and spinning disks fail often, so availability suffered badly</li>
+<li>Borg let containers handle disk failure themselves, and Search adapted to partial data loss.</li>
+</ul>
+</li>
+</ul>
+</li>
+<li>More bifurcations followed (filesystem shape and access, memory control, CPU and memory locality, special hardware, scheduling constraints)
+<ul>
+<li>Borg's API grew unwieldy, with unpredictable and hard-to-test combinations</li>
+<li>Does Cloud's eviction treatment plus Search's disk treatment do the &quot;expected&quot; thing? It wasn't clear what &quot;expected&quot; meant.</li>
+</ul>
+</li>
+<li>After <strong>2012</strong>, Borg cleaned up its API
+<ul>
+<li>Some features were unused, which shows the value of tracking feature usage</li>
+<li>Worse, power-user features had spread through copied configs, so <strong>allowlisting</strong> marked them power-user-only</li>
+<li>The cleanup is still ongoing; labels for container groups aren't fully done</li>
+<li>Kubernetes learned from this and started cleaner, labels included, but now faces similar issues with broad adoption.</li>
+</ul>
+</li>
+<li>In the end it comes down to hard calls: expand the explicit (or worse, implicit) API for one user, or inconvenience them to keep coherence?</li>
+</ul>
+<h3 id="level-of-abstraction-serverless">Level of abstraction: serverless</h3>
+<ul>
+<li>More abstraction isn't simply better
+<ul>
+<li>Between bare-metal pets and container cattle sit VM offerings, from IaaS (GCE, EC2) to heavier container substitutes with autoscaling and rightsizing.</li>
+</ul>
+</li>
+<li>Google's view:
+<ul>
+<li><strong>cattle is the way to manage at scale</strong></li>
+<li>Even one pet per team per datacenter grows management superlinearly</li>
+<li>Once you choose cattle, <strong>containers</strong> are natural: lighter, faster to start, and able to open holes for special hardware</li>
+<li><strong>VMs as cattle</strong> win when you need diverse operating systems, or have existing VM expertise and workloads.</li>
+</ul>
+</li>
+</ul>
+<h4 id="what-is-serverless">What is serverless?</h4>
+<ul>
+<li>With a common HTTP framework (inversion of control), teams write only <strong>handlers</strong>
+<ul>
+<li>In Borg, each team runs replicated framework servers and scales them, with a minimum presence (Google usually assumes at least <strong>three replicas per datacenter</strong>).</li>
+</ul>
+</li>
+<li>Alternatively, make the <strong>framework servers multitenant</strong>:
+<ul>
+<li>load and unload teams' action code dynamically and route requests to servers that have it</li>
+<li>Teams run no servers, hence &quot;serverless&quot;</li>
+<li>FaaS and PaaS are related, with blurred boundaries.</li>
+</ul>
+</li>
+<li>Compared with &quot;VMs as pets&quot;, serverless is a revolution. But the fair comparison is with <strong>persistent containers</strong> (Borg, Kubernetes, Mesosphere).</li>
+</ul>
+<h4 id="pros-and-cons">Pros and cons</h4>
+<ul>
+<li><strong>Truly stateless</strong>
+<ul>
+<li>code is required: no user VMs, no Spanner, no local state across requests, and no start-up warm-up or termination grace</li>
+<li>Most organisations need state, so they add managed databases or run both container and serverless platforms</li>
+<li>Many serverless offerings sit on other layers: <strong>AppEngine on Borg</strong>, <strong>Knative on Kubernetes</strong>, <strong>Lambda on EC2</strong>.</li>
+</ul>
+</li>
+<li><strong>Low traffic</strong>: serverless can <strong>scale to zero</strong>, so cost follows traffic. A Kubernetes replicated container can't, so availability has a floor cost.</li>
+<li><strong>Very high traffic</strong>: physical limits apply either way; 100,000 cores need 100,000 physical cores. In the middle, both scale, with serverless more reactive and granular.</li>
+<li><strong>Loss of control</strong>:
+<ul>
+<li>less to manage, but missing features hurt</li>
+<li>For example, the <strong>Google Code Jam</strong> team, on AppEngine, scripted an artificial traffic spike minutes before contests to warm instances, which is the kind of hack serverless should remove.</li>
+</ul>
+</li>
+</ul>
+<h4 id="the-trade-off">The trade-off</h4>
+<ul>
+<li>Google didn't invest heavily in serverless
+<ul>
+<li>Borg already offers most of the benefits (autoscaling, frameworks, deployment, unified logging and monitoring), but not scale-to-zero</li>
+<li>Most of Google's footprint is high-traffic, so overprovisioning small services is cheap</li>
+<li>Many workloads can't be stateless (GCE, BigQuery, Spanner, slow-warming search servers), so one unified architecture wins.</li>
+</ul>
+</li>
+<li>That isn't right for everyone: others succeed with mixed or purely serverless architectures and third-party storage.</li>
+<li>Serverless appeals most to <strong>small organisations or teams</strong>
+<ul>
+<li>A shared cluster amortises only if truly shared, so a single team is better off on Lambda or Cloud Run than running its own GKE or AKS cluster</li>
+<li>As you grow you may outgrow it, so prefer services with a <strong>break-out path</strong> (Knative to Kubernetes).</li>
+</ul>
+</li>
+</ul>
+<table>
+<thead>
+<tr>
+<th>Option</th>
+<th>Gains</th>
+<th>Costs</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Pets (hand-managed VMs or machines)</td>
+<td>familiar, full control</td>
+<td>management grows superlinearly</td>
+</tr>
+<tr>
+<td>Persistent containers (Borg, Kubernetes)</td>
+<td>cattle, efficiency, handles stateful work</td>
+<td>can't scale to zero; you run the cluster</td>
+</tr>
+<tr>
+<td>Serverless (Lambda, Cloud Run, Knative)</td>
+<td>vendor takes most overhead; scales to zero</td>
+<td>stateless only; less control; may be outgrown</td>
+</tr>
+</tbody>
+</table>
+<h3 id="public-versus-private">Public versus private</h3>
+<ul>
+<li>Early on, you built CaaS yourself; the only choice was owning or renting machines.</li>
+<li><strong>Public cloud</strong>
+<ul>
+<li>outsources management overhead to experts who share their expertise across customers, at a markup</li>
+<li>Scaling gets easier as abstraction rises: from signing colocation contracts, to running a CLI for VMs, to autoscaling</li>
+<li>That matters for young products that can't predict demand.</li>
+</ul>
+</li>
+<li><strong>Lock-in fear</strong>: prices rise or providers fail. <strong>Zimki</strong>, an early serverless JavaScript PaaS, shut down in <strong>2007</strong> with three months' notice.</li>
+<li>Mitigations:
+<ul>
+<li>use clouds running <strong>open source</strong> architectures (Kubernetes), though Hyrum's Law still creeps in;</li>
+<li>run a higher-level open source layer (OpenWhisk, Knative) on low-level cloud (EC2), and take your tweaks with you;</li>
+<li>go <strong>multicloud</strong> (say, GKE and AKS), which eases exit and discourages provider-specific dependencies;</li>
+<li>go <strong>hybrid</strong>: private infrastructure plus public cloud, for example for overflow. This needs the same open source compute stack in both.</li>
+</ul>
+</li>
+<li>Multicloud and hybrid both need good network connectivity and common APIs.</li>
+</ul>
+<h2 id="25-6-conclusion">25.6 Conclusion</h2>
+<ul>
+<li>A single, well-designed common compute infrastructure (say, one or a few shared Kubernetes clusters per region) brings efficiency in management and resources, plus shared tooling
+<ul>
+<li>Containers enable both machine sharing and a resilient abstraction over the OS.</li>
+</ul>
+</li>
+<li>Use the <strong>cattle</strong> model: replaceable nodes scale to thousands, which means treating local storage as ephemeral and avoiding hardcoded hostnames.</li>
+<li>Google is satisfied with its choice, but others will choose from pets, cattle or serverless, managed or open source, as a complex trade-off.</li>
+</ul>
+<h2 id="summary-points">Summary points</h2>
+<ul>
+<li>Scale requires a common infrastructure for running production workloads.</li>
+<li>A compute solution can provide a standardised, stable abstraction and environment for software.</li>
+<li>Software needs to be adapted to a distributed, managed compute environment.</li>
+<li>Choose the organisation's compute solution thoughtfully, at the right level of abstraction.</li>
+</ul>
+<details class="callout c-note"><summary>Terms to carry forward</summary><div class="callout-body">
+<ul>
+<li><strong>CaaS</strong>: Compute as a Service.</li>
+<li><strong>Borg</strong>: Google's cluster manager; <strong>Global WorkQueue</strong>: its batch precursor.</li>
+<li><strong>Bin-packing / multitenancy / isolation</strong>.</li>
+<li><strong>cgroups, containers vs VMs</strong>.</li>
+<li><strong>Rightsizing / autoscaling / autohealing</strong>.</li>
+<li><strong>Pets vs cattle</strong>.</li>
+<li><strong>Batch vs serving jobs</strong>.</li>
+<li><strong>Service discovery / idempotency / client-assigned IDs</strong>.</li>
+<li><strong>Serverless (FaaS, PaaS)</strong>; <strong>scale to zero</strong>.</li>
+<li><strong>Multicloud / hybrid cloud / live migration</strong>.</li>
+</ul>
+</div></details>
+<h2 id="q-a">Q&amp;A</h2>
+<h2 id="source">Source</h2>
+<ul>
+<li>Onufry Wojtaszczyk, chapter 25 &quot;Compute as a Service&quot;, in <em>Software Engineering at Google</em> (O'Reilly, 2020): <a href="https://abseil.io/resources/swe-book/html/ch25.html" target="_blank" rel="noopener noreferrer">https://abseil.io/resources/swe-book/html/ch25.html</a> (CC BY-NC-ND 4.0)</li>
+<li>Abhishek Verma et al., &quot;Large-scale cluster management at Google with Borg&quot;, EuroSys 2015: <a href="https://research.google/pubs/large-scale-cluster-management-at-google-with-borg/" target="_blank" rel="noopener noreferrer">https://research.google/pubs/large-scale-cluster-management-at-google-with-borg/</a></li>
+<li>Randy Bias, &quot;The History of Pets vs Cattle and How to Use the Analogy Properly&quot;: <a href="http://cloudscaling.com/blog/cloud-computing/the-history-of-pets-vs-cattle/" target="_blank" rel="noopener noreferrer">http://cloudscaling.com/blog/cloud-computing/the-history-of-pets-vs-cattle/</a></li>
+<li>Google SRE book, &quot;Addressing Cascading Failures&quot;: <a href="https://sre.google/sre-book/addressing-cascading-failures/" target="_blank" rel="noopener noreferrer">https://sre.google/sre-book/addressing-cascading-failures/</a></li>
+<li>Linux man page <code>proc_sys_kernel(5)</code> (default <code>pid_max</code> 32768): <a href="https://man7.org/linux/man-pages/man5/proc_sys_kernel.5.html" target="_blank" rel="noopener noreferrer">https://man7.org/linux/man-pages/man5/proc_sys_kernel.5.html</a></li>
+<li>BigQuery: <a href="https://cloud.google.com/bigquery" target="_blank" rel="noopener noreferrer">https://cloud.google.com/bigquery</a></li>
+<li>Papers cited without URLs in the chapter:
+<ul>
+<li>Dean and Ghemawat, &quot;MapReduce&quot; (OSDI 2004)</li>
+<li>Chambers et al., &quot;FlumeJava&quot; (PLDI 2010)</li>
+<li>Ghemawat et al., &quot;The Google File System&quot; (SOSP 2003)</li>
+<li>Chang et al., &quot;Bigtable&quot; (OSDI 2006)</li>
+<li>Corbett et al., &quot;Spanner&quot; (OSDI 2012)</li>
+<li>Adya et al., &quot;Auto-sharding for datacenter applications&quot; (OSDI 2019).</li>
+</ul>
+</li>
+<li>Own-words summary, read in the free online edition. The chapter has no figures; the three diagrams are drawn from the text.</li>
+</ul>
+<h2 id="related">Related</h2>
+<ul>
+<li><a href="/book-digest/software-engineering-at-google/seag-01-what-is-software-engineering/">Software Engineering at Google 1: What Is Software Engineering?</a></li>
+<li><a href="/book-digest/software-engineering-at-google/seag-21-dependency-management/">Software Engineering at Google 21: Dependency Management</a></li>
+<li><a href="/book-digest/software-engineering-at-google/seag-24-continuous-delivery/">Software Engineering at Google 24: Continuous Delivery</a></li>
+</ul>
+<nav class="pager"><a href="/book-digest/software-engineering-at-google/seag-24-continuous-delivery/">&larr; Software Engineering at Google 24: Continuous Delivery</a><a href="/book-digest/software-engineering-at-google/">Contents</a><a href="/book-digest/software-engineering-at-google/seag-26-afterword/">Software Engineering at Google 26: Afterword &rarr;</a></nav></main>
+<style>
+main img{cursor:zoom-in}
+#zb{position:fixed;inset:0;background:rgba(0,0,0,.92);z-index:9999;display:none;touch-action:none;overflow:hidden}
+#zb img{position:absolute;left:0;top:0;transform-origin:0 0;max-width:none;background:#fff;border-radius:6px;user-select:none;-webkit-user-drag:none;cursor:grab}
+#zx{position:fixed;top:10px;right:12px;z-index:10000;display:none;font:600 15px system-ui;color:#fff;background:rgba(255,255,255,.18);border:0;border-radius:20px;padding:8px 14px}
+</style>
+<div id="zb"></div><button id="zx" aria-label="Close">Close</button>
+<script>
+(function(){
+var zb=document.getElementById('zb'),zx=document.getElementById('zx'),im=null,s=1,x=0,y=0,mn=1,P={},d0=0,s0=1,last=0,moved=false;
+function ap(){im.style.transform='translate('+x+'px,'+y+'px) scale('+s+')';}
+function fit(){var W=zb.clientWidth,H=zb.clientHeight,w=im.naturalWidth||W,h=im.naturalHeight||H;mn=Math.min(W/w,H/h,1);im.style.width=w+'px';im.style.height=h+'px';s=mn;x=(W-w*s)/2;y=(H-h*s)/2;ap();}
+function clamp(){var W=zb.clientWidth,H=zb.clientHeight,w=im.naturalWidth*s,h=im.naturalHeight*s;x=w<=W?(W-w)/2:Math.min(0,Math.max(W-w,x));y=h<=H?(H-h)/2:Math.min(0,Math.max(H-h,y));}
+function zoomAt(cx,cy,ns){ns=Math.max(mn,Math.min(ns,mn*8));x=cx-(cx-x)*ns/s;y=cy-(cy-y)*ns/s;s=ns;clamp();ap();}
+function open(src,alt){im=new Image();im.alt=alt||'';im.draggable=false;zb.innerHTML='';zb.appendChild(im);zb.style.display='block';zx.style.display='block';document.body.style.overflow='hidden';im.onload=fit;im.src=src;if(im.complete&&im.naturalWidth)fit();}
+function close(){zb.style.display='none';zx.style.display='none';zb.innerHTML='';document.body.style.overflow='';P={};}
+document.addEventListener('click',function(e){var t=e.target;if(t.tagName==='IMG'&&t.closest('main')&&zb.style.display!=='block'){e.preventDefault();open(t.currentSrc||t.src,t.alt);}});
+zx.addEventListener('click',close);
+document.addEventListener('keydown',function(e){if(e.key==='Escape')close();});
+zb.addEventListener('wheel',function(e){e.preventDefault();zoomAt(e.clientX,e.clientY,s*(e.deltaY<0?1.15:1/1.15));},{passive:false});
+zb.addEventListener('pointerdown',function(e){zb.setPointerCapture(e.pointerId);P[e.pointerId]={x:e.clientX,y:e.clientY};moved=false;var k=Object.keys(P);if(k.length===2){var a=P[k[0]],b=P[k[1]];d0=Math.hypot(a.x-b.x,a.y-b.y);s0=s;}});
+zb.addEventListener('pointermove',function(e){if(!P[e.pointerId])return;var k=Object.keys(P),o=P[e.pointerId];if(k.length===1){x+=e.clientX-o.x;y+=e.clientY-o.y;if(Math.abs(e.clientX-o.x)+Math.abs(e.clientY-o.y)>2)moved=true;P[e.pointerId]={x:e.clientX,y:e.clientY};clamp();ap();}else if(k.length===2){P[e.pointerId]={x:e.clientX,y:e.clientY};var a=P[k[0]],b=P[k[1]];moved=true;zoomAt((a.x+b.x)/2,(a.y+b.y)/2,s0*Math.hypot(a.x-b.x,a.y-b.y)/d0);}});
+function up(e){if(!P[e.pointerId])return;var wasOne=Object.keys(P).length===1;delete P[e.pointerId];if(wasOne&&!moved){var n=Date.now();if(n-last<300){zoomAt(e.clientX,e.clientY,s>mn*1.5?mn:mn*3);last=0;}else last=n;}}
+zb.addEventListener('pointerup',up);zb.addEventListener('pointercancel',function(e){delete P[e.pointerId];});
+})();
+</script>
+<script>
+(function(){var d=document.documentElement,b=document.getElementById('th');if(!b)return;
+var mq=window.matchMedia?matchMedia('(prefers-color-scheme: dark)'):null;
+function cur(){return d.getAttribute('data-theme')||(mq&&mq.matches?'dark':'light');}
+function lab(){b.textContent=cur()==='dark'?'Light':'Dark';}
+b.addEventListener('click',function(){var n=cur()==='dark'?'light':'dark';d.setAttribute('data-theme',n);try{localStorage.setItem('theme',n);}catch(e){}lab();});
+if(mq&&mq.addEventListener)mq.addEventListener('change',lab);lab();})();
+</script>
+<script>
+(function(){
+var h=document.documentElement;
+if(!/(^|\s)k(\s|$)/.test(h.className))return;
+try{
+var main=document.querySelector('main');if(!main)return;
+var G=32,W=0,PH=0,pg=0,np=1,fs=1.25,KEY='kpg:'+location.pathname,tm=null;
+function ls(k,v){try{if(v===undefined)return localStorage.getItem(k);localStorage.setItem(k,v);}catch(e){}return null;}
+var s0=parseFloat(ls('kfs'));if(s0>0.8&&s0<2.6)fs=s0;
+var kpn=main.querySelector('#kpn'),dP=kpn?kpn.getAttribute('data-prev'):'',dN=kpn?kpn.getAttribute('data-next'):'',lP=kpn?kpn.getAttribute('data-pl'):'',lN=kpn?kpn.getAttribute('data-nl'):'';
+var kp=document.createElement('div');kp.id='kp';
+while(main.firstChild)kp.appendChild(main.firstChild);
+main.appendChild(kp);
+var f=document.createElement('div');f.id='kf';
+// One bar at the top, so the whole screen below it is for reading: the site's own links (Index, Contents) first, then the page controls
+var nav='',tl=document.querySelectorAll('.top a.btn');
+for(var t=0;t<tl.length;t++){if(tl[t].id==='kt'||tl[t].getAttribute('aria-label'))continue;nav+='<a href="'+tl[t].getAttribute('href')+'">'+(tl[t].textContent||'').replace(/^\s*\u2630\s*/,'')+'</a>';}
+f.innerHTML=nav+'<button id="kfm" type="button">A&minus;</button><button id="kfp" type="button">A+</button><button id="kpv" type="button">&lsaquo; Back</button><span id="kn">1 / 1</span><button id="knx" type="button">Next &rsaquo;</button><a href="?kindle=0">Exit</a>';
+main.parentNode.insertBefore(f,main);
+h.className+=' kp';
+var kn=document.getElementById('kn'),bp=document.getElementById('kpv'),bn=document.getElementById('knx');
+function lay(keep){
+  var fr=np>1?pg/(np-1):0;
+  document.body.style.height=window.innerHeight+'px';
+  document.body.style.fontSize=fs+'em';
+  var cs=getComputedStyle(main);
+  W=Math.floor(main.clientWidth-parseFloat(cs.paddingLeft)-parseFloat(cs.paddingRight));
+  PH=Math.floor(main.clientHeight-parseFloat(cs.paddingTop)-parseFloat(cs.paddingBottom));
+  if(W<100||PH<100)return;
+  kp.style.width=W+'px';kp.style.height=PH+'px';
+  kp.style.webkitColumnWidth=W+'px';kp.style.columnWidth=W+'px';
+  kp.style.webkitColumnGap=G+'px';kp.style.columnGap=G+'px';
+  var im=kp.getElementsByTagName('img');
+  for(var i=0;i<im.length;i++)im[i].style.maxHeight=(PH-12)+'px';
+  var r0=kp.getBoundingClientRect().left,le=kp.lastElementChild,rt=le?le.getBoundingClientRect().right-r0:0;
+  var w=Math.max(kp.scrollWidth,rt);
+  np=Math.max(1,Math.ceil((w+G-4)/(W+G)));
+  pg=keep===false?pg:Math.round(fr*(np-1));
+  pg=Math.max(0,Math.min(np-1,pg));
+}
+function show(){
+  var tx='translateX('+(-pg*(W+G))+'px)';
+  kp.style.webkitTransform=tx;kp.style.transform=tx;
+  kn.textContent=(pg+1)+' / '+np;
+  bp.disabled=pg<=0&&!dP;bn.disabled=pg>=np-1&&!dN;
+  bp.innerHTML=(pg<=0&&dP)?'&lsaquo; Previous '+lP:'&lsaquo; Back';
+  bn.innerHTML=(pg>=np-1&&dN)?'Next '+lN+' &rsaquo;':'Next &rsaquo;';
+  main.scrollLeft=0;main.scrollTop=0;window.scrollTo(0,0);
+  ls(KEY,np>1?String(pg/(np-1)):'0');
+}
+function go(n){pg=Math.max(0,Math.min(np-1,n));show();}
+// At the last page Next goes on to the next chapter (or the next book); at the first page Back goes to the end of the previous one
+function leave(href,toEnd){try{var u=document.createElement('a');u.href=href;ls('kpg:'+u.pathname,toEnd?'1':'0');}catch(e){}location.href=href;}
+function nextP(){if(pg<np-1)go(pg+1);else if(dN)leave(dN,false);}
+function prevP(){if(pg>0)go(pg-1);else if(dP)leave(dP,true);}
+function sched(){clearTimeout(tm);tm=setTimeout(function(){lay(true);show();},60);}
+function toId(id){
+  var el=id&&document.getElementById(id);if(!el)return false;
+  var d=el.getBoundingClientRect().left-kp.getBoundingClientRect().left;
+  go(Math.floor((d+2)/(W+G)));return true;
+}
+function closest(n,sel){
+  var m=Element.prototype.matches||Element.prototype.webkitMatchesSelector||Element.prototype.msMatchesSelector;
+  while(n&&n.nodeType===1){if(m.call(n,sel))return n;n=n.parentNode;}
+  return null;
+}
+lay(false);
+var hid=location.hash?decodeURIComponent(location.hash.slice(1)):'';
+if(!(hid&&toId(hid))){
+  var sv=parseFloat(ls(KEY));
+  if(sv>=0&&sv<=1)pg=Math.round(sv*(np-1));
+  show();
+}
+document.addEventListener('click',function(e){
+  var n=e.target,a=closest(n,'a[href^="#"]');
+  if(a&&closest(a,'#kp')){e.preventDefault();toId(decodeURIComponent(a.getAttribute('href').slice(1)));return;}
+  if(closest(n,'a,button,summary,input,#kf,#zb,#zx,.top')||n.tagName==='IMG')return;
+  if(e.clientX/window.innerWidth<0.3)prevP();else nextP();
+});
+bp.addEventListener('click',prevP);
+bn.addEventListener('click',nextP);
+document.getElementById('kfm').addEventListener('click',function(){fs=Math.max(0.9,Math.round((fs-0.1)*10)/10);ls('kfs',String(fs));lay(true);show();});
+document.getElementById('kfp').addEventListener('click',function(){fs=Math.min(2.4,Math.round((fs+0.1)*10)/10);ls('kfs',String(fs));lay(true);show();});
+document.addEventListener('keydown',function(e){
+  var k=e.key;
+  if(k==='ArrowRight'||k==='PageDown'||k===' ')nextP();
+  else if(k==='ArrowLeft'||k==='PageUp')prevP();
+});
+main.addEventListener('scroll',function(){main.scrollLeft=0;main.scrollTop=0;});
+window.addEventListener('resize',sched);window.addEventListener('orientationchange',sched);window.addEventListener('load',sched);
+document.addEventListener('toggle',sched,true);
+kp.addEventListener('load',function(e){if(e.target&&e.target.tagName==='IMG')sched();},true);
+}catch(err){h.className=h.className.replace(/(^|\s)kp(\s|$)/,' ');}
+})();
+</script></body></html>

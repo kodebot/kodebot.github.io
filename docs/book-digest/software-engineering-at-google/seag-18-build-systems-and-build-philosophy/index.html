@@ -1,0 +1,657 @@
+<!doctype html>
+<html lang="en-GB"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex,nofollow,noarchive,nosnippet">
+<meta name="referrer" content="no-referrer">
+<title>Software Engineering at Google 18: Build Systems and Build Philosophy</title>
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/book-digest/style.css">
+<script>
+(function(){var d=document.documentElement,q=location.search,m=null;
+try{var th=localStorage.getItem('theme');if(th=='dark'||th=='light')d.setAttribute('data-theme',th);}catch(e){}
+try{if(/[?&]kindle=1/.test(q)){localStorage.setItem('kmode','1');document.cookie='kmode=1;path=/book-digest;max-age=31536000';}
+else if(/[?&]kindle=0/.test(q)){localStorage.setItem('kmode','0');document.cookie='kmode=0;path=/book-digest;max-age=31536000';}}catch(e){}
+try{m=localStorage.getItem('kmode');}catch(e){}
+if(m===null){var c=document.cookie.match(/(?:^|; )kmode=(\d)/);if(c)m=c[1];}
+if(/[?&]kindle=1/.test(q))m='1';else if(/[?&]kindle=0/.test(q))m='0';
+if(m==='1'||(m!=='0'&&/Kindle|Silk|KF[A-Z]{2,}|Kobo/i.test(navigator.userAgent))){d.className+=' k';d.setAttribute('data-theme','light');}})();
+</script></head><body>
+<div class="top"><a class="btn" href="/book-digest/">&#9776; Index</a><a class="btn" href="/book-digest/software-engineering-at-google/">Contents</a><span class="ttl">Software Engineering At Google</span><span class="sp"></span><a class="btn" href="/book-digest/software-engineering-at-google/seag-17-code-search/" aria-label="Previous">&lsaquo; Prev</a><a class="btn" href="/book-digest/software-engineering-at-google/seag-19-critique-googles-code-review-tool/" aria-label="Next">Next &rsaquo;</a><button class="btn" id="th" type="button" title="Switch between light and dark theme">Dark</button><a class="btn" id="kt" href="?kindle=1" title="Page-turning view for e-readers">Kindle</a></div>
+<main>
+<div id="kpn" hidden data-prev="/book-digest/software-engineering-at-google/seag-17-code-search/" data-pl="chapter" data-next="/book-digest/software-engineering-at-google/seag-19-critique-googles-code-review-tool/" data-nl="chapter"></div><h1 id="software-engineering-at-google-18-build-systems-and-build-philosophy">Software Engineering at Google 18: Build Systems and Build Philosophy</h1>
+<p>Source: Erik Kuefler (author), Lisa Carey (editor), <em>Software Engineering at Google</em> (O'Reilly, 2020), chapter 18. Previous: <a href="/book-digest/software-engineering-at-google/seag-17-code-search/">Software Engineering at Google 17: Code Search</a>. Next: <a href="/book-digest/software-engineering-at-google/seag-19-critique-googles-code-review-tool/">Software Engineering at Google 19: Critique, Google's Code Review Tool</a>.</p>
+<div class="callout c-abstract"><div class="callout-title">Takeaways</div><div class="callout-body">
+<ul>
+<li>A build system turns source into binaries and should be <strong>fast</strong> and <strong>correct</strong> (same inputs, same result, any machine). Google's <strong>Blaze</strong> (open-sourced as <strong>Bazel</strong> in 2015) refuses to trade one for the other.</li>
+<li>Compilers and shell scripts break down as code, languages, people and machines multiply; managing <strong>dependencies</strong> is the core job.</li>
+<li><strong>Task-based</strong> systems (Ant, Maven, Gradle) give engineers too much power: the system can't safely parallelise, build incrementally, or debug scripts.</li>
+<li><strong>Artifact-based</strong> systems (Blaze, Bazel, Pants, Buck) declare <em>what</em> to build and let the system decide <em>how</em>: a functional model that enables parallelism, caching, sandboxing, hermetic tools and <strong>distributed builds</strong>.</li>
+<li>Prefer <strong>fine-grained modules</strong>, minimal visibility, strict transitive dependencies, manually pinned external versions, and the <strong>One-Version Rule</strong>.</li>
+</ul>
+</div></div>
+<h2 id="18-1-purpose-of-a-build-system">18.1 Purpose of a build system</h2>
+<ul>
+<li>Engineers love it:
+<ul>
+<li>in an internal survey <strong>83%</strong> were satisfied with the build system, fourth of 19 tools (average 69%). Ex-Googlers reimplemented Blaze several times (Buck, Pants)</li>
+<li>Google open-sourced <strong>Bazel</strong> in 2015.</li>
+</ul>
+</li>
+<li>Two properties:
+<ul>
+<li><strong>fast</strong>: one command, a binary back in seconds;</li>
+<li><strong>correct</strong>: every developer, every machine, same result for the same inputs.</li>
+</ul>
+</li>
+<li>Most Google builds are triggered <strong>automatically</strong>. Workflows that depend on it:
+<ul>
+<li>build, test and push to production with no human (weekly, daily, or as fast as possible);</li>
+<li>automatic tests when a change is sent for review;</li>
+<li>tests again just before merging to trunk;</li>
+<li>low-level library authors testing across millions of tests and binaries;</li>
+<li>LSCs touching tens of thousands of files, still safely tested.</li>
+</ul>
+</li>
+</ul>
+<h2 id="18-2-what-happens-without-a-build-system">18.2 What happens without a build system?</h2>
+<h3 id="but-all-i-need-is-a-compiler">&quot;But all I need is a compiler!&quot;</h3>
+<pre class="hl"><code><span class="gp">$ </span>javac<span class="w"> </span>*.java
+</code></pre>
+<ul>
+<li>Works for one directory
+<ul>
+<li>It can't find code elsewhere in the filesystem, builds one language only, and knows nothing about ordering multi-language, multi-unit builds or about <strong>external dependencies</strong> (JARs dropped into a <code>lib</code> folder, forgotten and never updated).</li>
+</ul>
+</li>
+</ul>
+<h3 id="shell-scripts-to-the-rescue">Shell scripts to the rescue?</h3>
+<ul>
+<li>Problems pile up:
+<ul>
+<li><strong>tedious</strong>: as much time on scripts as code, hacks on hacks;</li>
+<li><strong>slow</strong>: rebuilding everything every time to avoid stale libraries;</li>
+<li><strong>releases</strong>: remembering jar arguments, uploads, docs and notifications (&quot;maybe this calls for another script...&quot;);</li>
+<li><strong>disaster</strong>: a dead disk; can you recover the same library versions, tool locations and forgotten environment variables?</li>
+<li><strong>new hires</strong>: the same bootstrapping pain; &quot;works on my machine&quot; debugging;</li>
+<li><strong>automation</strong>: a nightly cron build that fails every morning on someone's machine-specific change;</li>
+<li><strong>slowness</strong>: gazing at a holidaying colleague's idle desktop, wishing you could use it.</li>
+</ul>
+</li>
+<li>A compiler suffices for one developer, a few hundred lines and a week or two; once multiple developers and machines are involved, even a perfect script isn't enough.</li>
+</ul>
+<h2 id="18-3-modern-build-systems">18.3 Modern build systems</h2>
+<ul>
+<li>They run the same compilers, but are robust and flexible after years of development. Understand the underlying tools anyway.</li>
+</ul>
+<h3 id="it-s-all-about-dependencies">It's all about dependencies</h3>
+<ul>
+<li>Dependencies on <strong>tasks</strong> (&quot;push the documentation before I mark a release as complete&quot;) and on <strong>artifacts</strong> (&quot;I need the latest computer vision library&quot;)
+<ul>
+<li>internal or external. &quot;I need that before I can have this&quot; is the build system's most fundamental job.</li>
+</ul>
+</li>
+</ul>
+<h3 id="task-based-build-systems">Task-based build systems</h3>
+<ul>
+<li>The unit of work is a <strong>task</strong>, a script that can run any logic and names tasks it depends on
+<ul>
+<li>Ant, Maven, Gradle, Grunt and Rake are task based</li>
+<li>The Ant manual's example (Ant calls tasks &quot;targets&quot;, and commands &quot;tasks&quot;):</li>
+</ul>
+</li>
+</ul>
+<pre class="hl"><code><span class="nt">&lt;project</span><span class="w"> </span><span class="na">name=</span><span class="s">"MyProject"</span><span class="w"> </span><span class="na">default=</span><span class="s">"dist"</span><span class="w"> </span><span class="na">basedir=</span><span class="s">"."</span><span class="nt">&gt;</span>
+<span class="w">  </span><span class="nt">&lt;description&gt;</span>
+<span class="w">    </span>simple<span class="w"> </span>example<span class="w"> </span>build<span class="w"> </span>file
+<span class="w">  </span><span class="nt">&lt;/description&gt;</span>
+<span class="w">  </span><span class="cm">&lt;!-- set global properties for this build --&gt;</span>
+<span class="w">  </span><span class="nt">&lt;property</span><span class="w"> </span><span class="na">name=</span><span class="s">"src"</span><span class="w"> </span><span class="na">location=</span><span class="s">"src"</span><span class="nt">/&gt;</span>
+<span class="w">  </span><span class="nt">&lt;property</span><span class="w"> </span><span class="na">name=</span><span class="s">"build"</span><span class="w"> </span><span class="na">location=</span><span class="s">"build"</span><span class="nt">/&gt;</span>
+<span class="w">  </span><span class="nt">&lt;property</span><span class="w"> </span><span class="na">name=</span><span class="s">"dist"</span><span class="w"> </span><span class="na">location=</span><span class="s">"dist"</span><span class="nt">/&gt;</span>
+
+<span class="w">  </span><span class="nt">&lt;target</span><span class="w"> </span><span class="na">name=</span><span class="s">"init"</span><span class="nt">&gt;</span>
+<span class="w">    </span><span class="cm">&lt;!-- Create the time stamp --&gt;</span>
+<span class="w">    </span><span class="nt">&lt;tstamp/&gt;</span>
+<span class="w">    </span><span class="cm">&lt;!-- Create the build directory structure used by compile --&gt;</span>
+<span class="w">    </span><span class="nt">&lt;mkdir</span><span class="w"> </span><span class="na">dir=</span><span class="s">"${build}"</span><span class="nt">/&gt;</span>
+<span class="w">  </span><span class="nt">&lt;/target&gt;</span>
+
+<span class="w">  </span><span class="nt">&lt;target</span><span class="w"> </span><span class="na">name=</span><span class="s">"compile"</span><span class="w"> </span><span class="na">depends=</span><span class="s">"init"</span>
+<span class="w">        </span><span class="na">description=</span><span class="s">"compile the source"</span><span class="nt">&gt;</span>
+<span class="w">    </span><span class="cm">&lt;!-- Compile the Java code from ${src} into ${build} --&gt;</span>
+<span class="w">    </span><span class="nt">&lt;javac</span><span class="w"> </span><span class="na">srcdir=</span><span class="s">"${src}"</span><span class="w"> </span><span class="na">destdir=</span><span class="s">"${build}"</span><span class="nt">/&gt;</span>
+<span class="w">  </span><span class="nt">&lt;/target&gt;</span>
+
+<span class="w">  </span><span class="nt">&lt;target</span><span class="w"> </span><span class="na">name=</span><span class="s">"dist"</span><span class="w"> </span><span class="na">depends=</span><span class="s">"compile"</span>
+<span class="w">        </span><span class="na">description=</span><span class="s">"generate the distribution"</span><span class="nt">&gt;</span>
+<span class="w">    </span><span class="cm">&lt;!-- Create the distribution directory --&gt;</span>
+<span class="w">    </span><span class="nt">&lt;mkdir</span><span class="w"> </span><span class="na">dir=</span><span class="s">"${dist}/lib"</span><span class="nt">/&gt;</span>
+
+<span class="w">    </span><span class="cm">&lt;!-- Put everything in ${build} into the MyProject-${DSTAMP}.jar file --&gt;</span>
+<span class="w">    </span><span class="nt">&lt;jar</span><span class="w"> </span><span class="na">jarfile=</span><span class="s">"${dist}/lib/MyProject-${DSTAMP}.jar"</span><span class="w"> </span><span class="na">basedir=</span><span class="s">"${build}"</span><span class="nt">/&gt;</span>
+<span class="w">  </span><span class="nt">&lt;/target&gt;</span>
+
+<span class="w">  </span><span class="nt">&lt;target</span><span class="w"> </span><span class="na">name=</span><span class="s">"clean"</span>
+<span class="w">        </span><span class="na">description=</span><span class="s">"clean up"</span><span class="nt">&gt;</span>
+<span class="w">    </span><span class="cm">&lt;!-- Delete the ${build} and ${dist} directory trees --&gt;</span>
+<span class="w">    </span><span class="nt">&lt;delete</span><span class="w"> </span><span class="na">dir=</span><span class="s">"${build}"</span><span class="nt">/&gt;</span>
+<span class="w">    </span><span class="nt">&lt;delete</span><span class="w"> </span><span class="na">dir=</span><span class="s">"${dist}"</span><span class="nt">/&gt;</span>
+<span class="w">  </span><span class="nt">&lt;/target&gt;</span>
+<span class="nt">&lt;/project&gt;</span>
+</code></pre>
+<ul>
+<li><code>depends</code> attributes form an acyclic graph (Figure 18-1). <code>ant dist</code>:
+<ol>
+<li>loads and parses <code>build.xml</code> into the graph;</li>
+<li>finds <code>dist</code>, which depends on <code>compile</code>;</li>
+<li>finds <code>compile</code>, which depends on <code>init</code>;</li>
+<li>finds <code>init</code>, with no dependencies;</li>
+<li>runs <code>init</code>, then <code>compile</code>, then <code>dist</code>.</li>
+</ol>
+</li>
+</ul>
+<p><img src="/book-digest/software-engineering-at-google/img/seag-18-ant.svg" alt="Ant task graph (Figure 18-1, schematic)" loading="lazy" /></p>
+<ul>
+<li>Equivalent to this script:</li>
+</ul>
+<pre class="hl"><code>./createTimestamp.sh
+mkdir<span class="w"> </span>build/
+javac<span class="w"> </span>src/*<span class="w"> </span>-d<span class="w"> </span>build/
+mkdir<span class="w"> </span>-p<span class="w"> </span>dist/lib/
+jar<span class="w"> </span>cf<span class="w"> </span>dist/lib/MyProject-<span class="k">$(</span>date<span class="w"> </span>--iso-8601<span class="k">)</span>.jar<span class="w"> </span>build/*
+</code></pre>
+<ul>
+<li>Gains:
+<ul>
+<li>linked buildfiles across directories, new tasks on old ones, one task name on the command line</li>
+<li>Ant (2000) was largely replaced by Maven and Gradle (automatic external dependencies, no XML), but the nature is the same.</li>
+</ul>
+</li>
+</ul>
+<h4 id="the-dark-side-of-task-based-build-systems">The dark side of task-based build systems</h4>
+<ul>
+<li>Too much power to engineers, too little to the system: it can't know what scripts do.</li>
+<li><strong>Parallelism</strong>:
+<ul>
+<li>if A depends on B and C, can B and C run together? Only if they don't share resources (say, a status file)</li>
+<li>The system can't know, so it risks rare, nasty conflicts or runs single-threaded, wasting cores and ruling out distribution.</li>
+</ul>
+</li>
+<li><strong>Incremental builds</strong>:
+<ul>
+<li>tasks might download changing files or write timestamps, so the system reruns everything. Engineer-specified rerun conditions are tricky (C++ includes need parsing to know what to watch)</li>
+<li>shortcuts cause stale reuse, so people run <code>clean</code> before every build.</li>
+</ul>
+</li>
+<li><strong>Maintaining and debugging scripts</strong>: common bugs:
+<ul>
+<li>B moves its output; A, which relied on it, fails later;</li>
+<li>A needs C's output via B; B drops C, and A breaks;</li>
+<li>a task assumes a tool location or environment variable;</li>
+<li>nondeterminism (downloads, timestamps) makes failures unreproducible;</li>
+<li>B and C both modify a file A needs: a race.</li>
+</ul>
+</li>
+<li>No general fix while engineers run arbitrary code during builds. Reframe the system as producing <strong>artifacts</strong>, not running tasks.</li>
+</ul>
+<h3 id="artifact-based-build-systems">Artifact-based build systems</h3>
+<ul>
+<li>A few system-defined tasks, configured in limited ways. Buildfiles are <strong>declarative manifests</strong> of artifacts, dependencies and limited options
+<ul>
+<li>engineers say <em>what</em>, Blaze decides <em>how</em>: configuring, scheduling, running.</li>
+</ul>
+</li>
+<li><strong>Functional perspective</strong>:
+<ul>
+<li>task-based is like imperative code (Java, C, Python)</li>
+<li>artifact-based is like functional code (Haskell, ML), which compilers can parallelise and reason about. A build is a function from sources and tools to binaries.</li>
+</ul>
+</li>
+</ul>
+<h4 id="getting-concrete-with-bazel">Getting concrete with Bazel</h4>
+<pre class="hl"><code><span class="c1"># BUILD</span>
+<span class="n">java_binary</span><span class="p">(</span>
+    <span class="n">name</span> <span class="o">=</span> <span class="s2">"MyBinary"</span><span class="p">,</span>
+    <span class="n">srcs</span> <span class="o">=</span> <span class="p">[</span><span class="s2">"MyBinary.java"</span><span class="p">],</span>
+    <span class="n">deps</span> <span class="o">=</span> <span class="p">[</span>
+        <span class="s2">":mylib"</span><span class="p">,</span>
+    <span class="p">],</span>
+<span class="p">)</span>
+
+<span class="n">java_library</span><span class="p">(</span>
+    <span class="n">name</span> <span class="o">=</span> <span class="s2">"mylib"</span><span class="p">,</span>
+    <span class="n">srcs</span> <span class="o">=</span> <span class="p">[</span><span class="s2">"MyLibrary.java"</span><span class="p">,</span> <span class="s2">"MyHelper.java"</span><span class="p">],</span>
+    <span class="n">visibility</span> <span class="o">=</span> <span class="p">[</span><span class="s2">"//java/com/example/myproduct:__subpackages__"</span><span class="p">],</span>
+    <span class="n">deps</span> <span class="o">=</span> <span class="p">[</span>
+        <span class="s2">"//java/com/example/common"</span><span class="p">,</span>
+        <span class="s2">"//java/com/example/myproduct/otherlib"</span><span class="p">,</span>
+        <span class="s2">"@com_google_common_guava_guava//jar"</span><span class="p">,</span>
+    <span class="p">],</span>
+<span class="p">)</span>
+</code></pre>
+<ul>
+<li><strong>Targets</strong>
+<ul>
+<li>(<code>java_binary</code>, <code>java_library</code>) each produce an artifact, with <code>name</code>, <code>srcs</code> and <code>deps</code></li>
+<li>Dependencies can be in the same package (<code>:mylib</code>), another package (<code>//java/com/example/common</code>) or external (<code>@com_google_common_guava_guava//jar</code>)</li>
+<li>A source hierarchy is a <strong>workspace</strong>, marked by a <code>WORKSPACE</code> file.</li>
+</ul>
+</li>
+<li><code>bazel build :MyBinary</code> on a clean repository:
+<ol>
+<li>parses every BUILD file into a dependency graph;</li>
+<li>finds MyBinary's transitive dependencies;</li>
+<li>builds (or downloads) them in order, starting each target as soon as its dependencies are done;</li>
+<li>builds MyBinary, linking them in.</li>
+</ol>
+</li>
+<li>Differences from task-based:
+<ul>
+<li>Bazel knows each step only runs the Java compiler, so it <strong>parallelises safely</strong> (an order of magnitude faster on multicore)</li>
+<li>Run it again with no changes and it exits in under a second: outputs depend only on inputs, so unchanged inputs mean reusable outputs</li>
+<li>Change <code>MyBinary.java</code> and only MyBinary rebuilds; change <code>common</code> and <code>common</code>, <code>mylib</code> and MyBinary rebuild, but <code>otherlib</code> doesn't.</li>
+</ul>
+</li>
+</ul>
+<p><img src="/book-digest/software-engineering-at-google/img/seag-18-incremental.svg" alt="Rebuilding only what changed" loading="lazy" /></p>
+<div class="callout c-note"><div class="callout-title">WORKSPACE today</div><div class="callout-body">
+<p>Bazel's own migration guide says the <code>WORKSPACE</code> file is disabled by default in Bazel 8 (late 2024) and removed in Bazel 9 (late 2025), replaced by Bzlmod's <code>MODULE.bazel</code>. The chapter predates this.</p>
+</div></div>
+<h3 id="other-nifty-bazel-tricks">Other nifty Bazel tricks</h3>
+<ul>
+<li><strong>Tools as dependencies</strong>:
+<ul>
+<li>every <code>java_library</code> implicitly depends on a Java compiler (configurable per workspace), fetched if missing</li>
+<li>change it and dependents rebuild. <strong>Toolchains</strong> handle platforms: targets depend on toolchain <em>types</em>, and the workspace picks a toolchain per host and target platform.</li>
+</ul>
+</li>
+<li><strong>Extending the build system</strong>:
+<ul>
+<li>custom <strong>rules</strong> declare input attributes, fixed outputs and <strong>actions</strong></li>
+<li>Each action declares inputs and outputs and runs an executable or writes a string; actions are the lowest composable unit, scheduled and cached by Bazel</li>
+<li>Not foolproof (an action could be nondeterministic), but abuse is pushed down to one level, and rules live in one central place.</li>
+</ul>
+</li>
+<li><strong>Isolating the environment</strong>:
+<ul>
+<li><strong>sandboxing</strong> gives each action a filesystem view of only its declared inputs and its outputs (the chapter cites LXC on Linux, &quot;the same technology behind Docker&quot;)</li>
+<li>undeclared outputs are discarded, and network access can be blocked. Conflicts become impossible.</li>
+</ul>
+</li>
+<li><strong>Deterministic external dependencies</strong>:
+<ul>
+<li>remote files can change, break reproducibility, or be swapped by an attacker (supply-chain attacks)</li>
+<li>Bazel keeps a workspace-wide manifest of <strong>cryptographic hashes</strong>; a mismatch fails the build until an approved, checked-in hash update</li>
+<li>Old commits get their old dependencies (or fail if gone)</li>
+<li>Still, <strong>mirror</strong> dependencies on servers you control, or a third party controls your availability</li>
+<li>(Go modules adopted the same scheme.)</li>
+</ul>
+</li>
+</ul>
+<h3 id="distributed-builds">Distributed builds</h3>
+<ul>
+<li>Google has more than two billion lines
+<ul>
+<li>simple binaries depend on tens of thousands of targets. One machine can't build that in reasonable time</li>
+<li>split the work across as many machines as you'll pay for.</li>
+</ul>
+</li>
+</ul>
+<h4 id="remote-caching">Remote caching</h4>
+<ul>
+<li>Workstations and CI share a <strong>remote cache</strong> (Redis-like local storage or Google Cloud Storage): check the cache, download if present, else build and upload (Figure 18-2)
+<ul>
+<li>Rarely changing low-level dependencies are built once for everyone.</li>
+</ul>
+</li>
+<li>Requires <strong>fully reproducible</strong> builds, with artifacts keyed by target <strong>and</strong> a hash of inputs, so different engineers' edits coexist. Bazel supports it.</li>
+<li>Downloading must beat building; measure network latency before relying on it.</li>
+</ul>
+<p><img src="/book-digest/software-engineering-at-google/img/seag-18-cache.svg" alt="Remote caching (Figure 18-2, schematic)" loading="lazy" /></p>
+<h4 id="remote-execution">Remote execution</h4>
+<ul>
+<li>A cache isn't true distribution:
+<ul>
+<li>lose it, or change something low-level, and you rebuild locally
+<ul>
+<li><strong>Remote execution</strong> (Figure 18-3): the client sends requests to a <strong>build master</strong>, which splits them into actions scheduled over a scalable <strong>worker</strong> pool</li>
+<li>Workers read inputs from and write outputs to the cache</li>
+</ul>
+</li>
+<li>the master blocks workers until dependencies finish</li>
+<li>the final output is cached for the user to download. Local source changes must be exported to workers.</li>
+</ul>
+</li>
+<li>Needs self-describing environments, self-contained steps and deterministic outputs: near-impossible on a task-based system.</li>
+</ul>
+<h4 id="distributed-builds-at-google">Distributed builds at Google</h4>
+<ul>
+<li>Since <strong>2008</strong>, remote caching plus remote execution (Figure 18-4):
+<ul>
+<li><strong>ObjFS</strong>
+<ul>
+<li>is the remote cache: Bigtable storage across the fleet plus <strong>objfsd</strong>, a FUSE daemon on each workstation that shows build outputs as files and downloads content on demand</li>
+<li>Builds ran <strong>twice as fast</strong> as storing all outputs locally</li>
+</ul>
+</li>
+<li><strong>Forge</strong>
+<ul>
+<li>is remote execution: Blaze's <strong>Distributor</strong> sends each action to the <strong>Scheduler</strong>, which returns cached results immediately or queues the action</li>
+<li><strong>Executors</strong> run actions and write results straight into ObjFS.</li>
+</ul>
+</li>
+</ul>
+</li>
+<li>Daily scale: millions of builds, millions of test cases, petabytes of output, billions of lines of source. Open source tools now make similar systems feasible elsewhere.</li>
+</ul>
+<p><img src="/book-digest/software-engineering-at-google/img/seag-18-forge.svg" alt="Google's distributed build (Figures 18-3 and 18-4, schematic)" loading="lazy" /></p>
+<h3 id="time-scale-trade-offs">Time, scale, trade-offs</h3>
+<table>
+<thead>
+<tr>
+<th>Approach</th>
+<th>Fits</th>
+<th>Cost</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>DIY scripts or direct tools</td>
+<td>tiny, short-lived projects; languages with built-in builds such as Go</td>
+<td>breaks with time and people</td>
+</tr>
+<tr>
+<td>Task-based</td>
+<td>most projects</td>
+<td>thought about build structure; buildfile overhead; scaling limits later</td>
+</tr>
+<tr>
+<td>Artifact-based</td>
+<td>scale, many engineers, distributed builds</td>
+<td>less flexibility; migration from task-based can be hard and not always worth it</td>
+</tr>
+</tbody>
+</table>
+<ul>
+<li>Changing build systems gets costlier as projects grow, so Google thinks almost every new project benefits from an artifact-based system like Bazel from the start
+<ul>
+<li>Everything at Google, from experiments to Search, builds with Blaze.</li>
+</ul>
+</li>
+</ul>
+<h2 id="18-4-dealing-with-modules-and-dependencies">18.4 Dealing with modules and dependencies</h2>
+<h3 id="fine-grained-modules-and-the-1-1-1-rule">Fine-grained modules and the 1:1:1 rule</h3>
+<ul>
+<li>A <strong>module</strong> is a buildable target (<code>java_library</code>, <code>go_binary</code>). One module per project means rarely touching BUILD files but always building everything (no parallelism, distribution or caching)
+<ul>
+<li>one per file is the opposite.</li>
+</ul>
+</li>
+<li>Google favours <strong>small</strong> modules:
+<ul>
+<li>a typical production binary depends on tens of thousands of targets</li>
+<li>a moderate team owns hundreds. For Java, one package, target and BUILD file per directory (Pants calls it the <strong>1:1:1 rule</strong>).</li>
+</ul>
+</li>
+<li>Small targets give faster distributed builds, fewer rebuilds, and smarter test selection; Google built (often open source) tools to manage BUILD files automatically.</li>
+</ul>
+<h3 id="minimising-module-visibility">Minimising module visibility</h3>
+<ul>
+<li><strong>Visibility</strong> says who may depend on a target: public, private (same BUILD file), or an explicit list. It's the mirror of a dependency.</li>
+<li>At Google:
+<ul>
+<li>public only for widely used libraries</li>
+<li>an allowlist of customer targets for teams that want coordination</li>
+<li>implementation targets restricted to the team's directories</li>
+<li>most BUILD files have one non-private target.</li>
+</ul>
+</li>
+</ul>
+<h3 id="managing-dependencies">Managing dependencies</h3>
+<h4 id="internal-dependencies">Internal dependencies</h4>
+<ul>
+<li>Built from source in the same repository, always at the same commit, so no versions.</li>
+<li><strong>Transitive dependencies</strong>
+<ul>
+<li>(Figure 18-5): A depends on B, B on C</li>
+<li>Can A use C's classes? The tools allow it, and Blaze did for years, but then removing B's dependency on C broke A: dependencies became part of B's public contract, accumulated, and slowed builds.</li>
+</ul>
+</li>
+<li><strong>Strict transitive dependency mode</strong>:
+<ul>
+<li>Blaze fails if a target uses a symbol it doesn't directly depend on, printing a command to add the dependency</li>
+<li>Rolling it out across millions of targets took years; builds are faster and engineers can drop unneeded dependencies safely</li>
+<li>Cost: more verbose BUILD files, eased by tools that add missing dependencies automatically</li>
+<li>Bazel enforces it for Java by default.</li>
+</ul>
+</li>
+</ul>
+<p><img src="/book-digest/software-engineering-at-google/img/seag-18-transitive.svg" alt="Strict transitive dependencies (Figure 18-5, schematic)" loading="lazy" /></p>
+<h4 id="external-dependencies">External dependencies</h4>
+<ul>
+<li>Imported prebuilt from an artifact repository; they have <strong>versions</strong> independent of your source.</li>
+<li><strong>Automatic vs manual versions</strong>:
+<ul>
+<li>manual pins a semantic version such as <code>&quot;1.1.4&quot;</code>; automatic takes a range, such as Gradle's <code>&quot;1.+&quot;</code>, always downloading the latest</li>
+<li>Automatic is &quot;a recipe for disaster&quot; beyond small projects: no control over updates, breakages even under claimed semantic versioning, untraceable behaviour or performance changes</li>
+<li>Manual changes are visible and revertible</li>
+<li>Bazel requires manual versions.</li>
+</ul>
+</li>
+<li><strong>One-Version Rule</strong>:
+<ul>
+<li>allowing several versions invites the <strong>diamond dependency</strong>: A uses v1 of a library, B (which A uses) moves to v2, and A breaks</li>
+<li>Google enforces one version for all third-party dependencies (chapter 21).</li>
+</ul>
+</li>
+<li><strong>Transitive external dependencies</strong>:
+<ul>
+<li>Maven and Gradle download them recursively, convenient but a One-Version violation</li>
+<li>adding or updating one library can pull conflicting versions anywhere. Bazel doesn't fetch them automatically</li>
+<li>it needs a global file listing every external dependency and its version, with tools to generate it from Maven artifacts. Convenience versus scalability again.</li>
+</ul>
+</li>
+<li><strong>Caching via external artifacts</strong>:
+<ul>
+<li>publishing your own code as prebuilt artifacts can speed builds, but someone must build and upload them, clients must keep up, and debugging loses a consistent source view. Remote caching gives the speed with consistency</li>
+<li>Google uses it.</li>
+</ul>
+</li>
+<li><strong>Security and reliability</strong>:
+<ul>
+<li>an artifact repository outage halts builds</li>
+<li>a compromise injects code. Mirror artifacts on servers you control and block Maven Central, at maintenance cost</li>
+<li>or require checked-in hashes, cheaply
+<ul>
+<li>Or <strong>vendor</strong>: check dependencies into source control, making them internal</li>
+<li>Google vendors everything into a root <code>third_party</code> directory, which works only because Piper handles a huge monorepo.</li>
+</ul>
+</li>
+</ul>
+</li>
+</ul>
+<h2 id="18-5-conclusion">18.5 Conclusion</h2>
+<ul>
+<li>Developers touch the build dozens or hundreds of times a day; it can be the rate-limiting step. Worth getting right.</li>
+<li>The surprising lesson: <strong>limiting engineers' power and flexibility can improve productivity</strong>. Googlers don't resent it; incremental builds just work and &quot;clean&quot; is almost never needed.</li>
+<li>Artifact-based systems scale down as well as up; fine-grained modules scale better; version dependencies manually and explicitly under One Version.</li>
+</ul>
+<h2 id="summary-points">Summary points</h2>
+<ul>
+<li>A full build system is necessary to keep developers productive as an organisation scales.</li>
+<li>Power and flexibility cost something; restricting the build system appropriately helps developers.</li>
+<li>Artifact-based build systems scale better and are more reliable than task-based ones.</li>
+<li>Aim for fine-grained modules, which exploit parallelism and incremental builds.</li>
+<li>Version external dependencies explicitly under source control; relying on &quot;latest&quot; means unreproducible builds.</li>
+</ul>
+<details class="callout c-note"><summary>Terms to carry forward</summary><div class="callout-body">
+<ul>
+<li><strong>Task-based vs artifact-based build</strong>: run scripts versus declare artifacts.</li>
+<li><strong>Blaze / Bazel</strong>: Google's build system and its open source version.</li>
+<li><strong>Target, rule, action, toolchain</strong>: Bazel's units.</li>
+<li><strong>Sandboxing / hermetic build</strong>: actions see only declared inputs.</li>
+<li><strong>Remote caching / remote execution</strong>: shared outputs, distributed work.</li>
+<li><strong>ObjFS, objfsd, Forge</strong>: Google's cache, FUSE client and execution system.</li>
+<li><strong>1:1:1 rule</strong>: one package, target, BUILD file per directory.</li>
+<li><strong>Visibility</strong>: who may depend on a target.</li>
+<li><strong>Strict transitive dependencies</strong>: use only what you directly depend on.</li>
+<li><strong>Diamond dependency / One-Version Rule / vendoring</strong>.</li>
+</ul>
+</div></details>
+<h2 id="q-a">Q&amp;A</h2>
+<h2 id="source">Source</h2>
+<ul>
+<li>Erik Kuefler, chapter 18 &quot;Build Systems and Build Philosophy&quot;, in <em>Software Engineering at Google</em> (O'Reilly, 2020): <a href="https://abseil.io/resources/swe-book/html/ch18.html" target="_blank" rel="noopener noreferrer">https://abseil.io/resources/swe-book/html/ch18.html</a> (CC BY-NC-ND 4.0)</li>
+<li>Bazel:
+<ul>
+<li><a href="https://bazel.build" target="_blank" rel="noopener noreferrer">https://bazel.build</a></li>
+<li>rules <a href="https://bazel.build/extending/rules" target="_blank" rel="noopener noreferrer">https://bazel.build/extending/rules</a></li>
+<li>toolchains <a href="https://bazel.build/extending/toolchains" target="_blank" rel="noopener noreferrer">https://bazel.build/extending/toolchains</a></li>
+<li>sandboxing <a href="https://bazel.build/docs/sandboxing" target="_blank" rel="noopener noreferrer">https://bazel.build/docs/sandboxing</a></li>
+<li>remote caching <a href="https://bazel.build/remote/caching" target="_blank" rel="noopener noreferrer">https://bazel.build/remote/caching</a></li>
+</ul>
+</li>
+<li>Bazel, &quot;Bzlmod migration guide&quot; (WORKSPACE disabled in Bazel 8, removed in Bazel 9): <a href="https://bazel.build/external/migration" target="_blank" rel="noopener noreferrer">https://bazel.build/external/migration</a></li>
+<li>Apache Ant manual, &quot;Using Apache Ant&quot;: <a href="https://ant.apache.org/manual/using.html" target="_blank" rel="noopener noreferrer">https://ant.apache.org/manual/using.html</a></li>
+<li>Buck: <a href="https://buck.build/" target="_blank" rel="noopener noreferrer">https://buck.build/</a></li>
+<li>Pants: <a href="https://www.pantsbuild.org/" target="_blank" rel="noopener noreferrer">https://www.pantsbuild.org/</a></li>
+<li>Semantic Versioning: <a href="https://semver.org" target="_blank" rel="noopener noreferrer">https://semver.org</a></li>
+<li>Own-words summary, read in the free online edition. Figures 18-1 to 18-5 redrawn from captions and text; the BUILD example is labelled <code>python</code> for Starlark highlighting.</li>
+</ul>
+<h2 id="related">Related</h2>
+<ul>
+<li><a href="/book-digest/software-engineering-at-google/seag-16-version-control-and-branch-management/">Software Engineering at Google 16: Version Control and Branch Management</a></li>
+<li><a href="/book-digest/software-engineering-at-google/seag-21-dependency-management/">Software Engineering at Google 21: Dependency Management</a></li>
+<li><a href="/book-digest/software-engineering-at-google/seag-22-large-scale-changes/">Software Engineering at Google 22: Large-Scale Changes</a></li>
+<li><a href="/book-digest/software-engineering-at-google/seag-23-continuous-integration/">Software Engineering at Google 23: Continuous Integration</a></li>
+</ul>
+<nav class="pager"><a href="/book-digest/software-engineering-at-google/seag-17-code-search/">&larr; Software Engineering at Google 17: Code Search</a><a href="/book-digest/software-engineering-at-google/">Contents</a><a href="/book-digest/software-engineering-at-google/seag-19-critique-googles-code-review-tool/">Software Engineering at Google 19: Critique, Google&#x27;s Code Review Tool &rarr;</a></nav></main>
+<style>
+main img{cursor:zoom-in}
+#zb{position:fixed;inset:0;background:rgba(0,0,0,.92);z-index:9999;display:none;touch-action:none;overflow:hidden}
+#zb img{position:absolute;left:0;top:0;transform-origin:0 0;max-width:none;background:#fff;border-radius:6px;user-select:none;-webkit-user-drag:none;cursor:grab}
+#zx{position:fixed;top:10px;right:12px;z-index:10000;display:none;font:600 15px system-ui;color:#fff;background:rgba(255,255,255,.18);border:0;border-radius:20px;padding:8px 14px}
+</style>
+<div id="zb"></div><button id="zx" aria-label="Close">Close</button>
+<script>
+(function(){
+var zb=document.getElementById('zb'),zx=document.getElementById('zx'),im=null,s=1,x=0,y=0,mn=1,P={},d0=0,s0=1,last=0,moved=false;
+function ap(){im.style.transform='translate('+x+'px,'+y+'px) scale('+s+')';}
+function fit(){var W=zb.clientWidth,H=zb.clientHeight,w=im.naturalWidth||W,h=im.naturalHeight||H;mn=Math.min(W/w,H/h,1);im.style.width=w+'px';im.style.height=h+'px';s=mn;x=(W-w*s)/2;y=(H-h*s)/2;ap();}
+function clamp(){var W=zb.clientWidth,H=zb.clientHeight,w=im.naturalWidth*s,h=im.naturalHeight*s;x=w<=W?(W-w)/2:Math.min(0,Math.max(W-w,x));y=h<=H?(H-h)/2:Math.min(0,Math.max(H-h,y));}
+function zoomAt(cx,cy,ns){ns=Math.max(mn,Math.min(ns,mn*8));x=cx-(cx-x)*ns/s;y=cy-(cy-y)*ns/s;s=ns;clamp();ap();}
+function open(src,alt){im=new Image();im.alt=alt||'';im.draggable=false;zb.innerHTML='';zb.appendChild(im);zb.style.display='block';zx.style.display='block';document.body.style.overflow='hidden';im.onload=fit;im.src=src;if(im.complete&&im.naturalWidth)fit();}
+function close(){zb.style.display='none';zx.style.display='none';zb.innerHTML='';document.body.style.overflow='';P={};}
+document.addEventListener('click',function(e){var t=e.target;if(t.tagName==='IMG'&&t.closest('main')&&zb.style.display!=='block'){e.preventDefault();open(t.currentSrc||t.src,t.alt);}});
+zx.addEventListener('click',close);
+document.addEventListener('keydown',function(e){if(e.key==='Escape')close();});
+zb.addEventListener('wheel',function(e){e.preventDefault();zoomAt(e.clientX,e.clientY,s*(e.deltaY<0?1.15:1/1.15));},{passive:false});
+zb.addEventListener('pointerdown',function(e){zb.setPointerCapture(e.pointerId);P[e.pointerId]={x:e.clientX,y:e.clientY};moved=false;var k=Object.keys(P);if(k.length===2){var a=P[k[0]],b=P[k[1]];d0=Math.hypot(a.x-b.x,a.y-b.y);s0=s;}});
+zb.addEventListener('pointermove',function(e){if(!P[e.pointerId])return;var k=Object.keys(P),o=P[e.pointerId];if(k.length===1){x+=e.clientX-o.x;y+=e.clientY-o.y;if(Math.abs(e.clientX-o.x)+Math.abs(e.clientY-o.y)>2)moved=true;P[e.pointerId]={x:e.clientX,y:e.clientY};clamp();ap();}else if(k.length===2){P[e.pointerId]={x:e.clientX,y:e.clientY};var a=P[k[0]],b=P[k[1]];moved=true;zoomAt((a.x+b.x)/2,(a.y+b.y)/2,s0*Math.hypot(a.x-b.x,a.y-b.y)/d0);}});
+function up(e){if(!P[e.pointerId])return;var wasOne=Object.keys(P).length===1;delete P[e.pointerId];if(wasOne&&!moved){var n=Date.now();if(n-last<300){zoomAt(e.clientX,e.clientY,s>mn*1.5?mn:mn*3);last=0;}else last=n;}}
+zb.addEventListener('pointerup',up);zb.addEventListener('pointercancel',function(e){delete P[e.pointerId];});
+})();
+</script>
+<script>
+(function(){var d=document.documentElement,b=document.getElementById('th');if(!b)return;
+var mq=window.matchMedia?matchMedia('(prefers-color-scheme: dark)'):null;
+function cur(){return d.getAttribute('data-theme')||(mq&&mq.matches?'dark':'light');}
+function lab(){b.textContent=cur()==='dark'?'Light':'Dark';}
+b.addEventListener('click',function(){var n=cur()==='dark'?'light':'dark';d.setAttribute('data-theme',n);try{localStorage.setItem('theme',n);}catch(e){}lab();});
+if(mq&&mq.addEventListener)mq.addEventListener('change',lab);lab();})();
+</script>
+<script>
+(function(){
+var h=document.documentElement;
+if(!/(^|\s)k(\s|$)/.test(h.className))return;
+try{
+var main=document.querySelector('main');if(!main)return;
+var G=32,W=0,PH=0,pg=0,np=1,fs=1.25,KEY='kpg:'+location.pathname,tm=null;
+function ls(k,v){try{if(v===undefined)return localStorage.getItem(k);localStorage.setItem(k,v);}catch(e){}return null;}
+var s0=parseFloat(ls('kfs'));if(s0>0.8&&s0<2.6)fs=s0;
+var kpn=main.querySelector('#kpn'),dP=kpn?kpn.getAttribute('data-prev'):'',dN=kpn?kpn.getAttribute('data-next'):'',lP=kpn?kpn.getAttribute('data-pl'):'',lN=kpn?kpn.getAttribute('data-nl'):'';
+var kp=document.createElement('div');kp.id='kp';
+while(main.firstChild)kp.appendChild(main.firstChild);
+main.appendChild(kp);
+var f=document.createElement('div');f.id='kf';
+// One bar at the top, so the whole screen below it is for reading: the site's own links (Index, Contents) first, then the page controls
+var nav='',tl=document.querySelectorAll('.top a.btn');
+for(var t=0;t<tl.length;t++){if(tl[t].id==='kt'||tl[t].getAttribute('aria-label'))continue;nav+='<a href="'+tl[t].getAttribute('href')+'">'+(tl[t].textContent||'').replace(/^\s*\u2630\s*/,'')+'</a>';}
+f.innerHTML=nav+'<button id="kfm" type="button">A&minus;</button><button id="kfp" type="button">A+</button><button id="kpv" type="button">&lsaquo; Back</button><span id="kn">1 / 1</span><button id="knx" type="button">Next &rsaquo;</button><a href="?kindle=0">Exit</a>';
+main.parentNode.insertBefore(f,main);
+h.className+=' kp';
+var kn=document.getElementById('kn'),bp=document.getElementById('kpv'),bn=document.getElementById('knx');
+function lay(keep){
+  var fr=np>1?pg/(np-1):0;
+  document.body.style.height=window.innerHeight+'px';
+  document.body.style.fontSize=fs+'em';
+  var cs=getComputedStyle(main);
+  W=Math.floor(main.clientWidth-parseFloat(cs.paddingLeft)-parseFloat(cs.paddingRight));
+  PH=Math.floor(main.clientHeight-parseFloat(cs.paddingTop)-parseFloat(cs.paddingBottom));
+  if(W<100||PH<100)return;
+  kp.style.width=W+'px';kp.style.height=PH+'px';
+  kp.style.webkitColumnWidth=W+'px';kp.style.columnWidth=W+'px';
+  kp.style.webkitColumnGap=G+'px';kp.style.columnGap=G+'px';
+  var im=kp.getElementsByTagName('img');
+  for(var i=0;i<im.length;i++)im[i].style.maxHeight=(PH-12)+'px';
+  var r0=kp.getBoundingClientRect().left,le=kp.lastElementChild,rt=le?le.getBoundingClientRect().right-r0:0;
+  var w=Math.max(kp.scrollWidth,rt);
+  np=Math.max(1,Math.ceil((w+G-4)/(W+G)));
+  pg=keep===false?pg:Math.round(fr*(np-1));
+  pg=Math.max(0,Math.min(np-1,pg));
+}
+function show(){
+  var tx='translateX('+(-pg*(W+G))+'px)';
+  kp.style.webkitTransform=tx;kp.style.transform=tx;
+  kn.textContent=(pg+1)+' / '+np;
+  bp.disabled=pg<=0&&!dP;bn.disabled=pg>=np-1&&!dN;
+  bp.innerHTML=(pg<=0&&dP)?'&lsaquo; Previous '+lP:'&lsaquo; Back';
+  bn.innerHTML=(pg>=np-1&&dN)?'Next '+lN+' &rsaquo;':'Next &rsaquo;';
+  main.scrollLeft=0;main.scrollTop=0;window.scrollTo(0,0);
+  ls(KEY,np>1?String(pg/(np-1)):'0');
+}
+function go(n){pg=Math.max(0,Math.min(np-1,n));show();}
+// At the last page Next goes on to the next chapter (or the next book); at the first page Back goes to the end of the previous one
+function leave(href,toEnd){try{var u=document.createElement('a');u.href=href;ls('kpg:'+u.pathname,toEnd?'1':'0');}catch(e){}location.href=href;}
+function nextP(){if(pg<np-1)go(pg+1);else if(dN)leave(dN,false);}
+function prevP(){if(pg>0)go(pg-1);else if(dP)leave(dP,true);}
+function sched(){clearTimeout(tm);tm=setTimeout(function(){lay(true);show();},60);}
+function toId(id){
+  var el=id&&document.getElementById(id);if(!el)return false;
+  var d=el.getBoundingClientRect().left-kp.getBoundingClientRect().left;
+  go(Math.floor((d+2)/(W+G)));return true;
+}
+function closest(n,sel){
+  var m=Element.prototype.matches||Element.prototype.webkitMatchesSelector||Element.prototype.msMatchesSelector;
+  while(n&&n.nodeType===1){if(m.call(n,sel))return n;n=n.parentNode;}
+  return null;
+}
+lay(false);
+var hid=location.hash?decodeURIComponent(location.hash.slice(1)):'';
+if(!(hid&&toId(hid))){
+  var sv=parseFloat(ls(KEY));
+  if(sv>=0&&sv<=1)pg=Math.round(sv*(np-1));
+  show();
+}
+document.addEventListener('click',function(e){
+  var n=e.target,a=closest(n,'a[href^="#"]');
+  if(a&&closest(a,'#kp')){e.preventDefault();toId(decodeURIComponent(a.getAttribute('href').slice(1)));return;}
+  if(closest(n,'a,button,summary,input,#kf,#zb,#zx,.top')||n.tagName==='IMG')return;
+  if(e.clientX/window.innerWidth<0.3)prevP();else nextP();
+});
+bp.addEventListener('click',prevP);
+bn.addEventListener('click',nextP);
+document.getElementById('kfm').addEventListener('click',function(){fs=Math.max(0.9,Math.round((fs-0.1)*10)/10);ls('kfs',String(fs));lay(true);show();});
+document.getElementById('kfp').addEventListener('click',function(){fs=Math.min(2.4,Math.round((fs+0.1)*10)/10);ls('kfs',String(fs));lay(true);show();});
+document.addEventListener('keydown',function(e){
+  var k=e.key;
+  if(k==='ArrowRight'||k==='PageDown'||k===' ')nextP();
+  else if(k==='ArrowLeft'||k==='PageUp')prevP();
+});
+main.addEventListener('scroll',function(){main.scrollLeft=0;main.scrollTop=0;});
+window.addEventListener('resize',sched);window.addEventListener('orientationchange',sched);window.addEventListener('load',sched);
+document.addEventListener('toggle',sched,true);
+kp.addEventListener('load',function(e){if(e.target&&e.target.tagName==='IMG')sched();},true);
+}catch(err){h.className=h.className.replace(/(^|\s)kp(\s|$)/,' ');}
+})();
+</script></body></html>

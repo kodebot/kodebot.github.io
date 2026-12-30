@@ -5,10 +5,10 @@ function set(k,v){try{localStorage.setItem(k,v);}catch(e){}}
 function cur(){return d.getAttribute('data-theme')||(mq&&mq.matches?'dark':'light');}
 function lab(){b.textContent=cur()==='dark'?'Light':'Dark';}
 b.addEventListener('click',function(){var n=cur()==='dark'?'light':'dark';d.setAttribute('data-theme',n);set('theme',n);lab();});lab();
-var done={};try{done=JSON.parse(get('lp-done')||'{}')||{};}catch(e){}
+var done={};try{done=JSON.parse(get('lp2-done')||'{}')||{};}catch(e){}
 document.querySelectorAll('input[data-s]').forEach(function(c){
   var s=c.getAttribute('data-s');c.checked=!!done[s];
-  c.addEventListener('change',function(){if(c.checked)done[s]=1;else delete done[s];set('lp-done',JSON.stringify(done));});
+  c.addEventListener('change',function(){if(c.checked)done[s]=1;else delete done[s];set('lp2-done',JSON.stringify(done));});
 });
 document.querySelectorAll('.pg').forEach(function(p){
   var a=+p.dataset.a,z=+p.dataset.b,n=0;for(var i=a;i<=z;i++)if(done[i])n++;

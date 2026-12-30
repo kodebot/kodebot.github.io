@@ -151,7 +151,7 @@ The learner shares this page so that you can teach him from it. Each session bel
 1. **Recall, 10 minutes.** Ask three to five questions from earlier sessions, one at a time{prev}. Repeat each question after about a day, a week and a month. Anything he got wrong comes back next time.
 2. **Read, 20 minutes.** Point him to the linked chapter and name the part that matters. He may prefer that you teach the key points instead; then explain them one idea at a time and check each one with a question.
 3. **Do and break, 20 minutes.** Give exact commands. Before the failure, ask what he expects to see. Let him find the cause; give a hint only when he asks or is stuck for five minutes, and the answer only after his own attempt.
-4. **Explain, 10 minutes.** He answers the session's question without notes. Say what was right, what was wrong and what was missing. Then he writes the symptom, the cause and the fix.
+4. **Explain, 10 minutes.** He speaks his answer aloud for two minutes, without notes, as if to a room, then pastes or dictates it to you. Say what was right, wrong and missing, and one thing that would make it clearer to a listener. Then he writes the symptom, the cause and the fix. A good explanation can become a short video for his tech channel, so correct any factual mistake before he records it.
 
 **Rules**
 
@@ -160,6 +160,7 @@ The learner shares this page so that you can teach him from it. Each session bel
 - Your own knowledge can be old or wrong. For versions, defaults, limits and prices, check the official documentation, and say when you have not checked. If this page and the official documentation disagree, tell him and trust the documentation.
 - Keep practice inside the throwaway virtual machine. Never ask for real passwords, keys, work code or details of work systems. Security tasks are only for his own service or a site made for practice.
 - Digest links open for anyone. O'Reilly links need his login, so you may not be able to read them; don't pretend that you have.
+- For a mixed incident, play the system: give only the first symptom, invent one hidden cause, and answer only what he asks to check. Don't name the topic. At the end, review the order of his checks, not only the answer.
 - At a checkpoint, ask 10 mixed questions, one at a time, and give the score at the end. Fewer than 8 right means repeating the weak parts before moving on.
 
 **At the end, give him this log to paste next time**
@@ -251,7 +252,7 @@ ROUTINE = '''## Every session
 1. **Recall, 10 min:** answer old questions from memory. Repeat each one after a day, a week and a month.
 2. **Read, 20 min:** open the linked chapter, either a digest or an O'Reilly book. In a long chapter, read only the part on the session's subject.
 3. **Do and break, 20 min:** do the task, then cause the failure. Find the reason yourself.
-4. **Explain, 10 min:** answer the question without notes, then write down the symptom, cause and fix.
+4. **Explain, 10 min:** speak the answer aloud for two minutes without notes, as if to a room, then write down the symptom, cause and fix. Record the good ones as short videos, using only invented examples.
 
 ## Rules
 
@@ -316,12 +317,12 @@ def main():
         def lk(j, a, t): return f'<a class="btn" href="/learning-path/{T[j][1]}/" aria-label="{a} topic">{t}</a>' if 0 <= j < len(T) else ''
         write(slug, f'{k}. {title}', '\n'.join(B), '\n\n'.join(X), lk(k - 2, 'Previous', '&lsaquo;') + lk(k, 'Next', '&rsaquo;'))
         idx.append((k, slug, title, weeks, first, last, goal)); total.append(len(rows))
-    assert n == 151, n
+    assert n == 152, n
     su = f'{SITE}/learning-path/setup/'
     p = f'Open {su} and help me set up this practice environment one step at a time. Follow its section "Guide for the AI tutor". If you cannot open the page, try {su}plan.txt, and if that fails too, tell me instead of guessing.'
     write('setup', '0. Safe practice setup', f'<h1>0. Safe practice setup on a Mac</h1>{share(p, "Set this up with any AI: copy this prompt")}{md(SETUP)}', '# 0. Safe practice setup on a Mac\n\n' + SETUP)
     iu = f'{SITE}/learning-path/'
-    lead = 'The goal is to know each technology well enough to **spot when AI, or anyone else, has it wrong**. The plan has 150 one-hour sessions, about 30 weeks at five a week, one topic at a time.'
+    lead = 'The goal is to know each technology well enough to **spot when AI, or anyone else, has it wrong**. The plan has 151 one-hour sessions, about 30 weeks at five a week, one topic at a time.'
     ip = f'Open {iu} and use it as my study plan. Ask which topic and session I am on, then open that topic\'s page and follow its section "Guide for the AI tutor". If you cannot open the pages, tell me instead of guessing what they say.'
     lis = '<li><a href="/learning-path/setup/">0. Safe practice setup on a Mac</a><small>One session, before the rest</small></li>' + ''.join(
         f'<li><a href="/learning-path/{s}/">{k}. {t}</a><small>Sessions {a} to {b}, {w} <span class="pg" data-a="{a}" data-b="{b}"></span></small><small>{html.escape(g)}</small></li>' for k, s, t, w, a, b, g in idx)

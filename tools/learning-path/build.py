@@ -23,7 +23,12 @@ D = {'OSTEP': ('ostep', 'ostep', 'Operating Systems: Three Easy Pieces'), 'PPA':
  'SC': ('serious-cryptography', 'sc', 'Serious Cryptography'), 'PCS': ('practical-cloud-security', 'pcs', 'Practical Cloud Security'), 'SSCS': ('software-supply-chain-security', 'sscs', 'Software Supply Chain Security'),
  'ZT': ('nist-sp-800-207-zero-trust', 'zta', 'NIST Zero Trust Architecture'), 'KG': ('kubernetes-goat', 'kgoat', 'Kubernetes Goat'), 'HK': ('hacking-kubernetes', 'hk', 'Hacking Kubernetes'),
  'DDIA': ('designing-data-intensive-applications', 'ddia', 'Designing Data-Intensive Applications'), 'DH': ('the-devops-handbook', 'tdh', 'The DevOps Handbook'),
- 'OE': ('observability-engineering', 'oe', 'Observability Engineering'), 'SRE': ('site-reliability-engineering', 'sre', 'Site Reliability Engineering'),
+ 'OE': ('observability-engineering', 'oe', 'Observability Engineering'), 'SG': ('software-engineering-at-google', 'seag', 'Software Engineering at Google'), 'AC': ('accelerate', 'acc', 'Accelerate'),
+ 'CR': ('google-code-review-guide', 'gcr', 'Google code review guide'), 'FSA': ('fundamentals-of-software-architecture', 'fsa', 'Fundamentals of Software Architecture'),
+ 'WAD': ('principles-of-web-api-design', 'pwad', 'Principles of Web API Design'), 'ADP': ('api-design-patterns', 'adp', 'API Design Patterns'), 'PTP': ('practical-test-pyramid', 'ptp', 'The Practical Test Pyramid'),
+ 'HP': ('software-architecture-the-hard-parts', 'sahp', 'Software Architecture: The Hard Parts'), 'PAP': ('software-architecture-patterns', 'sap', 'Software Architecture Patterns'),
+ 'PPD': ('principles-and-patterns-for-distributed-application-architecture', 'ppd', 'Principles and Patterns for Distributed Application Architecture'),
+ 'SRE': ('site-reliability-engineering', 'sre', 'Site Reliability Engineering'),
  'FL': ('flaws-cloud', 'flaws', 'flAWS'), 'PG': ('pro-git', 'pg', 'Pro Git')}
 OR = 'https://www.oreilly.com/library/view/'
 # code: (book name, address pattern, chapter titles)
@@ -82,8 +87,16 @@ T = [
   'It builds on containers, DNS, routes and ports from topic 1. The map is the Kubernetes administrator (CKA) exam syllabus: architecture 25%, workloads 15%, networking 20%, storage 10%, troubleshooting 30%. Sitting the exam is not the goal.', KIND),
  ('3-kubernetes-in-production', 'kubernetes-in-production', 'Kubernetes in production: Helm, Istio and DevOps practice', True, 'Package, release, observe and secure services on Kubernetes the way good platform teams do, and know why each practice exists.',
   'It covers Helm, Kustomize, GitOps, secrets, Terraform, monitoring, service targets, policy, incidents and the Istio service mesh. It builds directly on topic 2.', PROD),
- ('4-git-and-gitlab', 'git-gitlab', 'Git and GitLab', True, 'Recover lost work, and build a pipeline that is safe, repeatable and easy to roll back.',
-  'It connects the images from topic 1 and the releases from topic 3 into one path from commit to cluster.', 'Git is in the VM already. For the pipeline sessions use a personal GitLab project with a small sample app and no work code.'),
+ ('4-git-gitlab-and-modern-practice', 'git-gitlab', 'Git, GitLab and modern development practice', True, 'Recover lost work, give every project a workspace that just works, and build a pipeline that is safe, repeatable and easy to roll back.',
+  'It has three parts: Git itself, then the tools and habits of good teams (mise, hooks, small changes, reviews, updates, fast feedback), then GitLab pipelines. It connects the images from topic 1 and the releases from topic 3 into one path from commit to cluster.',
+  '''Git is in the VM already. Install mise there too, following its [official guide](https://mise.jdx.dev/getting-started):
+
+```
+curl -fsSL https://mise.run | sh
+~/.local/bin/mise --version
+```
+
+mise can also install the other tools in this topic. Use a personal GitLab project with a small sample app and no work code. The named tools are examples of a practice: learn the reason first, then the tool. At work, use only tools that are approved there.'''),
  ('5-distributed-systems', 'distributed-systems', 'Distributed systems', True, 'Predict what happens when a network, a clock or a machine fails, and design for it.',
   'It explains the reasons behind much of topics 2 and 3, and prepares for the Spring Boot, AWS and DocumentDB topics.', 'Use very small sample services that the tutor writes in C# or Java. Run them in containers, or in the cluster, where Istio can add delays and errors. Some sessions work best on paper.'),
  ('6-java-and-spring-boot', 'java-spring-boot', 'Java and Spring Boot', True, 'Write, review and debug Spring Boot services with a real understanding of Java, transactions, threads and data.',
@@ -93,12 +106,14 @@ T = [
   'The map is the AWS Solutions Architect Associate (SAA-C03) exam guide: secure 30%, resilient 26%, high-performing 24%, cost 20%. Sitting the exam is not the goal. It uses the networking from topic 1 and the service from topic 6.',
   FLOCI + '\n\nUse Floci where it can do the task. For the rest, work on paper, or use a personal AWS account with a budget alert. Never use a work account.'),
  ('8-documentdb', 'documentdb', 'DocumentDB', True, 'Design, query, connect to and run a document database, and know where DocumentDB differs from MongoDB.',
-  'It uses replication and consistency from topic 5, the service from topic 6 and AWS from topic 7. Its last session is the final checkpoint for the whole main plan.', FLOCI + '\n\nBecause Floci runs real MongoDB, always check a feature against AWS\'s own support list before relying on it.'),
- ('9-security', 'security', 'Security', False, 'Attack your own service, explain each weakness and block it.',
+  'It uses replication and consistency from topic 5, the service from topic 6 and AWS from topic 7.', FLOCI + '\n\nBecause Floci runs real MongoDB, always check a feature against AWS\'s own support list before relying on it.'),
+ ('9-software-and-distributed-architecture', 'software-architecture', 'Software and distributed architecture', True, 'Choose an architecture for a real need, say what it costs, and defend it in front of people who disagree.',
+  'It uses the failure lessons from the distributed systems topic and prepares for DDD and migration. Almost all of it is reading, drawing and arguing, so the tutor should question every choice.', 'Paper or any drawing tool. For cases, use an invented business such as a library, clinic or online shop, never work systems.'),
+ ('10-ddd-microservices-and-data-migration', 'ddd-microservices', 'DDD, microservices and data migration', True, 'Defend where a service boundary goes, say when not to split, and move data from an old system to a new one without losing any.',
+  'The first part finds the boundaries, the second moves an old system and its data across them. Its last session is the final checkpoint for the whole main plan.', 'The first part is mostly paper. For the migration sessions, use the order service, a database in a container and old data that the tutor invents. Never use real records or details of work systems.'),
+ ('11-security', 'security', 'Security', False, 'Attack your own service, explain each weakness and block it.',
   'It uses the service, cluster and cloud knowledge from the main topics.', 'Attack only your own service inside the VM, or a practice site made for it, such as flAWS. Never test a system without permission. Kubernetes Goat is vulnerable on purpose, so run it only inside the VM.'),
- ('10-ddd-and-microservices', 'ddd-microservices', 'DDD and microservices', False, 'Defend where a service boundary goes, and say when not to split.',
-  'It uses the distributed systems topic. Much of it is thinking and drawing, so the tutor should argue back.', 'Mostly paper, plus the order service. For examples, use an invented business such as a library, clinic or online shop, never work systems.'),
- ('11-more-linux-and-networking', 'linux-networking', 'More Linux and networking', False, 'Find out why a Linux machine or a network connection is failing, from evidence rather than guesses.',
+ ('12-more-linux-and-networking', 'linux-networking', 'More Linux and networking', False, 'Find out why a Linux machine or a network connection is failing, from evidence rather than guesses.',
   'It completes the short Linux part at the start of topic 1 with files, users, memory, disks, services, scripts, packets and TLS. It also feeds an interest in low-level work.', 'The virtual machine described above is all you need.'),
 ]
 MAIN = sum(1 for t in T if t[3])
@@ -351,7 +366,7 @@ def main():
     p = f'Open {su} and help me set up this practice environment one step at a time. Follow its section "Guide for the AI tutor". If you cannot open the page, try {su}plan.txt, and if that fails too, tell me instead of guessing.'
     write('setup', '0. Safe practice setup', f'<h1>0. Safe practice setup on a Mac</h1>{share(p, "Set this up with any AI: copy this prompt")}{md(SETUP)}', '# 0. Safe practice setup on a Mac\n\n' + SETUP)
     iu = f'{SITE}/learning-path/'
-    lead = f'The goal is to know each technology well enough to **judge a design or a piece of code, find the cause of a failure and explain it clearly**. The main plan has {main_n} one-hour sessions, about {main_w} weeks at five a week, one topic at a time. Three later topics add {later_n} more.'
+    lead = f'The goal is to know each technology well enough to **judge a design or a piece of code, find the cause of a failure and explain it clearly**. The main plan has {main_n} one-hour sessions, about {main_w} weeks at five a week, one topic at a time. Two later topics add {later_n} more.'
     ip = f'Open {iu} and use it as my study plan. Ask which topic and session I am on, then open that topic\'s page and follow its section "Guide for the AI tutor". If you cannot open the pages, tell me instead of guessing what they say.'
     def items(c): return ''.join(
         f'<li><a href="/learning-path/{s}/">{k}. {t}</a><small>Sessions {a} to {b}, {w} <span class="pg" data-a="{a}" data-b="{b}"></span></small><small>{html.escape(g)}</small></li>' for k, s, t, w, a, b, g, m in idx if m == c)

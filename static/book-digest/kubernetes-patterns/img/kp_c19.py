@@ -1,0 +1,28 @@
+import os
+os.environ.setdefault("STYLE", "excalidraw")
+from dlib import *
+
+s = Svg(1000, 360)
+T(s, 500, 26, "Defaults at build time, overrides at run time", 12, bold=True)
+s.box(20, 90, 220, 110, ["Dockerfile ENV", "SEED=1349093094", "(build-time default)"], "plain")
+s.box(275, 90, 220, 110, ["docker run -e", "or Pod env", "(overrides default)"], "info")
+s.box(530, 90, 200, 110, ["ConfigMap or", "Secret via", "valueFrom"], "core")
+s.box(770, 90, 210, 110, ["process reads", "System.getenv", "SEED"], "good")
+s.line(240, 145, 275, 145)
+s.line(495, 145, 530, 145)
+s.line(730, 145, 770, 145)
+T(s, 500, 260, "the later layer wins; env vars are fixed once the container starts", 10)
+T(s, 500, 285, "readable by anyone who can inspect the Pod or process, and may leak into logs", 10)
+s.save("kp-19-layers.svg")
+
+s = Svg(1000, 330)
+T(s, 500, 26, "Dependent variables resolve top to bottom (example 19-5)", 12, bold=True)
+s.box(30, 90, 220, 80, ["PORT = 8181"], "plain")
+s.box(30, 190, 220, 80, ["IP = status.podIP", "(downward API)"], "info")
+s.box(370, 130, 280, 100, ["MY_URL =", "https://$(IP):$(PORT)"], "core")
+s.box(740, 130, 230, 100, ["https://10.1.2.3:8181", "(illustrative)"], "good")
+s.line(250, 130, 370, 165)
+s.line(250, 230, 370, 195)
+s.line(650, 180, 740, 180)
+T(s, 500, 300, "a reference to a variable defined later stays literal; $$(VAR) escapes it", 10)
+s.save("kp-19-dependent.svg")

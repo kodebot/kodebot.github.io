@@ -1,0 +1,423 @@
+<!doctype html>
+<html lang="en-GB"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex,nofollow,noarchive,nosnippet">
+<meta name="referrer" content="no-referrer">
+<title>Kubernetes Patterns 12: Stateful Service</title>
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/book-digest/style.css">
+<script>
+(function(){var d=document.documentElement,q=location.search,m=null;
+try{var th=localStorage.getItem('theme');if(th=='dark'||th=='light')d.setAttribute('data-theme',th);}catch(e){}
+try{if(/[?&]kindle=1/.test(q)){localStorage.setItem('kmode','1');document.cookie='kmode=1;path=/book-digest;max-age=31536000';}
+else if(/[?&]kindle=0/.test(q)){localStorage.setItem('kmode','0');document.cookie='kmode=0;path=/book-digest;max-age=31536000';}}catch(e){}
+try{m=localStorage.getItem('kmode');}catch(e){}
+if(m===null){var c=document.cookie.match(/(?:^|; )kmode=(\d)/);if(c)m=c[1];}
+if(/[?&]kindle=1/.test(q))m='1';else if(/[?&]kindle=0/.test(q))m='0';
+if(m==='1'||(m!=='0'&&/Kindle|Silk|KF[A-Z]{2,}|Kobo/i.test(navigator.userAgent))){d.className+=' k';d.setAttribute('data-theme','light');}})();
+</script></head><body>
+<div class="top"><a class="btn" href="/book-digest/">&#9776; Index</a><a class="btn" href="/book-digest/kubernetes-patterns/">Contents</a><span class="ttl">Kubernetes Patterns</span><span class="sp"></span><a class="btn" href="/book-digest/kubernetes-patterns/kp-11-stateless-service/" aria-label="Previous">&lsaquo; Prev</a><a class="btn" href="/book-digest/kubernetes-patterns/kp-13-service-discovery/" aria-label="Next">Next &rsaquo;</a><button class="btn" id="th" type="button" title="Switch between light and dark theme">Dark</button><a class="btn" id="kt" href="?kindle=1" title="Page-turning view for e-readers">Kindle</a></div>
+<main>
+<div id="kpn" hidden data-prev="/book-digest/kubernetes-patterns/kp-11-stateless-service/" data-pl="chapter" data-next="/book-digest/kubernetes-patterns/kp-13-service-discovery/" data-nl="chapter"></div><h1 id="kubernetes-patterns-12-stateful-service">Kubernetes Patterns 12: Stateful Service</h1>
+<p>Source: Bilgin Ibryam and Roland Huß, <em>Kubernetes Patterns</em>, 2nd edition (O'Reilly, 2023), chapter 12 (Part II, Behavioral Patterns). Previous: <a href="/book-digest/kubernetes-patterns/kp-11-stateless-service/">Kubernetes Patterns 11: Stateless Service</a>. Next: <a href="/book-digest/kubernetes-patterns/kp-13-service-discovery/">Kubernetes Patterns 13: Service Discovery</a>.</p>
+<div class="callout c-abstract"><div class="callout-title">Takeaways</div><div class="callout-body">
+<ul>
+<li>Distributed stateful apps (ZooKeeper, MongoDB, Redis, MySQL clusters) need four things ReplicaSets do not give: <strong>dedicated storage</strong>, <strong>stable network identity</strong>, <strong>stable identity (name)</strong> and <strong>ordinality</strong>.</li>
+<li>A <strong>StatefulSet</strong> provides them:
+<ul>
+<li>Pods named <code>rg-0</code>, <code>rg-1</code>;</li>
+<li>a PVC per Pod from <code>volumeClaimTemplates</code>;</li>
+<li>per-Pod DNS through a <strong>headless governing Service</strong>;</li>
+<li>ordered start-up and reverse-order shutdown.</li>
+</ul>
+</li>
+<li>Scaling down <strong>keeps</strong> PVCs, by design, so an accidental scale-down loses no data.</li>
+<li>StatefulSets give <strong>at-most-one</strong> per identity; humans can still break it (deleting a node object, force-deleting a Pod).</li>
+<li>Apps with bespoke needs go further: custom controllers and <strong>operators</strong> (chapters 27 and 28).</li>
+</ul>
+</div></div>
+<h2 id="problem">Problem</h2>
+<ul>
+<li>The primitives so far treat apps as <strong>stateless</strong>:
+<ul>
+<li>identical, swappable containers, following twelve-factor</li>
+<li>But behind every scalable stateless service sits a <strong>stateful</strong> one, usually a data store.</li>
+</ul>
+</li>
+<li>Early Kubernetes lacked stateful support, so stateful parts stayed outside the cluster under traditional management, a big gap for a &quot;universal&quot; platform.</li>
+<li>A single-instance stateful app can almost run as a Deployment (ReplicaSet with one replica, a Service, a PVC)
+<ul>
+<li>But a ReplicaSet does not guarantee <strong>at most one</strong>, and the count can briefly rise, which can mean <strong>data loss</strong></li>
+<li>Clustered apps are harder still:</li>
+</ul>
+</li>
+</ul>
+<table>
+<thead>
+<tr>
+<th>Need</th>
+<th>Why a ReplicaSet falls short</th>
+<th>Workaround and its flaw</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><strong>Storage</strong></td>
+<td><code>replicas: 3</code> plus one PVC attaches all three Pods to the <strong>same</strong> PV</td>
+<td>split one volume into subfolders in the app (single point of failure, error-prone on scaling); or one ReplicaSet per instance (manual, no single abstraction)</td>
+</tr>
+<tr>
+<td><strong>Networking</strong></td>
+<td>Pod IPs change; peers store each other's hostnames and connection details</td>
+<td>a Service per one-replica ReplicaSet: manual, and the app does not know its own stable name</td>
+</tr>
+<tr>
+<td><strong>Identity</strong></td>
+<td>Pods get random names, lost on restart; some apps need unique persistent names</td>
+<td>none</td>
+</tr>
+<tr>
+<td><strong>Ordinality</strong></td>
+<td>Pods start and stop all at once</td>
+<td>none; order matters for scaling, data distribution, locks and leaders</td>
+</tr>
+</tbody>
+</table>
+<ul>
+<li>Other needs vary case by case:
+<ul>
+<li>quorum minimums, order sensitivity, tolerance of duplicates</li>
+<li>No generic mechanism can cover them all, which is why <strong>CRDs and operators</strong> exist (chapter 28).</li>
+</ul>
+</li>
+</ul>
+<h2 id="solution">Solution</h2>
+<ul>
+<li>StatefulSet is for <strong>pets</strong>, ReplicaSet for <strong>cattle</strong>:
+<ul>
+<li>the DevOps analogy (famous and controversial, the authors note) of unique servers needing individual care versus identical replaceable ones</li>
+<li>StatefulSet was first named <strong>PetSet</strong>.</li>
+</ul>
+</li>
+<li>Example 12-1, the random-generator as a two-member stateful cluster (the footnote admits the &quot;distributed random number generator&quot; is invented for the example):</li>
+</ul>
+<pre class="hl"><code><span class="c1"># statefulset.yaml</span>
+<span class="nt">apiVersion</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">apps/v1</span>
+<span class="nt">kind</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">StatefulSet</span>
+<span class="nt">metadata</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">rg</span>
+<span class="nt">spec</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">serviceName</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">random-generator</span>
+<span class="w">  </span><span class="nt">replicas</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">2</span>
+<span class="w">  </span><span class="nt">selector</span><span class="p">:</span>
+<span class="w">    </span><span class="nt">matchLabels</span><span class="p">:</span>
+<span class="w">      </span><span class="nt">app</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">random-generator</span>
+<span class="w">  </span><span class="nt">template</span><span class="p">:</span>
+<span class="w">    </span><span class="nt">metadata</span><span class="p">:</span>
+<span class="w">      </span><span class="nt">labels</span><span class="p">:</span>
+<span class="w">        </span><span class="nt">app</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">random-generator</span>
+<span class="w">    </span><span class="nt">spec</span><span class="p">:</span>
+<span class="w">      </span><span class="nt">containers</span><span class="p">:</span>
+<span class="w">        </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">image</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">k8spatterns/random-generator:1.0</span>
+<span class="w">          </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">random-generator</span>
+<span class="w">          </span><span class="nt">ports</span><span class="p">:</span>
+<span class="w">            </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">containerPort</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">8080</span>
+<span class="w">              </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">http</span>
+<span class="w">          </span><span class="nt">volumeMounts</span><span class="p">:</span>
+<span class="w">            </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">logs</span>
+<span class="w">              </span><span class="nt">mountPath</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">/logs</span>
+<span class="w">  </span><span class="nt">volumeClaimTemplates</span><span class="p">:</span>
+<span class="w">    </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">metadata</span><span class="p">:</span>
+<span class="w">        </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">logs</span>
+<span class="w">      </span><span class="nt">spec</span><span class="p">:</span>
+<span class="w">        </span><span class="nt">accessModes</span><span class="p">:</span><span class="w"> </span><span class="p p-Indicator">[</span><span class="s">"ReadWriteOnce"</span><span class="p p-Indicator">]</span>
+<span class="w">        </span><span class="nt">resources</span><span class="p">:</span>
+<span class="w">          </span><span class="nt">requests</span><span class="p">:</span>
+<span class="w">            </span><span class="nt">storage</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">10Mi</span>
+</code></pre>
+<ul>
+<li>Callouts:
+<ul>
+<li><code>metadata.name</code> (<code>rg</code>) is the prefix for the generated Pod names (the book's callout says &quot;node names&quot;; it means Pod names);</li>
+<li><code>serviceName</code> references the governing Service (example 12-2);</li>
+<li>two members, <code>rg-0</code> and <code>rg-1</code>;</li>
+<li><code>volumeClaimTemplates</code> is a template for a PVC per Pod, like the Pod template.</li>
+</ul>
+</li>
+</ul>
+<p><img src="/book-digest/kubernetes-patterns/img/kp-12-statefulset.svg" alt="StatefulSet with per-Pod DNS and storage" loading="lazy" /></p>
+<h3 id="storage">Storage</h3>
+<ul>
+<li>Most stateful apps need <strong>dedicated</strong> persistent storage per instance. <code>volumeClaimTemplates</code> creates a PVC <strong>per Pod</strong>, on first creation and on scale-up
+<ul>
+<li>a ReplicaSet can only reference one existing PVC.</li>
+</ul>
+</li>
+<li>StatefulSets do <strong>not</strong> manage PVs: an admin provisions them in advance, or a provisioner creates them on demand from the storage class.</li>
+<li><strong>Asymmetry, by design</strong>:
+<ul>
+<li>scale up creates Pods <strong>and</strong> PVCs;</li>
+<li>scale down deletes Pods but <strong>keeps</strong> PVCs and PVs, so storage is not freed;</li>
+<li>storage is presumed critical, so an accidental scale-down must not lose data;</li>
+<li>if the scale-down was deliberate and the data was replicated or drained elsewhere, delete the PVC by hand.</li>
+</ul>
+</li>
+</ul>
+<p><img src="/book-digest/kubernetes-patterns/img/kp-12-storage.svg" alt="Shared versus dedicated storage" loading="lazy" /></p>
+<div class="callout c-note"><div class="callout-title">Since the book</div><div class="callout-body">
+<p>The Kubernetes documentation now lists a <strong>PersistentVolumeClaim retention policy</strong> (<code>persistentVolumeClaimRetentionPolicy</code>, with <code>whenDeleted</code> and <code>whenScaled</code>) as stable since v1.32. It lets you choose to delete PVCs automatically on scale-down or StatefulSet deletion. The default remains <code>Retain</code>, matching the book's behaviour.</p>
+</div></div>
+<h3 id="networking">Networking</h3>
+<ul>
+<li>Pods get a <strong>stable, predictable name</strong>: StatefulSet name plus an ordinal from 0 (<code>rg-0</code>, <code>rg-1</code>), not a random suffix.</li>
+<li>Example 12-2, the <strong>headless</strong> governing Service (<code>clusterIP: None</code>: no kube-proxy, no cluster IP, no load balancing):</li>
+</ul>
+<pre class="hl"><code><span class="c1"># service-headless.yaml</span>
+<span class="nt">apiVersion</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">v1</span>
+<span class="nt">kind</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">Service</span>
+<span class="nt">metadata</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">random-generator</span>
+<span class="nt">spec</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">clusterIP</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">None</span>
+<span class="w">  </span><span class="nt">selector</span><span class="p">:</span>
+<span class="w">    </span><span class="nt">app</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">random-generator</span>
+<span class="w">  </span><span class="nt">ports</span><span class="p">:</span>
+<span class="w">    </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">http</span>
+<span class="w">      </span><span class="nt">port</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">8080</span>
+</code></pre>
+<ul>
+<li>Why a Service with no IP? Stateful Pods differ, so clients sometimes need <strong>a specific one</strong>
+<ul>
+<li>A headless Service with a selector creates endpoint records and DNS <strong>A records pointing at each Pod</strong>:</li>
+<li>each Pod gets a predictable name, for example <code>rg-0.random-generator.default.svc.cluster.local</code>;</li>
+<li>an <strong>SRV</strong> lookup (<code>dig SRV random-generator.default.svc.cluster.local</code>) lists all running members, for dynamic cluster discovery.</li>
+</ul>
+</li>
+<li>The link is two-way: the Service selects the Pods, and the StatefulSet names the Service in <code>serviceName</code>.</li>
+<li>Dedicated storage is optional, but the governing Service is <strong>required</strong>: it must exist before the StatefulSet and owns the set's network identity
+<ul>
+<li>Add ordinary load-balanced Services too if you want them.</li>
+</ul>
+</li>
+</ul>
+<h3 id="identity">Identity</h3>
+<ul>
+<li>Identity is the <strong>meta building block</strong>: the predictable Pod name drives PVC names, DNS names and more. You can know every Pod's identity before it exists and use it in the app.</li>
+</ul>
+<h3 id="ordinality">Ordinality</h3>
+<ul>
+<li>Ordinality matters to a StatefulSet only during <strong>scaling</strong>:
+<ul>
+<li>a ReplicaSet starts all Pods together without waiting for readiness, and stops them all together: faster, but bad for partitioned or replicated data;</li>
+<li>a StatefulSet by default starts <code>0</code>, waits until it is running and ready, then <code>1</code>, and so on
+<ul>
+<li>it scales down in <strong>reverse</strong>, from <code>n-1</code> to <code>0</code>, each only after the previous one has fully stopped.</li>
+</ul>
+</li>
+</ul>
+</li>
+</ul>
+<p><img src="/book-digest/kubernetes-patterns/img/kp-12-ordinality.svg" alt="Ordered start-up and shutdown" loading="lazy" /></p>
+<h3 id="other-features">Other features</h3>
+<ul>
+<li><strong>Partitioned updates</strong>:
+<ul>
+<li>with the default rolling update, <code>.spec.updateStrategy.rollingUpdate.partition</code> (default 0) updates only Pods with ordinal <strong>≥ partition</strong></li>
+<li>lower ones stay on the old version, even if deleted and recreated. Use it for canary-style or quorum-preserving rollouts, then set it back to 0.</li>
+</ul>
+</li>
+<li><strong>Parallel deployments</strong>: <code>.spec.podManagementPolicy: Parallel</code> starts or stops all Pods at once without waiting, when order does not matter.</li>
+<li><strong>At-most-one guarantee</strong>:
+<ul>
+<li>a StatefulSet ensures no two Pods share an identity or a PV;</li>
+<li>a ReplicaSet gives <strong>at least X</strong>: it may briefly run more, while an old Pod is still terminating, or when a node is <code>NotReady</code> but its Pods still run;</li>
+<li>the StatefulSet controller restarts a Pod only after confirming the old one is <strong>completely shut down</strong>, and will not reschedule from a failed node until Kubernetes confirms the Pods (or node) are down.</li>
+</ul>
+</li>
+<li>Humans can still break it:
+<ul>
+<li>deleting an unreachable <strong>Node object</strong> while the machine still runs (do this only when the node is confirmed dead or powered off);</li>
+<li><strong>force-deleting</strong> a Pod (<code>kubectl delete pods &lt;pod&gt; --grace-period=0 --force</code>), which removes it from the API server without the kubelet confirming termination, so a duplicate replacement may start.</li>
+</ul>
+</li>
+</ul>
+<h2 id="discussion">Discussion</h2>
+<ul>
+<li>A single stateful instance is easy
+<ul>
+<li><strong>distributed state</strong> is multidimensional. &quot;State&quot; is more than storage: networking, identity and ordinality matter too, and different apps need different guarantees.</li>
+</ul>
+</li>
+<li>StatefulSets make stateful apps <strong>first-class citizens</strong> with generic building blocks for storage, networking, identity and ordinality.</li>
+<li>Many legacy stateful apps were not designed for cloud native platforms and need more
+<ul>
+<li>Kubernetes's answer is to let users write <strong>custom controllers</strong>, model resources as <strong>CRDs</strong>, and implement behaviour as <strong>operators</strong> (chapters 27 and 28).</li>
+</ul>
+</li>
+</ul>
+<h2 id="summary-points">Summary points</h2>
+<ul>
+<li>StatefulSet = stable name + own PVC + own DNS name + ordered lifecycle.</li>
+<li>The headless governing Service is mandatory; it gives per-Pod DNS and SRV discovery.</li>
+<li>Scale-down keeps data unless you opt into a retention policy.</li>
+<li>At-most-one holds unless someone force-deletes; never force-delete stateful Pods casually.</li>
+</ul>
+<details class="callout c-note"><summary>Terms to carry forward</summary><div class="callout-body">
+<ul>
+<li><strong>StatefulSet</strong>: controller for unique, ordered Pods with stable identity.</li>
+<li><strong>volumeClaimTemplates</strong>: template that creates one PVC per Pod.</li>
+<li><strong>Governing (headless) Service</strong>: gives each Pod a DNS record; required by StatefulSets.</li>
+<li><strong>Ordinal</strong>: a Pod's index (0, 1, 2...) that fixes its name and order.</li>
+<li><strong>Partition</strong>: ordinal below which Pods are not updated.</li>
+<li><strong>Pets vs cattle</strong>: unique, cared-for instances vs identical, replaceable ones.</li>
+</ul>
+</div></details>
+<h2 id="q-a">Q&amp;A</h2>
+<h2 id="source">Source</h2>
+<ul>
+<li>Bilgin Ibryam and Roland Huß, <em>Kubernetes Patterns</em>, 2nd edition (O'Reilly Media, 2023, ISBN 9781098131678), chapter 12: <a href="https://learning.oreilly.com/library/view/kubernetes-patterns-2nd/9781098131678/ch12.html" target="_blank" rel="noopener noreferrer">https://learning.oreilly.com/library/view/kubernetes-patterns-2nd/9781098131678/ch12.html</a></li>
+<li>Example code (CC BY 4.0): <a href="https://github.com/k8spatterns/examples" target="_blank" rel="noopener noreferrer">https://github.com/k8spatterns/examples</a> (Stateful Service example)</li>
+<li>Kubernetes documentation, StatefulSets (headless Service required; PVC retention policy stable since v1.32; start ordinal stable since v1.31; read 2026-12-31): <a href="https://kubernetes.io/docs/concepts/workloads/controllers/statefulset/" target="_blank" rel="noopener noreferrer">https://kubernetes.io/docs/concepts/workloads/controllers/statefulset/</a></li>
+<li>Kubernetes documentation, StatefulSet Basics: <a href="https://kubernetes.io/docs/tutorials/stateful-application/basic-stateful-set/" target="_blank" rel="noopener noreferrer">https://kubernetes.io/docs/tutorials/stateful-application/basic-stateful-set/</a></li>
+<li>Kubernetes documentation, Force Delete StatefulSet Pods: <a href="https://kubernetes.io/docs/tasks/run-application/force-delete-stateful-set-pod/" target="_blank" rel="noopener noreferrer">https://kubernetes.io/docs/tasks/run-application/force-delete-stateful-set-pod/</a></li>
+<li>Kubernetes documentation, Running ZooKeeper, a Distributed System Coordinator: <a href="https://kubernetes.io/docs/tutorials/stateful-application/zookeeper/" target="_blank" rel="noopener noreferrer">https://kubernetes.io/docs/tutorials/stateful-application/zookeeper/</a></li>
+<li>Own-words summary, read in O'Reilly online; manifests follow the book's CC BY 4.0 examples; diagrams drawn here.</li>
+</ul>
+<h2 id="related">Related</h2>
+<ul>
+<li><a href="/book-digest/kubernetes-patterns/kp-10-singleton-service/">Kubernetes Patterns 10: Singleton Service</a></li>
+<li><a href="/book-digest/kubernetes-patterns/kp-11-stateless-service/">Kubernetes Patterns 11: Stateless Service</a></li>
+<li><a href="/book-digest/kubernetes-patterns/kp-13-service-discovery/">Kubernetes Patterns 13: Service Discovery</a></li>
+<li><a href="/book-digest/kubernetes-patterns/kp-27-controller/">Kubernetes Patterns 27: Controller</a></li>
+<li><a href="/book-digest/kubernetes-patterns/kp-28-operator/">Kubernetes Patterns 28: Operator</a></li>
+</ul>
+<nav class="pager"><a href="/book-digest/kubernetes-patterns/kp-11-stateless-service/">&larr; Kubernetes Patterns 11: Stateless Service</a><a href="/book-digest/kubernetes-patterns/">Contents</a><a href="/book-digest/kubernetes-patterns/kp-13-service-discovery/">Kubernetes Patterns 13: Service Discovery &rarr;</a></nav></main>
+<style>
+main img{cursor:zoom-in}
+#zb{position:fixed;inset:0;background:rgba(0,0,0,.92);z-index:9999;display:none;touch-action:none;overflow:hidden}
+#zb img{position:absolute;left:0;top:0;transform-origin:0 0;max-width:none;background:#fff;border-radius:6px;user-select:none;-webkit-user-drag:none;cursor:grab}
+#zx{position:fixed;top:10px;right:12px;z-index:10000;display:none;font:600 15px system-ui;color:#fff;background:rgba(255,255,255,.18);border:0;border-radius:20px;padding:8px 14px}
+</style>
+<div id="zb"></div><button id="zx" aria-label="Close">Close</button>
+<script>
+(function(){
+var zb=document.getElementById('zb'),zx=document.getElementById('zx'),im=null,s=1,x=0,y=0,mn=1,P={},d0=0,s0=1,last=0,moved=false;
+function ap(){im.style.transform='translate('+x+'px,'+y+'px) scale('+s+')';}
+function fit(){var W=zb.clientWidth,H=zb.clientHeight,w=im.naturalWidth||W,h=im.naturalHeight||H;mn=Math.min(W/w,H/h,1);im.style.width=w+'px';im.style.height=h+'px';s=mn;x=(W-w*s)/2;y=(H-h*s)/2;ap();}
+function clamp(){var W=zb.clientWidth,H=zb.clientHeight,w=im.naturalWidth*s,h=im.naturalHeight*s;x=w<=W?(W-w)/2:Math.min(0,Math.max(W-w,x));y=h<=H?(H-h)/2:Math.min(0,Math.max(H-h,y));}
+function zoomAt(cx,cy,ns){ns=Math.max(mn,Math.min(ns,mn*8));x=cx-(cx-x)*ns/s;y=cy-(cy-y)*ns/s;s=ns;clamp();ap();}
+function open(src,alt){im=new Image();im.alt=alt||'';im.draggable=false;zb.innerHTML='';zb.appendChild(im);zb.style.display='block';zx.style.display='block';document.body.style.overflow='hidden';im.onload=fit;im.src=src;if(im.complete&&im.naturalWidth)fit();}
+function close(){zb.style.display='none';zx.style.display='none';zb.innerHTML='';document.body.style.overflow='';P={};}
+document.addEventListener('click',function(e){var t=e.target;if(t.tagName==='IMG'&&t.closest('main')&&zb.style.display!=='block'){e.preventDefault();open(t.currentSrc||t.src,t.alt);}});
+zx.addEventListener('click',close);
+document.addEventListener('keydown',function(e){if(e.key==='Escape')close();});
+zb.addEventListener('wheel',function(e){e.preventDefault();zoomAt(e.clientX,e.clientY,s*(e.deltaY<0?1.15:1/1.15));},{passive:false});
+zb.addEventListener('pointerdown',function(e){zb.setPointerCapture(e.pointerId);P[e.pointerId]={x:e.clientX,y:e.clientY};moved=false;var k=Object.keys(P);if(k.length===2){var a=P[k[0]],b=P[k[1]];d0=Math.hypot(a.x-b.x,a.y-b.y);s0=s;}});
+zb.addEventListener('pointermove',function(e){if(!P[e.pointerId])return;var k=Object.keys(P),o=P[e.pointerId];if(k.length===1){x+=e.clientX-o.x;y+=e.clientY-o.y;if(Math.abs(e.clientX-o.x)+Math.abs(e.clientY-o.y)>2)moved=true;P[e.pointerId]={x:e.clientX,y:e.clientY};clamp();ap();}else if(k.length===2){P[e.pointerId]={x:e.clientX,y:e.clientY};var a=P[k[0]],b=P[k[1]];moved=true;zoomAt((a.x+b.x)/2,(a.y+b.y)/2,s0*Math.hypot(a.x-b.x,a.y-b.y)/d0);}});
+function up(e){if(!P[e.pointerId])return;var wasOne=Object.keys(P).length===1;delete P[e.pointerId];if(wasOne&&!moved){var n=Date.now();if(n-last<300){zoomAt(e.clientX,e.clientY,s>mn*1.5?mn:mn*3);last=0;}else last=n;}}
+zb.addEventListener('pointerup',up);zb.addEventListener('pointercancel',function(e){delete P[e.pointerId];});
+})();
+</script>
+<script>
+(function(){var d=document.documentElement,b=document.getElementById('th');if(!b)return;
+var mq=window.matchMedia?matchMedia('(prefers-color-scheme: dark)'):null;
+function cur(){return d.getAttribute('data-theme')||(mq&&mq.matches?'dark':'light');}
+function lab(){b.textContent=cur()==='dark'?'Light':'Dark';}
+b.addEventListener('click',function(){var n=cur()==='dark'?'light':'dark';d.setAttribute('data-theme',n);try{localStorage.setItem('theme',n);}catch(e){}lab();});
+if(mq&&mq.addEventListener)mq.addEventListener('change',lab);lab();})();
+</script>
+<script>
+(function(){
+var h=document.documentElement;
+if(!/(^|\s)k(\s|$)/.test(h.className))return;
+try{
+var main=document.querySelector('main');if(!main)return;
+var G=32,W=0,PH=0,pg=0,np=1,fs=1.25,KEY='kpg:'+location.pathname,tm=null;
+function ls(k,v){try{if(v===undefined)return localStorage.getItem(k);localStorage.setItem(k,v);}catch(e){}return null;}
+var s0=parseFloat(ls('kfs'));if(s0>0.8&&s0<2.6)fs=s0;
+var kpn=main.querySelector('#kpn'),dP=kpn?kpn.getAttribute('data-prev'):'',dN=kpn?kpn.getAttribute('data-next'):'',lP=kpn?kpn.getAttribute('data-pl'):'',lN=kpn?kpn.getAttribute('data-nl'):'';
+var kp=document.createElement('div');kp.id='kp';
+while(main.firstChild)kp.appendChild(main.firstChild);
+main.appendChild(kp);
+var f=document.createElement('div');f.id='kf';
+// One bar at the top, so the whole screen below it is for reading: the site's own links (Index, Contents) first, then the page controls
+var nav='',tl=document.querySelectorAll('.top a.btn');
+for(var t=0;t<tl.length;t++){if(tl[t].id==='kt'||tl[t].getAttribute('aria-label'))continue;nav+='<a href="'+tl[t].getAttribute('href')+'">'+(tl[t].textContent||'').replace(/^\s*\u2630\s*/,'')+'</a>';}
+f.innerHTML=nav+'<button id="kfm" type="button">A&minus;</button><button id="kfp" type="button">A+</button><button id="kpv" type="button">&lsaquo; Back</button><span id="kn">1 / 1</span><button id="knx" type="button">Next &rsaquo;</button><a href="?kindle=0">Exit</a>';
+main.parentNode.insertBefore(f,main);
+h.className+=' kp';
+var kn=document.getElementById('kn'),bp=document.getElementById('kpv'),bn=document.getElementById('knx');
+function lay(keep){
+  var fr=np>1?pg/(np-1):0;
+  document.body.style.height=window.innerHeight+'px';
+  document.body.style.fontSize=fs+'em';
+  var cs=getComputedStyle(main);
+  W=Math.floor(main.clientWidth-parseFloat(cs.paddingLeft)-parseFloat(cs.paddingRight));
+  PH=Math.floor(main.clientHeight-parseFloat(cs.paddingTop)-parseFloat(cs.paddingBottom));
+  if(W<100||PH<100)return;
+  kp.style.width=W+'px';kp.style.height=PH+'px';
+  kp.style.webkitColumnWidth=W+'px';kp.style.columnWidth=W+'px';
+  kp.style.webkitColumnGap=G+'px';kp.style.columnGap=G+'px';
+  var im=kp.getElementsByTagName('img');
+  for(var i=0;i<im.length;i++)im[i].style.maxHeight=(PH-12)+'px';
+  var r0=kp.getBoundingClientRect().left,le=kp.lastElementChild,rt=le?le.getBoundingClientRect().right-r0:0;
+  var w=Math.max(kp.scrollWidth,rt);
+  np=Math.max(1,Math.ceil((w+G-4)/(W+G)));
+  pg=keep===false?pg:Math.round(fr*(np-1));
+  pg=Math.max(0,Math.min(np-1,pg));
+}
+function show(){
+  var tx='translateX('+(-pg*(W+G))+'px)';
+  kp.style.webkitTransform=tx;kp.style.transform=tx;
+  kn.textContent=(pg+1)+' / '+np;
+  bp.disabled=pg<=0&&!dP;bn.disabled=pg>=np-1&&!dN;
+  bp.innerHTML=(pg<=0&&dP)?'&lsaquo; Previous '+lP:'&lsaquo; Back';
+  bn.innerHTML=(pg>=np-1&&dN)?'Next '+lN+' &rsaquo;':'Next &rsaquo;';
+  main.scrollLeft=0;main.scrollTop=0;window.scrollTo(0,0);
+  ls(KEY,np>1?String(pg/(np-1)):'0');
+}
+function go(n){pg=Math.max(0,Math.min(np-1,n));show();}
+// At the last page Next goes on to the next chapter (or the next book); at the first page Back goes to the end of the previous one
+function leave(href,toEnd){try{var u=document.createElement('a');u.href=href;ls('kpg:'+u.pathname,toEnd?'1':'0');}catch(e){}location.href=href;}
+function nextP(){if(pg<np-1)go(pg+1);else if(dN)leave(dN,false);}
+function prevP(){if(pg>0)go(pg-1);else if(dP)leave(dP,true);}
+function sched(){clearTimeout(tm);tm=setTimeout(function(){lay(true);show();},60);}
+function toId(id){
+  var el=id&&document.getElementById(id);if(!el)return false;
+  var d=el.getBoundingClientRect().left-kp.getBoundingClientRect().left;
+  go(Math.floor((d+2)/(W+G)));return true;
+}
+function closest(n,sel){
+  var m=Element.prototype.matches||Element.prototype.webkitMatchesSelector||Element.prototype.msMatchesSelector;
+  while(n&&n.nodeType===1){if(m.call(n,sel))return n;n=n.parentNode;}
+  return null;
+}
+lay(false);
+var hid=location.hash?decodeURIComponent(location.hash.slice(1)):'';
+if(!(hid&&toId(hid))){
+  var sv=parseFloat(ls(KEY));
+  if(sv>=0&&sv<=1)pg=Math.round(sv*(np-1));
+  show();
+}
+document.addEventListener('click',function(e){
+  var n=e.target,a=closest(n,'a[href^="#"]');
+  if(a&&closest(a,'#kp')){e.preventDefault();toId(decodeURIComponent(a.getAttribute('href').slice(1)));return;}
+  if(closest(n,'a,button,summary,input,#kf,#zb,#zx,.top')||n.tagName==='IMG')return;
+  if(e.clientX/window.innerWidth<0.3)prevP();else nextP();
+});
+bp.addEventListener('click',prevP);
+bn.addEventListener('click',nextP);
+document.getElementById('kfm').addEventListener('click',function(){fs=Math.max(0.9,Math.round((fs-0.1)*10)/10);ls('kfs',String(fs));lay(true);show();});
+document.getElementById('kfp').addEventListener('click',function(){fs=Math.min(2.4,Math.round((fs+0.1)*10)/10);ls('kfs',String(fs));lay(true);show();});
+document.addEventListener('keydown',function(e){
+  var k=e.key;
+  if(k==='ArrowRight'||k==='PageDown'||k===' ')nextP();
+  else if(k==='ArrowLeft'||k==='PageUp')prevP();
+});
+main.addEventListener('scroll',function(){main.scrollLeft=0;main.scrollTop=0;});
+window.addEventListener('resize',sched);window.addEventListener('orientationchange',sched);window.addEventListener('load',sched);
+document.addEventListener('toggle',sched,true);
+kp.addEventListener('load',function(e){if(e.target&&e.target.tagName==='IMG')sched();},true);
+}catch(err){h.className=h.className.replace(/(^|\s)kp(\s|$)/,' ');}
+})();
+</script></body></html>

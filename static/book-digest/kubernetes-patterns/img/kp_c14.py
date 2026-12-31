@@ -1,0 +1,28 @@
+import os
+os.environ.setdefault("STYLE", "excalidraw")
+from dlib import *
+
+s = Svg(1000, 380)
+T(s, 500, 26, "The downward API injects Pod facts; the app never calls the API server (after figure 14-1)", 12, bold=True)
+s.box(30, 80, 250, 120, ["Pod spec and status", "name, namespace, IP,", "node, labels, limits"], "core")
+s.box(370, 60, 260, 90, ["environment variables", "fixed at container start"], "info")
+s.box(370, 190, 260, 90, ["downwardAPI volume", "files, updated live"], "good")
+s.box(720, 120, 250, 100, ["application", "reads env and files;", "stays Kubernetes-agnostic"], "plain")
+s.line(280, 120, 370, 105)
+s.line(280, 160, 370, 235)
+T(s, 500, 310, "keys picked with fieldRef (Pod fields) and resourceFieldRef (container resources)", 10)
+s.line(630, 105, 720, 150)
+s.line(630, 235, 720, 190)
+T(s, 500, 335, "needs beyond the fixed keys (other Pods, cluster data) mean querying the API server", 10)
+s.save("kp-14-downward.svg")
+
+s = Svg(1000, 330)
+T(s, 500, 26, "Label change on a running Pod: who sees it?", 12, bold=True)
+s.box(30, 90, 250, 90, ["kubectl label pod", "random-generator", "tier=gold"], "warn")
+s.box(370, 60, 280, 80, ["env var: still the old value", "until the Pod restarts"], "bad")
+s.box(370, 170, 280, 80, ["/pod-info/labels file", "rewritten by the kubelet"], "good")
+s.box(730, 170, 240, 80, ["app must watch the", "file and reload"], "plain")
+s.line(280, 120, 370, 100)
+s.line(280, 150, 370, 210)
+s.line(650, 210, 730, 210)
+s.save("kp-14-update.svg")

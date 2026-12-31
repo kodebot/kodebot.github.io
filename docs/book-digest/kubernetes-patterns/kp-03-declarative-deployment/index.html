@@ -1,0 +1,471 @@
+<!doctype html>
+<html lang="en-GB"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex,nofollow,noarchive,nosnippet">
+<meta name="referrer" content="no-referrer">
+<title>Kubernetes Patterns 3: Declarative Deployment</title>
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/book-digest/style.css">
+<script>
+(function(){var d=document.documentElement,q=location.search,m=null;
+try{var th=localStorage.getItem('theme');if(th=='dark'||th=='light')d.setAttribute('data-theme',th);}catch(e){}
+try{if(/[?&]kindle=1/.test(q)){localStorage.setItem('kmode','1');document.cookie='kmode=1;path=/book-digest;max-age=31536000';}
+else if(/[?&]kindle=0/.test(q)){localStorage.setItem('kmode','0');document.cookie='kmode=0;path=/book-digest;max-age=31536000';}}catch(e){}
+try{m=localStorage.getItem('kmode');}catch(e){}
+if(m===null){var c=document.cookie.match(/(?:^|; )kmode=(\d)/);if(c)m=c[1];}
+if(/[?&]kindle=1/.test(q))m='1';else if(/[?&]kindle=0/.test(q))m='0';
+if(m==='1'||(m!=='0'&&/Kindle|Silk|KF[A-Z]{2,}|Kobo/i.test(navigator.userAgent))){d.className+=' k';d.setAttribute('data-theme','light');}})();
+</script></head><body>
+<div class="top"><a class="btn" href="/book-digest/">&#9776; Index</a><a class="btn" href="/book-digest/kubernetes-patterns/">Contents</a><span class="ttl">Kubernetes Patterns</span><span class="sp"></span><a class="btn" href="/book-digest/kubernetes-patterns/kp-02-predictable-demands/" aria-label="Previous">&lsaquo; Prev</a><a class="btn" href="/book-digest/kubernetes-patterns/kp-04-health-probe/" aria-label="Next">Next &rsaquo;</a><button class="btn" id="th" type="button" title="Switch between light and dark theme">Dark</button><a class="btn" id="kt" href="?kindle=1" title="Page-turning view for e-readers">Kindle</a></div>
+<main>
+<div id="kpn" hidden data-prev="/book-digest/kubernetes-patterns/kp-02-predictable-demands/" data-pl="chapter" data-next="/book-digest/kubernetes-patterns/kp-04-health-probe/" data-nl="chapter"></div><h1 id="kubernetes-patterns-3-declarative-deployment">Kubernetes Patterns 3: Declarative Deployment</h1>
+<p>Source: Bilgin Ibryam and Roland Huß, <em>Kubernetes Patterns</em>, 2nd edition (O'Reilly, 2023), chapter 3 (Part I, Foundational Patterns). Previous: <a href="/book-digest/kubernetes-patterns/kp-02-predictable-demands/">Kubernetes Patterns 2: Predictable Demands</a>. Next: <a href="/book-digest/kubernetes-patterns/kp-04-health-probe/">Kubernetes Patterns 4: Health Probe</a>.</p>
+<div class="callout c-abstract"><div class="callout-title">Takeaways</div><div class="callout-body">
+<ul>
+<li>The <strong>Deployment</strong> resource turns upgrades and rollbacks into a declared, repeatable, server-side process: you describe the target state, Kubernetes performs the steps.</li>
+<li>Two built-in strategies: <strong>RollingUpdate</strong> (default, no downtime, two versions live at once) and <strong>Recreate</strong> (downtime, never two versions).</li>
+<li><strong>Blue-green</strong> and <strong>canary</strong> releases are built from Deployments plus a Service, but the switch is a human decision.</li>
+<li>A Deployment only works well if containers <strong>honour SIGTERM</strong> and expose <strong>health checks</strong>; readiness probes are what make a rolling update zero-downtime.</li>
+<li>For automated canary or blue-green with metric-driven rollback, the authors point to <strong>Flagger</strong>, <strong>Argo Rollouts</strong> and <strong>Knative</strong>.</li>
+</ul>
+</div></div>
+<h2 id="problem">Problem</h2>
+<ul>
+<li>Namespaces and the scheduler make environments and placement self-service, but with many microservices, <strong>continually replacing versions</strong> becomes the burden.</li>
+<li>An upgrade means:
+<ul>
+<li>start the new Pod version;</li>
+<li>stop the old one gracefully;</li>
+<li>wait and verify the new one launched;</li>
+<li>sometimes roll everything back.</li>
+</ul>
+</li>
+<li>You choose between <strong>downtime</strong> (never two versions at once) or <strong>extra resources</strong> (both versions running during the update).</li>
+<li>Doing this by hand invites errors; scripting it well takes effort. Either way, releases become a bottleneck.</li>
+</ul>
+<h2 id="solution">Solution</h2>
+<ul>
+<li>A <strong>Deployment</strong> describes how the app should be updated:
+<ul>
+<li>which strategy, and how to tune it</li>
+<li>Teams deploy each microservice many times per release cycle (minutes to months, by team), so the automation saves a lot of work.</li>
+</ul>
+</li>
+<li>Like the scheduler in chapter 2, a Deployment expects <strong>good cloud native citizens</strong>:
+<ul>
+<li>containers that listen to lifecycle events such as <strong>SIGTERM</strong> (chapter 5, <em>Managed Lifecycle</em>);</li>
+<li><strong>health-check endpoints</strong> that say whether start-up succeeded (chapter 4, <em>Health Probe</em>).</li>
+</ul>
+</li>
+<li>With those in place, the whole update becomes one declared, atomic action with defined steps and an expected outcome.</li>
+</ul>
+<div class="callout c-note"><div class="callout-title">`kubectl rollout`: server-side updates</div><div class="callout-body">
+<p>The old <code>kubectl rolling-update</code> ran the update <strong>from the client</strong>, step by step; it was removed in Kubernetes 1.18. <code>kubectl rollout</code> instead updates the Deployment and lets the server do the work. Everyday commands:</p>
+<ul>
+<li><code>kubectl rollout status</code>: progress of the current rollout;</li>
+<li><code>kubectl rollout pause</code> / <code>resume</code>: batch several changes without triggering a rollout for each;</li>
+<li><code>kubectl rollout undo</code>: roll back to a previous revision;</li>
+<li><code>kubectl rollout history</code>: list revisions;</li>
+<li><code>kubectl rollout restart</code>: restart the current Pods using the configured strategy, with no change of version.</li>
+</ul>
+</div></div>
+<h3 id="rolling-deployment">Rolling deployment</h3>
+<ul>
+<li>A Deployment manages <strong>ReplicaSets</strong> (which support set-based label selectors); each update creates a new ReplicaSet and shifts Pods from the old one to the new one.</li>
+<li>Example 3-1, the important fields for a rolling update:</li>
+</ul>
+<pre class="hl"><code><span class="c1"># deployment-rolling.yaml</span>
+<span class="nt">apiVersion</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">apps/v1</span>
+<span class="nt">kind</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">Deployment</span>
+<span class="nt">metadata</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">random-generator</span>
+<span class="nt">spec</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">replicas</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">3</span>
+<span class="w">  </span><span class="nt">strategy</span><span class="p">:</span>
+<span class="w">    </span><span class="nt">type</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">RollingUpdate</span>
+<span class="w">    </span><span class="nt">rollingUpdate</span><span class="p">:</span>
+<span class="w">      </span><span class="nt">maxSurge</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">1</span>
+<span class="w">      </span><span class="nt">maxUnavailable</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">1</span>
+<span class="w">  </span><span class="nt">minReadySeconds</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">60</span>
+<span class="w">  </span><span class="nt">selector</span><span class="p">:</span>
+<span class="w">    </span><span class="nt">matchLabels</span><span class="p">:</span>
+<span class="w">      </span><span class="nt">app</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">random-generator</span>
+<span class="w">  </span><span class="nt">template</span><span class="p">:</span>
+<span class="w">    </span><span class="nt">metadata</span><span class="p">:</span>
+<span class="w">      </span><span class="nt">labels</span><span class="p">:</span>
+<span class="w">        </span><span class="nt">app</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">random-generator</span>
+<span class="w">    </span><span class="nt">spec</span><span class="p">:</span>
+<span class="w">      </span><span class="nt">containers</span><span class="p">:</span>
+<span class="w">        </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">image</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">k8spatterns/random-generator:1.0</span>
+<span class="w">          </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">random-generator</span>
+<span class="w">          </span><span class="nt">readinessProbe</span><span class="p">:</span>
+<span class="w">            </span><span class="nt">exec</span><span class="p">:</span>
+<span class="w">              </span><span class="nt">command</span><span class="p">:</span><span class="w"> </span><span class="p p-Indicator">[</span><span class="s">"stat"</span><span class="p p-Indicator">,</span><span class="w"> </span><span class="s">"/tmp/random-generator-ready"</span><span class="p p-Indicator">]</span>
+</code></pre>
+<table>
+<thead>
+<tr>
+<th>Field</th>
+<th>Meaning here</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>replicas: 3</code></td>
+<td>a rolling update needs more than one replica to make sense</td>
+</tr>
+<tr>
+<td><code>maxSurge: 1</code></td>
+<td>up to one extra Pod during the update, so at most 4</td>
+</tr>
+<tr>
+<td><code>maxUnavailable: 1</code></td>
+<td>up to one Pod may be unavailable, so at least 2 serving</td>
+</tr>
+<tr>
+<td><code>minReadySeconds: 60</code></td>
+<td>a new Pod must stay ready this long before the rollout moves on</td>
+</tr>
+<tr>
+<td><code>readinessProbe</code></td>
+<td>how Kubernetes knows a new Pod can take traffic; &quot;don't forget them&quot;</td>
+</tr>
+</tbody>
+</table>
+<ul>
+<li><code>maxSurge</code> and <code>maxUnavailable</code> accept numbers or percentages of <code>replicas</code>. Percentages round <strong>up</strong> for <code>maxSurge</code> and <strong>down</strong> for <code>maxUnavailable</code>. Both default to <strong>25%</strong>.</li>
+<li>A larger <code>minReadySeconds</code> proves the Pod keeps running for a while, and gives you time to explore the new version (pairs well with <code>kubectl rollout pause</code>).</li>
+</ul>
+<p><img src="/book-digest/kubernetes-patterns/img/kp-03-rolling.svg" alt="Rolling update, step by step" loading="lazy" /></p>
+<ul>
+<li>Three ways to trigger an update declaratively:
+<ul>
+<li><code>kubectl replace</code> with the whole new Deployment;</li>
+<li><code>kubectl patch</code>, or <code>kubectl edit</code>, to set the new image;</li>
+<li><code>kubectl set image</code>.</li>
+</ul>
+</li>
+<li>Benefits over imperative scripts:
+<ul>
+<li>the Deployment's status is <strong>managed by Kubernetes</strong>, all on the server side;</li>
+<li>it declares <strong>what the result should look like</strong>, not the steps;</li>
+<li>it is an <strong>executable</strong> definition, testable in several environments before production;</li>
+<li>every update is <strong>recorded and versioned</strong>, with pause, resume and rollback.</li>
+</ul>
+</li>
+</ul>
+<h3 id="fixed-deployment-recreate">Fixed deployment (Recreate)</h3>
+<ul>
+<li>Rolling updates run <strong>two versions at once</strong>. That breaks consumers if the new version changed its API incompatibly.</li>
+<li><code>strategy.type: Recreate</code> behaves like <code>maxUnavailable</code> equal to <code>replicas</code>: kill all old Pods, then start all new ones.</li>
+</ul>
+<p><img src="/book-digest/kubernetes-patterns/img/kp-03-recreate.svg" alt="Recreate strategy" loading="lazy" /></p>
+<ul>
+<li>Cost: <strong>downtime</strong> between the last old Pod stopping and the first new Pod being ready.</li>
+<li>Gain: consumers only ever see <strong>one version</strong>.</li>
+</ul>
+<h3 id="blue-green-release">Blue-green release</h3>
+<ul>
+<li>A release strategy for production that cuts downtime and risk, built from Deployments and a Service. Without an extension such as a service mesh or Knative it is a <strong>manual</strong> process:
+<ol>
+<li>create a second Deployment (green) with the new version, serving no traffic yet;</li>
+<li>the original Deployment (blue) keeps serving live requests;</li>
+<li>when green looks healthy, <strong>change the Service selector</strong> to the green labels;</li>
+<li>once green carries all traffic, delete blue and free its resources.</li>
+</ol>
+</li>
+</ul>
+<p><img src="/book-digest/kubernetes-patterns/img/kp-03-bluegreen.svg" alt="Blue-green via the Service selector" loading="lazy" /></p>
+<ul>
+<li>Gain: one version serves at a time, so consumers never juggle two.</li>
+<li>Costs:
+<ul>
+<li><strong>double capacity</strong> while both are up;</li>
+<li>complications with <strong>long-running processes</strong> and <strong>database state drift</strong> during the switch.</li>
+</ul>
+</li>
+</ul>
+<h3 id="canary-release">Canary release</h3>
+<ul>
+<li>Replace only a <strong>small subset</strong> of instances with the new version, so only some consumers reach it; if it behaves, replace the rest.</li>
+<li>In Kubernetes:
+<ul>
+<li>a new Deployment with a small replica count, behind the same Service, so some consumers hit it</li>
+<li>When satisfied, scale the new ReplicaSet up and the old one to zero: &quot;a controlled and user-tested incremental rollout&quot;.</li>
+</ul>
+</li>
+</ul>
+<p><img src="/book-digest/kubernetes-patterns/img/kp-03-canary.svg" alt="Canary release" loading="lazy" /></p>
+<div class="callout c-note"><div class="callout-title">Traffic share with a plain Service</div><div class="callout-body">
+<p>With only a Service and two Deployments, the canary's share of traffic follows its share of Pods (1 of 5 Pods gets roughly a fifth of connections). Precise percentages or routing by user need an ingress controller or service mesh, which is what Flagger and Argo Rollouts drive (see the Kubernetes documentation's canary example and the Flagger docs).</p>
+</div></div>
+<h2 id="discussion">Discussion</h2>
+<ul>
+<li>Deployment turns tedious manual updates into a declared, repeatable activity.</li>
+<li>The two families, summarised (after figure 3-5):</li>
+</ul>
+<table>
+<thead>
+<tr>
+<th>Strategy</th>
+<th>Kind</th>
+<th>Downtime</th>
+<th>Two versions live</th>
+<th>Extra capacity</th>
+<th>Automated by Kubernetes</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Rolling</td>
+<td>deployment</td>
+<td>no</td>
+<td>yes</td>
+<td>up to <code>maxSurge</code></td>
+<td>yes</td>
+</tr>
+<tr>
+<td>Recreate</td>
+<td>deployment</td>
+<td>yes</td>
+<td>no</td>
+<td>none</td>
+<td>yes</td>
+</tr>
+<tr>
+<td>Blue-green</td>
+<td>release</td>
+<td>no</td>
+<td>no (only during the switch, as standby)</td>
+<td>double</td>
+<td>no, a human flips the selector</td>
+</tr>
+<tr>
+<td>Canary</td>
+<td>release</td>
+<td>no</td>
+<td>yes, deliberately</td>
+<td>a few Pods</td>
+<td>no, a human decides to promote</td>
+</tr>
+</tbody>
+</table>
+<ul>
+<li>These cover the <strong>Pod</strong> update only, not dependencies such as ConfigMaps, Secrets or other services.</li>
+</ul>
+<div class="callout c-note"><div class="callout-title">Pre and post deployment hooks</div><div class="callout-body">
+<p>A proposal to add hooks (custom commands before and after a strategy runs, able to abort, retry or continue) had stalled for years as of 2023, and the authors doubt it will land. Scripting the steps yourself works but is imperative, which clashes with Kubernetes's declarative model.</p>
+</div></div>
+<ul>
+<li>The better option today:
+<ul>
+<li><strong>higher-level, declarative rollout tools</strong> built as operators (chapter 28), some with automatic rollback</li>
+<li>The authors recommend one of them for advanced production rollouts:</li>
+</ul>
+</li>
+</ul>
+<table>
+<thead>
+<tr>
+<th>Tool</th>
+<th>What it adds</th>
+<th>Notes</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Flagger</td>
+<td>canary and blue-green, traffic split through many ingress controllers and service meshes; watches a custom metric and rolls back on failure</td>
+<td>part of the Flux CD GitOps tools</td>
+</tr>
+<tr>
+<td>Argo Rollouts</td>
+<td>the same kinds of strategies and integrations</td>
+<td>part of the Argo family; choose by whether you prefer Argo or Flux</td>
+</tr>
+<tr>
+<td>Knative</td>
+<td>serverless platform with traffic-driven autoscaling and simple traffic splitting</td>
+<td>rollout support less advanced than the other two, but good if you already run Knative</td>
+</tr>
+</tbody>
+</table>
+<ul>
+<li>All three are CNCF projects, per the authors.</li>
+</ul>
+<div class="callout c-note"><div class="callout-title">Since the book</div><div class="callout-body">
+<p>Weaveworks, the company that created Flagger and Flux, shut down in February 2024; Flux and Flagger continue under the CNCF (see <a href="/book-digest/cloud-native-spring-in-action/cnsa-15-continuous-delivery-and-gitops/">Cloud Native Spring in Action 15: Continuous Delivery and GitOps</a>).</p>
+</div></div>
+<ul>
+<li>Whatever the strategy, Kubernetes must know <strong>when Pods are up</strong>. That is the next pattern, <em>Health Probe</em>.</li>
+</ul>
+<h2 id="summary-points">Summary points</h2>
+<ul>
+<li>Declare the update; let the server run it, record it and roll it back.</li>
+<li>RollingUpdate trades two live versions for zero downtime; Recreate trades downtime for one version.</li>
+<li>Blue-green flips a Service selector; canary adds a small Deployment behind the same Service; both need a human (or an operator) to decide.</li>
+<li>Readiness probes and SIGTERM handling are preconditions, not extras.</li>
+</ul>
+<details class="callout c-note"><summary>Terms to carry forward</summary><div class="callout-body">
+<ul>
+<li><strong>Deployment / ReplicaSet</strong>: the declared update policy / the set of identical Pods it manages per version.</li>
+<li><strong>maxSurge / maxUnavailable</strong>: how far above / below <code>replicas</code> a rollout may go.</li>
+<li><strong>minReadySeconds</strong>: how long a new Pod must stay ready before it counts as available.</li>
+<li><strong>Blue-green / canary</strong>: switch all traffic at once / expose the new version to a few consumers first.</li>
+<li><strong>Progressive delivery tools</strong>: Flagger, Argo Rollouts, Knative.</li>
+</ul>
+</div></details>
+<h2 id="q-a">Q&amp;A</h2>
+<h2 id="source">Source</h2>
+<ul>
+<li>Bilgin Ibryam and Roland Huß, <em>Kubernetes Patterns</em>, 2nd edition (O'Reilly Media, 2023, ISBN 9781098131678), chapter 3: <a href="https://learning.oreilly.com/library/view/kubernetes-patterns-2nd/9781098131678/ch03.html" target="_blank" rel="noopener noreferrer">https://learning.oreilly.com/library/view/kubernetes-patterns-2nd/9781098131678/ch03.html</a></li>
+<li>Example code (CC BY 4.0): <a href="https://github.com/k8spatterns/examples" target="_blank" rel="noopener noreferrer">https://github.com/k8spatterns/examples</a> (Declarative Deployment example)</li>
+<li>Kubernetes 1.18 changelog (<code>kubectl rolling-update</code> removed, PR 88057): <a href="https://github.com/kubernetes/kubernetes/blob/master/CHANGELOG/CHANGELOG-1.18.md" target="_blank" rel="noopener noreferrer">https://github.com/kubernetes/kubernetes/blob/master/CHANGELOG/CHANGELOG-1.18.md</a></li>
+<li>Kubernetes documentation, Deployments: <a href="https://kubernetes.io/docs/concepts/workloads/controllers/deployment/" target="_blank" rel="noopener noreferrer">https://kubernetes.io/docs/concepts/workloads/controllers/deployment/</a></li>
+<li>Kubernetes documentation, Performing a Rolling Update: <a href="https://kubernetes.io/docs/tutorials/kubernetes-basics/update/update-intro/" target="_blank" rel="noopener noreferrer">https://kubernetes.io/docs/tutorials/kubernetes-basics/update/update-intro/</a></li>
+<li>Kubernetes documentation, Managing Workloads (canary deployments with two Deployments behind one Service): <a href="https://kubernetes.io/docs/concepts/workloads/management/" target="_blank" rel="noopener noreferrer">https://kubernetes.io/docs/concepts/workloads/management/</a></li>
+<li>Martin Fowler, BlueGreenDeployment: <a href="https://martinfowler.com/bliki/BlueGreenDeployment.html" target="_blank" rel="noopener noreferrer">https://martinfowler.com/bliki/BlueGreenDeployment.html</a></li>
+<li>Danilo Sato, CanaryRelease: <a href="https://martinfowler.com/bliki/CanaryRelease.html" target="_blank" rel="noopener noreferrer">https://martinfowler.com/bliki/CanaryRelease.html</a></li>
+<li>Flagger deployment strategies: <a href="https://docs.flagger.app/usage/deployment-strategies" target="_blank" rel="noopener noreferrer">https://docs.flagger.app/usage/deployment-strategies</a></li>
+<li>Argo Rollouts: <a href="https://argoproj.github.io/argo-rollouts/" target="_blank" rel="noopener noreferrer">https://argoproj.github.io/argo-rollouts/</a></li>
+<li>Knative traffic management: <a href="https://knative.dev/docs/serving/traffic-management/" target="_blank" rel="noopener noreferrer">https://knative.dev/docs/serving/traffic-management/</a></li>
+<li>Own-words summary, read in O'Reilly online; the manifest follows the book's CC BY 4.0 example; diagrams drawn here.</li>
+</ul>
+<h2 id="related">Related</h2>
+<ul>
+<li><a href="/book-digest/kubernetes-patterns/kp-02-predictable-demands/">Kubernetes Patterns 2: Predictable Demands</a></li>
+<li><a href="/book-digest/kubernetes-patterns/kp-04-health-probe/">Kubernetes Patterns 4: Health Probe</a></li>
+<li><a href="/book-digest/kubernetes-patterns/kp-05-managed-lifecycle/">Kubernetes Patterns 5: Managed Lifecycle</a></li>
+<li><a href="/book-digest/kubernetes-patterns/kp-28-operator/">Kubernetes Patterns 28: Operator</a></li>
+<li><a href="/book-digest/cloud-native-spring-in-action/cnsa-15-continuous-delivery-and-gitops/">Cloud Native Spring in Action 15: Continuous Delivery and GitOps</a></li>
+</ul>
+<nav class="pager"><a href="/book-digest/kubernetes-patterns/kp-02-predictable-demands/">&larr; Kubernetes Patterns 2: Predictable Demands</a><a href="/book-digest/kubernetes-patterns/">Contents</a><a href="/book-digest/kubernetes-patterns/kp-04-health-probe/">Kubernetes Patterns 4: Health Probe &rarr;</a></nav></main>
+<style>
+main img{cursor:zoom-in}
+#zb{position:fixed;inset:0;background:rgba(0,0,0,.92);z-index:9999;display:none;touch-action:none;overflow:hidden}
+#zb img{position:absolute;left:0;top:0;transform-origin:0 0;max-width:none;background:#fff;border-radius:6px;user-select:none;-webkit-user-drag:none;cursor:grab}
+#zx{position:fixed;top:10px;right:12px;z-index:10000;display:none;font:600 15px system-ui;color:#fff;background:rgba(255,255,255,.18);border:0;border-radius:20px;padding:8px 14px}
+</style>
+<div id="zb"></div><button id="zx" aria-label="Close">Close</button>
+<script>
+(function(){
+var zb=document.getElementById('zb'),zx=document.getElementById('zx'),im=null,s=1,x=0,y=0,mn=1,P={},d0=0,s0=1,last=0,moved=false;
+function ap(){im.style.transform='translate('+x+'px,'+y+'px) scale('+s+')';}
+function fit(){var W=zb.clientWidth,H=zb.clientHeight,w=im.naturalWidth||W,h=im.naturalHeight||H;mn=Math.min(W/w,H/h,1);im.style.width=w+'px';im.style.height=h+'px';s=mn;x=(W-w*s)/2;y=(H-h*s)/2;ap();}
+function clamp(){var W=zb.clientWidth,H=zb.clientHeight,w=im.naturalWidth*s,h=im.naturalHeight*s;x=w<=W?(W-w)/2:Math.min(0,Math.max(W-w,x));y=h<=H?(H-h)/2:Math.min(0,Math.max(H-h,y));}
+function zoomAt(cx,cy,ns){ns=Math.max(mn,Math.min(ns,mn*8));x=cx-(cx-x)*ns/s;y=cy-(cy-y)*ns/s;s=ns;clamp();ap();}
+function open(src,alt){im=new Image();im.alt=alt||'';im.draggable=false;zb.innerHTML='';zb.appendChild(im);zb.style.display='block';zx.style.display='block';document.body.style.overflow='hidden';im.onload=fit;im.src=src;if(im.complete&&im.naturalWidth)fit();}
+function close(){zb.style.display='none';zx.style.display='none';zb.innerHTML='';document.body.style.overflow='';P={};}
+document.addEventListener('click',function(e){var t=e.target;if(t.tagName==='IMG'&&t.closest('main')&&zb.style.display!=='block'){e.preventDefault();open(t.currentSrc||t.src,t.alt);}});
+zx.addEventListener('click',close);
+document.addEventListener('keydown',function(e){if(e.key==='Escape')close();});
+zb.addEventListener('wheel',function(e){e.preventDefault();zoomAt(e.clientX,e.clientY,s*(e.deltaY<0?1.15:1/1.15));},{passive:false});
+zb.addEventListener('pointerdown',function(e){zb.setPointerCapture(e.pointerId);P[e.pointerId]={x:e.clientX,y:e.clientY};moved=false;var k=Object.keys(P);if(k.length===2){var a=P[k[0]],b=P[k[1]];d0=Math.hypot(a.x-b.x,a.y-b.y);s0=s;}});
+zb.addEventListener('pointermove',function(e){if(!P[e.pointerId])return;var k=Object.keys(P),o=P[e.pointerId];if(k.length===1){x+=e.clientX-o.x;y+=e.clientY-o.y;if(Math.abs(e.clientX-o.x)+Math.abs(e.clientY-o.y)>2)moved=true;P[e.pointerId]={x:e.clientX,y:e.clientY};clamp();ap();}else if(k.length===2){P[e.pointerId]={x:e.clientX,y:e.clientY};var a=P[k[0]],b=P[k[1]];moved=true;zoomAt((a.x+b.x)/2,(a.y+b.y)/2,s0*Math.hypot(a.x-b.x,a.y-b.y)/d0);}});
+function up(e){if(!P[e.pointerId])return;var wasOne=Object.keys(P).length===1;delete P[e.pointerId];if(wasOne&&!moved){var n=Date.now();if(n-last<300){zoomAt(e.clientX,e.clientY,s>mn*1.5?mn:mn*3);last=0;}else last=n;}}
+zb.addEventListener('pointerup',up);zb.addEventListener('pointercancel',function(e){delete P[e.pointerId];});
+})();
+</script>
+<script>
+(function(){var d=document.documentElement,b=document.getElementById('th');if(!b)return;
+var mq=window.matchMedia?matchMedia('(prefers-color-scheme: dark)'):null;
+function cur(){return d.getAttribute('data-theme')||(mq&&mq.matches?'dark':'light');}
+function lab(){b.textContent=cur()==='dark'?'Light':'Dark';}
+b.addEventListener('click',function(){var n=cur()==='dark'?'light':'dark';d.setAttribute('data-theme',n);try{localStorage.setItem('theme',n);}catch(e){}lab();});
+if(mq&&mq.addEventListener)mq.addEventListener('change',lab);lab();})();
+</script>
+<script>
+(function(){
+var h=document.documentElement;
+if(!/(^|\s)k(\s|$)/.test(h.className))return;
+try{
+var main=document.querySelector('main');if(!main)return;
+var G=32,W=0,PH=0,pg=0,np=1,fs=1.25,KEY='kpg:'+location.pathname,tm=null;
+function ls(k,v){try{if(v===undefined)return localStorage.getItem(k);localStorage.setItem(k,v);}catch(e){}return null;}
+var s0=parseFloat(ls('kfs'));if(s0>0.8&&s0<2.6)fs=s0;
+var kpn=main.querySelector('#kpn'),dP=kpn?kpn.getAttribute('data-prev'):'',dN=kpn?kpn.getAttribute('data-next'):'',lP=kpn?kpn.getAttribute('data-pl'):'',lN=kpn?kpn.getAttribute('data-nl'):'';
+var kp=document.createElement('div');kp.id='kp';
+while(main.firstChild)kp.appendChild(main.firstChild);
+main.appendChild(kp);
+var f=document.createElement('div');f.id='kf';
+// One bar at the top, so the whole screen below it is for reading: the site's own links (Index, Contents) first, then the page controls
+var nav='',tl=document.querySelectorAll('.top a.btn');
+for(var t=0;t<tl.length;t++){if(tl[t].id==='kt'||tl[t].getAttribute('aria-label'))continue;nav+='<a href="'+tl[t].getAttribute('href')+'">'+(tl[t].textContent||'').replace(/^\s*\u2630\s*/,'')+'</a>';}
+f.innerHTML=nav+'<button id="kfm" type="button">A&minus;</button><button id="kfp" type="button">A+</button><button id="kpv" type="button">&lsaquo; Back</button><span id="kn">1 / 1</span><button id="knx" type="button">Next &rsaquo;</button><a href="?kindle=0">Exit</a>';
+main.parentNode.insertBefore(f,main);
+h.className+=' kp';
+var kn=document.getElementById('kn'),bp=document.getElementById('kpv'),bn=document.getElementById('knx');
+function lay(keep){
+  var fr=np>1?pg/(np-1):0;
+  document.body.style.height=window.innerHeight+'px';
+  document.body.style.fontSize=fs+'em';
+  var cs=getComputedStyle(main);
+  W=Math.floor(main.clientWidth-parseFloat(cs.paddingLeft)-parseFloat(cs.paddingRight));
+  PH=Math.floor(main.clientHeight-parseFloat(cs.paddingTop)-parseFloat(cs.paddingBottom));
+  if(W<100||PH<100)return;
+  kp.style.width=W+'px';kp.style.height=PH+'px';
+  kp.style.webkitColumnWidth=W+'px';kp.style.columnWidth=W+'px';
+  kp.style.webkitColumnGap=G+'px';kp.style.columnGap=G+'px';
+  var im=kp.getElementsByTagName('img');
+  for(var i=0;i<im.length;i++)im[i].style.maxHeight=(PH-12)+'px';
+  var r0=kp.getBoundingClientRect().left,le=kp.lastElementChild,rt=le?le.getBoundingClientRect().right-r0:0;
+  var w=Math.max(kp.scrollWidth,rt);
+  np=Math.max(1,Math.ceil((w+G-4)/(W+G)));
+  pg=keep===false?pg:Math.round(fr*(np-1));
+  pg=Math.max(0,Math.min(np-1,pg));
+}
+function show(){
+  var tx='translateX('+(-pg*(W+G))+'px)';
+  kp.style.webkitTransform=tx;kp.style.transform=tx;
+  kn.textContent=(pg+1)+' / '+np;
+  bp.disabled=pg<=0&&!dP;bn.disabled=pg>=np-1&&!dN;
+  bp.innerHTML=(pg<=0&&dP)?'&lsaquo; Previous '+lP:'&lsaquo; Back';
+  bn.innerHTML=(pg>=np-1&&dN)?'Next '+lN+' &rsaquo;':'Next &rsaquo;';
+  main.scrollLeft=0;main.scrollTop=0;window.scrollTo(0,0);
+  ls(KEY,np>1?String(pg/(np-1)):'0');
+}
+function go(n){pg=Math.max(0,Math.min(np-1,n));show();}
+// At the last page Next goes on to the next chapter (or the next book); at the first page Back goes to the end of the previous one
+function leave(href,toEnd){try{var u=document.createElement('a');u.href=href;ls('kpg:'+u.pathname,toEnd?'1':'0');}catch(e){}location.href=href;}
+function nextP(){if(pg<np-1)go(pg+1);else if(dN)leave(dN,false);}
+function prevP(){if(pg>0)go(pg-1);else if(dP)leave(dP,true);}
+function sched(){clearTimeout(tm);tm=setTimeout(function(){lay(true);show();},60);}
+function toId(id){
+  var el=id&&document.getElementById(id);if(!el)return false;
+  var d=el.getBoundingClientRect().left-kp.getBoundingClientRect().left;
+  go(Math.floor((d+2)/(W+G)));return true;
+}
+function closest(n,sel){
+  var m=Element.prototype.matches||Element.prototype.webkitMatchesSelector||Element.prototype.msMatchesSelector;
+  while(n&&n.nodeType===1){if(m.call(n,sel))return n;n=n.parentNode;}
+  return null;
+}
+lay(false);
+var hid=location.hash?decodeURIComponent(location.hash.slice(1)):'';
+if(!(hid&&toId(hid))){
+  var sv=parseFloat(ls(KEY));
+  if(sv>=0&&sv<=1)pg=Math.round(sv*(np-1));
+  show();
+}
+document.addEventListener('click',function(e){
+  var n=e.target,a=closest(n,'a[href^="#"]');
+  if(a&&closest(a,'#kp')){e.preventDefault();toId(decodeURIComponent(a.getAttribute('href').slice(1)));return;}
+  if(closest(n,'a,button,summary,input,#kf,#zb,#zx,.top')||n.tagName==='IMG')return;
+  if(e.clientX/window.innerWidth<0.3)prevP();else nextP();
+});
+bp.addEventListener('click',prevP);
+bn.addEventListener('click',nextP);
+document.getElementById('kfm').addEventListener('click',function(){fs=Math.max(0.9,Math.round((fs-0.1)*10)/10);ls('kfs',String(fs));lay(true);show();});
+document.getElementById('kfp').addEventListener('click',function(){fs=Math.min(2.4,Math.round((fs+0.1)*10)/10);ls('kfs',String(fs));lay(true);show();});
+document.addEventListener('keydown',function(e){
+  var k=e.key;
+  if(k==='ArrowRight'||k==='PageDown'||k===' ')nextP();
+  else if(k==='ArrowLeft'||k==='PageUp')prevP();
+});
+main.addEventListener('scroll',function(){main.scrollLeft=0;main.scrollTop=0;});
+window.addEventListener('resize',sched);window.addEventListener('orientationchange',sched);window.addEventListener('load',sched);
+document.addEventListener('toggle',sched,true);
+kp.addEventListener('load',function(e){if(e.target&&e.target.tagName==='IMG')sched();},true);
+}catch(err){h.className=h.className.replace(/(^|\s)kp(\s|$)/,' ');}
+})();
+</script></body></html>

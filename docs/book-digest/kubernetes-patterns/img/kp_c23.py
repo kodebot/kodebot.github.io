@@ -1,0 +1,33 @@
+import os
+os.environ.setdefault("STYLE", "excalidraw")
+from dlib import *
+
+s = Svg(1000, 440)
+T(s, 500, 26, "Layers of containment around one process (after figure 23-1)", 12, bold=True)
+s.nest(30, 60, 940, 330, "node and cluster: Pod Security Admission per namespace", "privileged / baseline / restricted", "info")
+s.nest(70, 120, 860, 250, "Pod securityContext", "runAsUser, runAsGroup, runAsNonRoot", "core")
+s.nest(110, 180, 780, 170, "container securityContext", "capabilities, privileged, allowPrivilegeEscalation", "warn")
+s.box(170, 250, 300, 80, ["process", "non-root UID"], "good")
+s.box(530, 250, 300, 80, ["root filesystem", "read-only"], "plain")
+s.save("kp-23-layers.svg")
+
+s = Svg(1000, 330)
+T(s, 500, 26, "Capabilities: drop all, add back only what is needed (example 23-2)", 12, bold=True)
+s.box(30, 90, 280, 130, ["runtime defaults", "more than most", "processes need"], "bad")
+s.box(370, 90, 260, 130, ["drop: ALL", "nothing left"], "warn")
+s.box(690, 90, 280, 130, ["add: NET_BIND_SERVICE", "bind ports below 1024"], "good")
+s.line(310, 155, 370, 155)
+s.line(630, 155, 690, 155)
+T(s, 500, 280, "or avoid the capability by listening on an unprivileged port such as 8080", 10)
+s.save("kp-23-capabilities.svg")
+
+s = Svg(1000, 360)
+T(s, 500, 26, "Pod Security Admission: level per mode, set by namespace labels (example 23-3)", 12, bold=True)
+s.box(30, 80, 290, 100, ["privileged", "unrestricted"], "bad")
+s.box(355, 80, 290, 100, ["baseline", "blocks known", "privilege escalations"], "warn")
+s.box(680, 80, 290, 100, ["restricted", "current hardening", "best practice"], "good")
+s.box(30, 220, 290, 80, ["enforce: reject Pod"], "plain")
+s.box(355, 220, 290, 80, ["audit: log entry"], "plain")
+s.box(680, 220, 290, 80, ["warn: user warning"], "plain")
+T(s, 500, 340, "example: enforce baseline, warn restricted", 10)
+s.save("kp-23-psa.svg")

@@ -1,0 +1,599 @@
+<!doctype html>
+<html lang="en-GB"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex,nofollow,noarchive,nosnippet">
+<meta name="referrer" content="no-referrer">
+<title>Kubernetes Patterns 25: Secure Configuration</title>
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/book-digest/style.css">
+<script>
+(function(){var d=document.documentElement,q=location.search,m=null;
+try{var th=localStorage.getItem('theme');if(th=='dark'||th=='light')d.setAttribute('data-theme',th);}catch(e){}
+try{if(/[?&]kindle=1/.test(q)){localStorage.setItem('kmode','1');document.cookie='kmode=1;path=/book-digest;max-age=31536000';}
+else if(/[?&]kindle=0/.test(q)){localStorage.setItem('kmode','0');document.cookie='kmode=0;path=/book-digest;max-age=31536000';}}catch(e){}
+try{m=localStorage.getItem('kmode');}catch(e){}
+if(m===null){var c=document.cookie.match(/(?:^|; )kmode=(\d)/);if(c)m=c[1];}
+if(/[?&]kindle=1/.test(q))m='1';else if(/[?&]kindle=0/.test(q))m='0';
+if(m==='1'||(m!=='0'&&/Kindle|Silk|KF[A-Z]{2,}|Kobo/i.test(navigator.userAgent))){d.className+=' k';d.setAttribute('data-theme','light');}})();
+</script></head><body>
+<div class="top"><a class="btn" href="/book-digest/">&#9776; Index</a><a class="btn" href="/book-digest/kubernetes-patterns/">Contents</a><span class="ttl">Kubernetes Patterns</span><span class="sp"></span><a class="btn" href="/book-digest/kubernetes-patterns/kp-24-network-segmentation/" aria-label="Previous">&lsaquo; Prev</a><a class="btn" href="/book-digest/kubernetes-patterns/kp-26-access-control/" aria-label="Next">Next &rsaquo;</a><button class="btn" id="th" type="button" title="Switch between light and dark theme">Dark</button><a class="btn" id="kt" href="?kindle=1" title="Page-turning view for e-readers">Kindle</a></div>
+<main>
+<div id="kpn" hidden data-prev="/book-digest/kubernetes-patterns/kp-24-network-segmentation/" data-pl="chapter" data-next="/book-digest/kubernetes-patterns/kp-26-access-control/" data-nl="chapter"></div><h1 id="kubernetes-patterns-25-secure-configuration">Kubernetes Patterns 25: Secure Configuration</h1>
+<p>Source: Bilgin Ibryam and Roland Huß, <em>Kubernetes Patterns</em>, 2nd edition (O'Reilly, 2023), chapter 25 (Part V, Security Patterns). Previous: <a href="/book-digest/kubernetes-patterns/kp-24-network-segmentation/">Kubernetes Patterns 24: Network Segmentation</a>. Next: <a href="/book-digest/kubernetes-patterns/kp-26-access-control/">Kubernetes Patterns 26: Access Control</a>.</p>
+<div class="callout c-abstract"><div class="callout-title">Takeaways</div><div class="callout-body">
+<ul>
+<li>Apps need credentials for databases, cloud services and other microservices. Kubernetes Secrets are only Base64-encoded, are exposed once outside the cluster (as in GitOps repositories), and are readable by cluster administrators.</li>
+<li><strong>Out-of-cluster encryption</strong> keeps encrypted data outside and turns it into a Secret on the way in: <strong>Sealed Secrets</strong> (operator decrypts), <strong>External Secrets Operator</strong> (syncs from a secret manager), <strong>sops</strong> (client-side, no operator).</li>
+<li><strong>Centralized secret management</strong> keeps secrets out of etcd entirely: the <strong>Secrets Store CSI Driver</strong> mounts them as a volume, and injectors such as the <strong>Vault Agent Injector</strong> add an init container or sidecar.</li>
+<li>Choose by goal: encrypting files in Git (sops), separating secret ownership (External Secrets), nothing persistent in the cluster (CSI), simplest consumption (injection).</li>
+<li>Nothing stops an attacker with full root access to cluster and containers; these techniques only make it harder.</li>
+</ul>
+</div></div>
+<h2 id="problem">Problem</h2>
+<ul>
+<li>Secrets are Base64-encoded, not encrypted, though Kubernetes restricts access to them (chapter 20).</li>
+<li>Outside the cluster they are <strong>naked</strong>. GitOps makes this pressing: should Secrets live in Git? Only encrypted, but then where are they decrypted on the way into the cluster?</li>
+<li>Inside the cluster, RBAC limits access, but at least one person sees everything: the <strong>cluster administrator</strong>
+<ul>
+<li>Whether you trust them depends on context, such as a cloud cluster run by someone else or a company-wide platform run by an unknown team</li>
+<li>Different trust boundaries need different solutions.</li>
+</ul>
+</li>
+</ul>
+<h2 id="solution">Solution</h2>
+<ul>
+<li>Simplest:
+<ul>
+<li>decrypt inside the <strong>application</strong> itself</li>
+<li>Works anywhere, but costs real work and couples business logic to security handling</li>
+<li>Kubernetes offers more transparent options in two categories:</li>
+</ul>
+</li>
+</ul>
+<table>
+<thead>
+<tr>
+<th>Category</th>
+<th>Where secrets live</th>
+<th>How they reach the app</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Out-of-cluster encryption</td>
+<td>encrypted, outside the cluster, readable by anyone</td>
+<td>turned into a Kubernetes Secret on apply, or by a running operator</td>
+</tr>
+<tr>
+<td>Centralized secret management</td>
+<td>a secret manager: cloud (AWS Secrets Manager, Azure Key Vault) or in-house (HashiCorp Vault)</td>
+<td>add-ons bring data to workloads by other means, without a stored Secret</td>
+</tr>
+</tbody>
+</table>
+<h3 id="out-of-cluster-encryption">Out-of-cluster encryption</h3>
+<ul>
+<li>Pick up secret data from outside and turn it into a Kubernetes Secret. The book covers the three most prominent projects in 2023.</li>
+</ul>
+<h4 id="sealed-secrets">Sealed Secrets</h4>
+<ul>
+<li>Introduced by <strong>Bitnami in 2017</strong>
+<ul>
+<li>Encrypted data lives in a <code>SealedSecret</code> custom resource (CRDs: chapter 28); an <strong>operator</strong> creates one decrypted Secret per SealedSecret</li>
+<li>Encryption happens outside with the <strong><code>kubeseal</code></strong> CLI, so the SealedSecret can go in Git.</li>
+</ul>
+</li>
+</ul>
+<p><img src="/book-digest/kubernetes-patterns/img/kp-25-sealed.svg" alt="Sealed Secrets" loading="lazy" /></p>
+<ul>
+<li>Crypto, per the book: values are encrypted with <strong>AES-256-GCM</strong> under a session key, and the session key is encrypted with <strong>RSA-OAEP</strong> (hybrid encryption; the book likens it to TLS).</li>
+<li>The <strong>private key</strong> is created by the operator and stays in the cluster
+<ul>
+<li>the admin must back it up and rotate it. The <strong>public key</strong> can be fetched from the cluster or a file, and may be stored in Git.</li>
+</ul>
+</li>
+<li>Three scopes, chosen with <code>kubeseal</code> or annotations:</li>
+</ul>
+<table>
+<thead>
+<tr>
+<th>Scope</th>
+<th>Name can change</th>
+<th>Namespace can change</th>
+<th>How</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Strict (default)</td>
+<td>no</td>
+<td>no</td>
+<td>default</td>
+</tr>
+<tr>
+<td>Namespace-wide</td>
+<td>yes</td>
+<td>no</td>
+<td><code>sealedsecrets.bitnami.com/namespace-wide: &quot;true&quot;</code></td>
+</tr>
+<tr>
+<td>Cluster-wide</td>
+<td>yes</td>
+<td>yes</td>
+<td><code>sealedsecrets.bitnami.com/cluster-wide: &quot;true&quot;</code></td>
+</tr>
+</tbody>
+</table>
+<ul>
+<li>Example 25-1:</li>
+</ul>
+<pre class="hl"><code><span class="c1"># sealedsecret.yaml</span>
+<span class="c1"># Command to create this sealed secret:</span>
+<span class="c1"># kubeseal --scope cluster-wide -f mysecret.yaml</span>
+<span class="nt">apiVersion</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">bitnami.com/v1alpha1</span>
+<span class="nt">kind</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">SealedSecret</span>
+<span class="nt">metadata</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">annotations</span><span class="p">:</span>
+<span class="w">    </span><span class="nt">sealedsecrets.bitnami.com/cluster-wide</span><span class="p">:</span><span class="w"> </span><span class="s">"true"</span>
+<span class="w">  </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">db-credentials</span>
+<span class="nt">spec</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">encryptedData</span><span class="p">:</span>
+<span class="w">    </span><span class="nt">password</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">AgCrKIIF2gA7tSR/gqw+FH6cEV..wPWWkHJbo=</span>
+<span class="w">    </span><span class="nt">user</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">AgAmvgFQBBNPlt9Gmx..0DNHJpDIMUGgwaQroXT+o=</span>
+</code></pre>
+<div class="callout c-note"><div class="callout-title">Name case</div><div class="callout-body">
+<p>The book names it <code>DB-credentials</code>; Kubernetes object names must be lower case (RFC 1123), so it is <code>db-credentials</code> here. Values are shortened in the book.</p>
+</div></div>
+<ul>
+<li>Back up the private key: if the operator is uninstalled without it, the SealedSecrets cannot be decrypted. Drawback: a server-side operator must run continuously.</li>
+</ul>
+<h4 id="external-secrets">External Secrets</h4>
+<ul>
+<li>The <strong>External Secrets Operator</strong> integrates a growing list of external <strong>secret management systems (SMSs)</strong>. Unlike Sealed Secrets, you do not manage encrypted storage yourself
+<ul>
+<li>the SMS handles encryption, decryption and persistence, with features such as key rotation and a UI, and lets different roles manage deployments and secrets separately.</li>
+</ul>
+</li>
+<li>The operator reconciles two resources:
+<ul>
+<li><strong>SecretStore</strong>: which SMS and how to connect;</li>
+<li><strong>ExternalSecret</strong>: which values to fetch, and the Secret to create.</li>
+</ul>
+</li>
+</ul>
+<p><img src="/book-digest/kubernetes-patterns/img/kp-25-external.svg" alt="External Secrets Operator" loading="lazy" /></p>
+<ul>
+<li>Example 25-2, a store for AWS Secrets Manager (credentials taken from a Secret <code>awssm-secret</code>):</li>
+</ul>
+<pre class="hl"><code><span class="c1"># secretstore-aws.yaml</span>
+<span class="nt">apiVersion</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">external-secrets.io/v1beta1</span>
+<span class="nt">kind</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">SecretStore</span>
+<span class="nt">metadata</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">secret-store-aws</span>
+<span class="nt">spec</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">provider</span><span class="p">:</span>
+<span class="w">    </span><span class="nt">aws</span><span class="p">:</span>
+<span class="w">      </span><span class="nt">service</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">SecretsManager</span>
+<span class="w">      </span><span class="nt">region</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">us-east-1</span>
+<span class="w">      </span><span class="nt">auth</span><span class="p">:</span>
+<span class="w">        </span><span class="nt">secretRef</span><span class="p">:</span>
+<span class="w">          </span><span class="nt">accessKeyIDSecretRef</span><span class="p">:</span>
+<span class="w">            </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">awssm-secret</span>
+<span class="w">            </span><span class="nt">key</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">access-key</span>
+<span class="w">          </span><span class="nt">secretAccessKeySecretRef</span><span class="p">:</span>
+<span class="w">            </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">awssm-secret</span>
+<span class="w">            </span><span class="nt">key</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">secret-access-key</span>
+</code></pre>
+<ul>
+<li>Example 25-3, mirroring two values into the Secret <code>db-credentials-secrets</code> (data entries corrected, see the note):</li>
+</ul>
+<pre class="hl"><code><span class="c1"># externalsecret.yaml</span>
+<span class="nt">apiVersion</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">external-secrets.io/v1</span>
+<span class="nt">kind</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">ExternalSecret</span>
+<span class="nt">metadata</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">db-credentials</span>
+<span class="nt">spec</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">refreshInterval</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">1h</span>
+<span class="w">  </span><span class="nt">secretStoreRef</span><span class="p">:</span>
+<span class="w">    </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">secret-store-aws</span>
+<span class="w">    </span><span class="nt">kind</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">SecretStore</span>
+<span class="w">  </span><span class="nt">target</span><span class="p">:</span>
+<span class="w">    </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">db-credentials-secrets</span>
+<span class="w">    </span><span class="nt">creationPolicy</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">Owner</span>
+<span class="w">  </span><span class="nt">data</span><span class="p">:</span>
+<span class="w">    </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">secretKey</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">username</span>
+<span class="w">      </span><span class="nt">remoteRef</span><span class="p">:</span>
+<span class="w">        </span><span class="nt">key</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">cluster/db-username</span>
+<span class="w">    </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">secretKey</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">password</span>
+<span class="w">      </span><span class="nt">remoteRef</span><span class="p">:</span>
+<span class="w">        </span><span class="nt">key</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">cluster/db-password</span>
+</code></pre>
+<div class="callout c-warning"><div class="callout-title">Field names and API version</div><div class="callout-body">
+<p>The book's <code>data</code> entries use <code>key:</code> and <code>name:</code>; the External Secrets reference defines each entry as <code>secretKey</code> (key in the target Secret) plus <code>remoteRef.key</code> (path in the SMS), as above. The current documentation also uses <code>apiVersion: external-secrets.io/v1</code> (the book has <code>v1beta1</code>, as does example 25-2).</p>
+</div></div>
+<ul>
+<li>Mappings are flexible, including templates that build structured config. Advantage over client-side tools: only the server-side operator holds the SMS credentials.</li>
+<li>The project merged several Secret-syncing projects and, in 2023, was the dominant solution for syncing external secrets into Kubernetes Secrets
+<ul>
+<li>Cost: an always-running server-side component.</li>
+</ul>
+</li>
+</ul>
+<h4 id="sops">Sops</h4>
+<ul>
+<li><strong>sops</strong>
+<ul>
+<li>(&quot;Secret OPerationS&quot;) is purely <strong>client-side</strong>, no cluster component</li>
+<li>It encrypts any YAML or JSON file's <strong>values</strong> while leaving keys readable, so files can sit in source control.</li>
+</ul>
+</li>
+</ul>
+<div class="callout c-note"><div class="callout-title">Project home</div><div class="callout-body">
+<p>The book attributes sops to Mozilla. Its repository says it began at Mozilla in 2015 and was donated to the <strong>CNCF as a Sandbox project in 2023</strong>; it now lives at <code>github.com/getsops/sops</code>.</p>
+</div></div>
+<ul>
+<li>Encryption options:
+<ul>
+<li>asymmetric local encryption with <strong>age</strong>, keys stored locally;</li>
+<li>a key held in a <strong>KMS</strong>: AWS KMS, Google KMS, Azure Key Vault, or self-hosted HashiCorp Vault, with their identity management controlling access to the key.</li>
+</ul>
+</li>
+</ul>
+<div class="callout c-note"><div class="callout-title">SMS versus KMS</div><div class="callout-body">
+<ul>
+<li>An <strong>SMS</strong> is a database for secrets with an API and fine-grained access control; encryption is transparent to you.</li>
+<li>A <strong>KMS</strong> stores and serves <strong>encryption keys</strong>, which you use to encrypt data elsewhere. (The book offers GnuPG keyservers as an example; those distribute public keys, so the comparison is loose.)</li>
+<li>Big clouds offer both, integrated with their identity management.</li>
+</ul>
+</div></div>
+<ul>
+<li>sops runs on your machine or in a pipeline; in a big cloud, a KMS integrates smoothly.</li>
+</ul>
+<p><img src="/book-digest/kubernetes-patterns/img/kp-25-sops.svg" alt="sops" loading="lazy" /></p>
+<ul>
+<li>Example 25-4, encrypting a ConfigMap with a fresh age key pair (the book uses a ConfigMap to show any resource works; real credentials belong in a Secret):</li>
+</ul>
+<pre class="hl"><code><span class="gp">$ </span>age-keygen<span class="w"> </span>-o<span class="w"> </span>keys.txt
+<span class="go">Public key: age1j49ugcg2rzyye07ksyvj5688m6hmv</span>
+
+<span class="gp">$ </span>cat<span class="w"> </span>configmap.yaml
+<span class="go">apiVersion: v1</span>
+<span class="go">kind: ConfigMap</span>
+<span class="go">metadata:</span>
+<span class="go">  name_unencrypted: db-auth</span>
+<span class="go">data:</span>
+<span class="gp">  # </span>User<span class="w"> </span>and<span class="w"> </span>Password
+<span class="go">  USER: "batman"</span>
+<span class="go">  PASSWORD: "r0b1n"</span>
+
+<span class="gp">$ </span>sops<span class="w"> </span>--encrypt<span class="w"> </span><span class="se">\</span>
+<span class="w">    </span>--age<span class="w"> </span>age1j49ugcg2rzyye07ksyvj5688m6hmv<span class="w"> </span><span class="se">\</span>
+<span class="w">    </span>configmap.yaml<span class="w"> </span>&gt;<span class="w"> </span>configmap_encrypted.yaml
+
+<span class="gp">$ </span>cat<span class="w"> </span>configmap_encrypted.yaml
+<span class="go">apiVersion: ENC[AES256_GCM,data:...,iv:...,tag:...,type:str]</span>
+<span class="go">kind: ENC[AES256_GCM,data:...,iv:...,tag:...,type:str]</span>
+<span class="go">metadata:</span>
+<span class="go">    name_unencrypted: db-auth</span>
+<span class="go">data:</span>
+<span class="gp">    #</span>ENC<span class="o">[</span>AES256_GCM,data:...,iv:...,tag:...,type:comment<span class="o">]</span>
+<span class="go">    USER: ENC[AES256_GCM,data:...,iv:...,tag:...=,type:str]</span>
+<span class="go">    PASSWORD: ENC[AES256_GCM,data:...,iv:...,tag:...,type:str]</span>
+<span class="go">sops:</span>
+<span class="go">    age:</span>
+<span class="go">        - recipient: age1j49ugcg2rzyye07ksyvj5688m6hmv</span>
+<span class="go">          enc: |</span>
+<span class="go">            -----BEGIN AGE ENCRYPTED FILE-----</span>
+<span class="go">            ...</span>
+<span class="go">            -----END AGE ENCRYPTED FILE-----</span>
+<span class="go">    last modified: "2022-09-20T09:56:49Z"</span>
+<span class="go">    mac: ENC[AES256_GCM,data:...,iv:...,tag:...,type:str]</span>
+<span class="go">    unencrypted_suffix: _unencrypted</span>
+</code></pre>
+<ul>
+<li>What the output shows:
+<ul>
+<li>every value is replaced by <code>ENC[...]</code>, even non-confidential ones such as <code>apiVersion</code> and <code>kind</code>;</li>
+<li><code>name</code> was renamed <code>name_unencrypted</code> so it stays clear; the <code>_unencrypted</code> suffix is stripped on decryption;</li>
+<li>a <code>sops</code> section holds decryption metadata, including the <strong>session key</strong> encrypted by age.</li>
+</ul>
+</li>
+<li>Example 25-5, decrypt and apply:</li>
+</ul>
+<pre class="hl"><code><span class="gp">$ </span><span class="nb">export</span><span class="w"> </span><span class="nv">SOPS_AGE_KEY_FILE</span><span class="o">=</span>keys.txt
+<span class="gp">$ </span>sops<span class="w"> </span>--decrypt<span class="w"> </span>configmap_encrypted.yaml<span class="w"> </span><span class="p">|</span><span class="w"> </span>kubectl<span class="w"> </span>apply<span class="w"> </span>-f<span class="w"> </span>-
+<span class="go">configmap/db-auth created</span>
+</code></pre>
+<ul>
+<li>sops gives easy GitOps integration with no add-on to run
+<ul>
+<li>But once applied, anyone with elevated rights can read the data through the Kubernetes API</li>
+<li>If that is unacceptable, look to centralized SMSs.</li>
+</ul>
+</li>
+</ul>
+<h3 id="centralized-secret-management">Centralized secret management</h3>
+<ul>
+<li>Secrets are as secure as Kubernetes can make them, yet any admin with cluster-wide read access can read them
+<ul>
+<li>The alternative to coding SMS access into the app: keep secrets in an external SMS and fetch them <strong>on demand over secure channels</strong>.</li>
+</ul>
+</li>
+</ul>
+<h4 id="secrets-store-csi-driver">Secrets Store CSI Driver</h4>
+<ul>
+<li><strong>CSI</strong>
+<ul>
+<li>(Container Storage Interface) lets third-party storage plug in as Kubernetes volumes. The community-maintained <strong>Secrets Store CSI Driver</strong> mounts secrets from SMSs as volumes</li>
+<li>unlike a Secret volume, <strong>nothing is stored in etcd</strong>.</li>
+</ul>
+</li>
+<li>Supports the major clouds' SMSs (AWS, Azure, GCP) and HashiCorp Vault. Setup is administrative:
+<ol>
+<li>Install the driver and provider configuration (needs cluster-admin).</li>
+<li>Configure access rules so a Kubernetes <strong>service account</strong> maps to a role in the secret manager.</li>
+</ol>
+</li>
+<li>Example 25-6, a <code>SecretProviderClass</code> for Vault:</li>
+</ul>
+<pre class="hl"><code><span class="c1"># secretproviderclass-vault.yaml</span>
+<span class="nt">apiVersion</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">secrets-store.csi.x-k8s.io/v1</span>
+<span class="nt">kind</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">SecretProviderClass</span>
+<span class="nt">metadata</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">vault-database</span>
+<span class="nt">spec</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">provider</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">vault</span>
+<span class="w">  </span><span class="nt">parameters</span><span class="p">:</span>
+<span class="w">    </span><span class="nt">vaultAddress</span><span class="p">:</span><span class="w"> </span><span class="s">"http://vault.default:8200"</span>
+<span class="w">    </span><span class="nt">roleName</span><span class="p">:</span><span class="w"> </span><span class="s">"database"</span>
+<span class="w">    </span><span class="nt">objects</span><span class="p">:</span><span class="w"> </span><span class="p p-Indicator">|</span>
+<span class="w">      </span><span class="no">- objectName: "database-password"</span>
+<span class="w">        </span><span class="no">secretPath: "secret/data/database-creds"</span>
+<span class="w">        </span><span class="no">secretKey: "password"</span>
+</code></pre>
+<ul>
+<li><code>provider</code> is <code>azure</code>, <code>gcp</code>, <code>aws</code> or <code>vault</code> (as of 2023); <code>roleName</code> is the Vault role holding the allowed service account; <code>objectName</code> becomes the file name in the volume.</li>
+<li>Example 25-7, a Pod mounting it; its service account <code>vault-access-sa</code> must belong to the Vault role <code>database</code>:</li>
+</ul>
+<pre class="hl"><code><span class="c1"># pod-csi-vault.yaml</span>
+<span class="nt">kind</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">Pod</span>
+<span class="nt">apiVersion</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">v1</span>
+<span class="nt">metadata</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">shell-pod</span>
+<span class="nt">spec</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">serviceAccountName</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">vault-access-sa</span>
+<span class="w">  </span><span class="nt">containers</span><span class="p">:</span>
+<span class="w">    </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">image</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">k8spatterns/random</span>
+<span class="w">      </span><span class="nt">volumeMounts</span><span class="p">:</span>
+<span class="w">        </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">secrets-store</span>
+<span class="w">          </span><span class="nt">mountPath</span><span class="p">:</span><span class="w"> </span><span class="s">"/secrets-store"</span>
+<span class="w">  </span><span class="nt">volumes</span><span class="p">:</span>
+<span class="w">    </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">secrets-store</span>
+<span class="w">      </span><span class="nt">csi</span><span class="p">:</span>
+<span class="w">        </span><span class="nt">driver</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">secrets-store.csi.k8s.io</span>
+<span class="w">        </span><span class="nt">readOnly</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">true</span>
+<span class="w">        </span><span class="nt">volumeAttributes</span><span class="p">:</span>
+<span class="w">          </span><span class="nt">secretProviderClass</span><span class="p">:</span><span class="w"> </span><span class="s">"vault-database"</span>
+</code></pre>
+<ul>
+<li>Complex to set up, simple to use, and confidential data stays out of Kubernetes. More moving parts, though: more can break and troubleshooting is harder.</li>
+</ul>
+<h4 id="pod-injection">Pod injection</h4>
+<ul>
+<li>Proprietary SMS client libraries still need SMS credentials stored with the app and a hard code dependency. The CSI approach is much more decoupled. Other options reuse earlier patterns:
+<ul>
+<li>an <strong>init container</strong> (chapter 15) fetches secrets once into a shared volume before the app starts;</li>
+<li>a <strong>sidecar</strong> (chapter 16) keeps syncing them into an ephemeral volume, so <strong>rotated</strong> secrets reach the app.</li>
+</ul>
+</li>
+<li>Wiring these by hand is tedious
+<ul>
+<li>let a controller inject them. The <strong>HashiCorp Vault Agent Injector</strong> is a <strong>mutating webhook</strong> (chapter 27): when a Pod carries Vault-specific annotations, it adds a container that syncs with Vault and a volume for the data, transparently.</li>
+</ul>
+</li>
+</ul>
+<p><img src="/book-digest/kubernetes-patterns/img/kp-25-sms.svg" alt="CSI driver and injector" loading="lazy" /></p>
+<ul>
+<li>Fewer moving parts than a CSI provider setup, and apps still just read files.</li>
+</ul>
+<h2 id="discussion">Discussion</h2>
+<ul>
+<li>Which to use, per the book:</li>
+</ul>
+<table>
+<thead>
+<tr>
+<th>Goal</th>
+<th>Choice</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Simple encryption of Secrets kept in readable places such as Git</td>
+<td>sops (client-side)</td>
+</tr>
+<tr>
+<td>Separate retrieving credentials from a remote SMS from using them</td>
+<td>External Secrets Operator</td>
+</tr>
+<tr>
+<td>Nothing confidential stored permanently in the cluster, apart from vault access tokens</td>
+<td>Secrets Store CSI Driver</td>
+</tr>
+<tr>
+<td>Easy consumption shielded from direct SMS access</td>
+<td>sidecar injection such as the Vault Agent Injector, at the cost of security annotations leaking into app deployments</td>
+</tr>
+</tbody>
+</table>
+<ul>
+<li>The projects are the 2023 front-runners and will change, but the techniques (client-side encryption, Secret synchronization, volume projection, sidecar injection) are universal.</li>
+<li>A clear warning: someone with evil intent and <strong>full root access</strong> to your cluster and containers will always find a way to the data. The pattern makes it as hard as possible.</li>
+</ul>
+<h2 id="summary-points">Summary points</h2>
+<ul>
+<li>Never commit plain Secrets; encrypt them (sops, Sealed Secrets) or reference an SMS (External Secrets).</li>
+<li>If cluster admins must not see secrets, keep them out of etcd (CSI driver, injection).</li>
+<li>Every option adds parts; pick the smallest one that meets your trust boundary.</li>
+</ul>
+<details class="callout c-note"><summary>Terms to carry forward</summary><div class="callout-body">
+<ul>
+<li><strong>SealedSecret / kubeseal</strong>: encrypted Secret custom resource / CLI that creates it.</li>
+<li><strong>SMS / KMS</strong>: secret management system / key management system.</li>
+<li><strong>SecretStore / ExternalSecret</strong>: External Secrets Operator's connection and mapping resources.</li>
+<li><strong>sops / age</strong>: client-side file encryption tool / modern encryption tool it can use.</li>
+<li><strong>Secrets Store CSI Driver / SecretProviderClass</strong>: mounts SMS secrets as volumes / configures the provider.</li>
+<li><strong>Mutating webhook</strong>: admission callback that changes objects on creation.</li>
+</ul>
+</div></details>
+<h2 id="q-a">Q&amp;A</h2>
+<h2 id="source">Source</h2>
+<ul>
+<li>Bilgin Ibryam and Roland Huß, <em>Kubernetes Patterns</em>, 2nd edition (O'Reilly Media, 2023, ISBN 9781098131678), chapter 25: <a href="https://learning.oreilly.com/library/view/kubernetes-patterns-2nd/9781098131678/ch25.html" target="_blank" rel="noopener noreferrer">https://learning.oreilly.com/library/view/kubernetes-patterns-2nd/9781098131678/ch25.html</a></li>
+<li>Example code (CC BY 4.0): <a href="https://github.com/k8spatterns/examples" target="_blank" rel="noopener noreferrer">https://github.com/k8spatterns/examples</a> (Secure Configuration example)</li>
+<li>Alex Soto Bueno and Andrew Block, <em>Kubernetes Secrets Management</em> (Manning, 2022): <a href="https://www.manning.com/books/kubernetes-secrets-management" target="_blank" rel="noopener noreferrer">https://www.manning.com/books/kubernetes-secrets-management</a></li>
+<li>Sealed Secrets: <a href="https://github.com/bitnami-labs/sealed-secrets" target="_blank" rel="noopener noreferrer">https://github.com/bitnami-labs/sealed-secrets</a></li>
+<li>External Secrets Operator (current <code>external-secrets.io/v1</code> API, read 2026-12-31): <a href="https://external-secrets.io/" target="_blank" rel="noopener noreferrer">https://external-secrets.io/</a></li>
+<li>sops (CNCF Sandbox since 2023): <a href="https://github.com/getsops/sops" target="_blank" rel="noopener noreferrer">https://github.com/getsops/sops</a></li>
+<li>Kubernetes Secrets Store CSI Driver: <a href="https://secrets-store-csi-driver.sigs.k8s.io/" target="_blank" rel="noopener noreferrer">https://secrets-store-csi-driver.sigs.k8s.io/</a></li>
+<li>HashiCorp Vault Agent Injector: <a href="https://developer.hashicorp.com/vault/docs/platform/k8s/injector" target="_blank" rel="noopener noreferrer">https://developer.hashicorp.com/vault/docs/platform/k8s/injector</a></li>
+<li>Own-words summary, read in O'Reilly online; manifests follow the book's CC BY 4.0 examples; diagrams drawn here.</li>
+</ul>
+<h2 id="related">Related</h2>
+<ul>
+<li><a href="/book-digest/kubernetes-patterns/kp-15-init-container/">Kubernetes Patterns 15: Init Container</a></li>
+<li><a href="/book-digest/kubernetes-patterns/kp-16-sidecar/">Kubernetes Patterns 16: Sidecar</a></li>
+<li><a href="/book-digest/kubernetes-patterns/kp-20-configuration-resource/">Kubernetes Patterns 20: Configuration Resource</a></li>
+<li><a href="/book-digest/kubernetes-patterns/kp-26-access-control/">Kubernetes Patterns 26: Access Control</a></li>
+<li><a href="/book-digest/cloud-native-spring-in-action/cnsa-15-continuous-delivery-and-gitops/">Cloud Native Spring in Action 15: Continuous Delivery and GitOps</a></li>
+</ul>
+<nav class="pager"><a href="/book-digest/kubernetes-patterns/kp-24-network-segmentation/">&larr; Kubernetes Patterns 24: Network Segmentation</a><a href="/book-digest/kubernetes-patterns/">Contents</a><a href="/book-digest/kubernetes-patterns/kp-26-access-control/">Kubernetes Patterns 26: Access Control &rarr;</a></nav></main>
+<style>
+main img{cursor:zoom-in}
+#zb{position:fixed;inset:0;background:rgba(0,0,0,.92);z-index:9999;display:none;touch-action:none;overflow:hidden}
+#zb img{position:absolute;left:0;top:0;transform-origin:0 0;max-width:none;background:#fff;border-radius:6px;user-select:none;-webkit-user-drag:none;cursor:grab}
+#zx{position:fixed;top:10px;right:12px;z-index:10000;display:none;font:600 15px system-ui;color:#fff;background:rgba(255,255,255,.18);border:0;border-radius:20px;padding:8px 14px}
+</style>
+<div id="zb"></div><button id="zx" aria-label="Close">Close</button>
+<script>
+(function(){
+var zb=document.getElementById('zb'),zx=document.getElementById('zx'),im=null,s=1,x=0,y=0,mn=1,P={},d0=0,s0=1,last=0,moved=false;
+function ap(){im.style.transform='translate('+x+'px,'+y+'px) scale('+s+')';}
+function fit(){var W=zb.clientWidth,H=zb.clientHeight,w=im.naturalWidth||W,h=im.naturalHeight||H;mn=Math.min(W/w,H/h,1);im.style.width=w+'px';im.style.height=h+'px';s=mn;x=(W-w*s)/2;y=(H-h*s)/2;ap();}
+function clamp(){var W=zb.clientWidth,H=zb.clientHeight,w=im.naturalWidth*s,h=im.naturalHeight*s;x=w<=W?(W-w)/2:Math.min(0,Math.max(W-w,x));y=h<=H?(H-h)/2:Math.min(0,Math.max(H-h,y));}
+function zoomAt(cx,cy,ns){ns=Math.max(mn,Math.min(ns,mn*8));x=cx-(cx-x)*ns/s;y=cy-(cy-y)*ns/s;s=ns;clamp();ap();}
+function open(src,alt){im=new Image();im.alt=alt||'';im.draggable=false;zb.innerHTML='';zb.appendChild(im);zb.style.display='block';zx.style.display='block';document.body.style.overflow='hidden';im.onload=fit;im.src=src;if(im.complete&&im.naturalWidth)fit();}
+function close(){zb.style.display='none';zx.style.display='none';zb.innerHTML='';document.body.style.overflow='';P={};}
+document.addEventListener('click',function(e){var t=e.target;if(t.tagName==='IMG'&&t.closest('main')&&zb.style.display!=='block'){e.preventDefault();open(t.currentSrc||t.src,t.alt);}});
+zx.addEventListener('click',close);
+document.addEventListener('keydown',function(e){if(e.key==='Escape')close();});
+zb.addEventListener('wheel',function(e){e.preventDefault();zoomAt(e.clientX,e.clientY,s*(e.deltaY<0?1.15:1/1.15));},{passive:false});
+zb.addEventListener('pointerdown',function(e){zb.setPointerCapture(e.pointerId);P[e.pointerId]={x:e.clientX,y:e.clientY};moved=false;var k=Object.keys(P);if(k.length===2){var a=P[k[0]],b=P[k[1]];d0=Math.hypot(a.x-b.x,a.y-b.y);s0=s;}});
+zb.addEventListener('pointermove',function(e){if(!P[e.pointerId])return;var k=Object.keys(P),o=P[e.pointerId];if(k.length===1){x+=e.clientX-o.x;y+=e.clientY-o.y;if(Math.abs(e.clientX-o.x)+Math.abs(e.clientY-o.y)>2)moved=true;P[e.pointerId]={x:e.clientX,y:e.clientY};clamp();ap();}else if(k.length===2){P[e.pointerId]={x:e.clientX,y:e.clientY};var a=P[k[0]],b=P[k[1]];moved=true;zoomAt((a.x+b.x)/2,(a.y+b.y)/2,s0*Math.hypot(a.x-b.x,a.y-b.y)/d0);}});
+function up(e){if(!P[e.pointerId])return;var wasOne=Object.keys(P).length===1;delete P[e.pointerId];if(wasOne&&!moved){var n=Date.now();if(n-last<300){zoomAt(e.clientX,e.clientY,s>mn*1.5?mn:mn*3);last=0;}else last=n;}}
+zb.addEventListener('pointerup',up);zb.addEventListener('pointercancel',function(e){delete P[e.pointerId];});
+})();
+</script>
+<script>
+(function(){var d=document.documentElement,b=document.getElementById('th');if(!b)return;
+var mq=window.matchMedia?matchMedia('(prefers-color-scheme: dark)'):null;
+function cur(){return d.getAttribute('data-theme')||(mq&&mq.matches?'dark':'light');}
+function lab(){b.textContent=cur()==='dark'?'Light':'Dark';}
+b.addEventListener('click',function(){var n=cur()==='dark'?'light':'dark';d.setAttribute('data-theme',n);try{localStorage.setItem('theme',n);}catch(e){}lab();});
+if(mq&&mq.addEventListener)mq.addEventListener('change',lab);lab();})();
+</script>
+<script>
+(function(){
+var h=document.documentElement;
+if(!/(^|\s)k(\s|$)/.test(h.className))return;
+try{
+var main=document.querySelector('main');if(!main)return;
+var G=32,W=0,PH=0,pg=0,np=1,fs=1.25,KEY='kpg:'+location.pathname,tm=null;
+function ls(k,v){try{if(v===undefined)return localStorage.getItem(k);localStorage.setItem(k,v);}catch(e){}return null;}
+var s0=parseFloat(ls('kfs'));if(s0>0.8&&s0<2.6)fs=s0;
+var kpn=main.querySelector('#kpn'),dP=kpn?kpn.getAttribute('data-prev'):'',dN=kpn?kpn.getAttribute('data-next'):'',lP=kpn?kpn.getAttribute('data-pl'):'',lN=kpn?kpn.getAttribute('data-nl'):'';
+var kp=document.createElement('div');kp.id='kp';
+while(main.firstChild)kp.appendChild(main.firstChild);
+main.appendChild(kp);
+var f=document.createElement('div');f.id='kf';
+// One bar at the top, so the whole screen below it is for reading: the site's own links (Index, Contents) first, then the page controls
+var nav='',tl=document.querySelectorAll('.top a.btn');
+for(var t=0;t<tl.length;t++){if(tl[t].id==='kt'||tl[t].getAttribute('aria-label'))continue;nav+='<a href="'+tl[t].getAttribute('href')+'">'+(tl[t].textContent||'').replace(/^\s*\u2630\s*/,'')+'</a>';}
+f.innerHTML=nav+'<button id="kfm" type="button">A&minus;</button><button id="kfp" type="button">A+</button><button id="kpv" type="button">&lsaquo; Back</button><span id="kn">1 / 1</span><button id="knx" type="button">Next &rsaquo;</button><a href="?kindle=0">Exit</a>';
+main.parentNode.insertBefore(f,main);
+h.className+=' kp';
+var kn=document.getElementById('kn'),bp=document.getElementById('kpv'),bn=document.getElementById('knx');
+function lay(keep){
+  var fr=np>1?pg/(np-1):0;
+  document.body.style.height=window.innerHeight+'px';
+  document.body.style.fontSize=fs+'em';
+  var cs=getComputedStyle(main);
+  W=Math.floor(main.clientWidth-parseFloat(cs.paddingLeft)-parseFloat(cs.paddingRight));
+  PH=Math.floor(main.clientHeight-parseFloat(cs.paddingTop)-parseFloat(cs.paddingBottom));
+  if(W<100||PH<100)return;
+  kp.style.width=W+'px';kp.style.height=PH+'px';
+  kp.style.webkitColumnWidth=W+'px';kp.style.columnWidth=W+'px';
+  kp.style.webkitColumnGap=G+'px';kp.style.columnGap=G+'px';
+  var im=kp.getElementsByTagName('img');
+  for(var i=0;i<im.length;i++)im[i].style.maxHeight=(PH-12)+'px';
+  var r0=kp.getBoundingClientRect().left,le=kp.lastElementChild,rt=le?le.getBoundingClientRect().right-r0:0;
+  var w=Math.max(kp.scrollWidth,rt);
+  np=Math.max(1,Math.ceil((w+G-4)/(W+G)));
+  pg=keep===false?pg:Math.round(fr*(np-1));
+  pg=Math.max(0,Math.min(np-1,pg));
+}
+function show(){
+  var tx='translateX('+(-pg*(W+G))+'px)';
+  kp.style.webkitTransform=tx;kp.style.transform=tx;
+  kn.textContent=(pg+1)+' / '+np;
+  bp.disabled=pg<=0&&!dP;bn.disabled=pg>=np-1&&!dN;
+  bp.innerHTML=(pg<=0&&dP)?'&lsaquo; Previous '+lP:'&lsaquo; Back';
+  bn.innerHTML=(pg>=np-1&&dN)?'Next '+lN+' &rsaquo;':'Next &rsaquo;';
+  main.scrollLeft=0;main.scrollTop=0;window.scrollTo(0,0);
+  ls(KEY,np>1?String(pg/(np-1)):'0');
+}
+function go(n){pg=Math.max(0,Math.min(np-1,n));show();}
+// At the last page Next goes on to the next chapter (or the next book); at the first page Back goes to the end of the previous one
+function leave(href,toEnd){try{var u=document.createElement('a');u.href=href;ls('kpg:'+u.pathname,toEnd?'1':'0');}catch(e){}location.href=href;}
+function nextP(){if(pg<np-1)go(pg+1);else if(dN)leave(dN,false);}
+function prevP(){if(pg>0)go(pg-1);else if(dP)leave(dP,true);}
+function sched(){clearTimeout(tm);tm=setTimeout(function(){lay(true);show();},60);}
+function toId(id){
+  var el=id&&document.getElementById(id);if(!el)return false;
+  var d=el.getBoundingClientRect().left-kp.getBoundingClientRect().left;
+  go(Math.floor((d+2)/(W+G)));return true;
+}
+function closest(n,sel){
+  var m=Element.prototype.matches||Element.prototype.webkitMatchesSelector||Element.prototype.msMatchesSelector;
+  while(n&&n.nodeType===1){if(m.call(n,sel))return n;n=n.parentNode;}
+  return null;
+}
+lay(false);
+var hid=location.hash?decodeURIComponent(location.hash.slice(1)):'';
+if(!(hid&&toId(hid))){
+  var sv=parseFloat(ls(KEY));
+  if(sv>=0&&sv<=1)pg=Math.round(sv*(np-1));
+  show();
+}
+document.addEventListener('click',function(e){
+  var n=e.target,a=closest(n,'a[href^="#"]');
+  if(a&&closest(a,'#kp')){e.preventDefault();toId(decodeURIComponent(a.getAttribute('href').slice(1)));return;}
+  if(closest(n,'a,button,summary,input,#kf,#zb,#zx,.top')||n.tagName==='IMG')return;
+  if(e.clientX/window.innerWidth<0.3)prevP();else nextP();
+});
+bp.addEventListener('click',prevP);
+bn.addEventListener('click',nextP);
+document.getElementById('kfm').addEventListener('click',function(){fs=Math.max(0.9,Math.round((fs-0.1)*10)/10);ls('kfs',String(fs));lay(true);show();});
+document.getElementById('kfp').addEventListener('click',function(){fs=Math.min(2.4,Math.round((fs+0.1)*10)/10);ls('kfs',String(fs));lay(true);show();});
+document.addEventListener('keydown',function(e){
+  var k=e.key;
+  if(k==='ArrowRight'||k==='PageDown'||k===' ')nextP();
+  else if(k==='ArrowLeft'||k==='PageUp')prevP();
+});
+main.addEventListener('scroll',function(){main.scrollLeft=0;main.scrollTop=0;});
+window.addEventListener('resize',sched);window.addEventListener('orientationchange',sched);window.addEventListener('load',sched);
+document.addEventListener('toggle',sched,true);
+kp.addEventListener('load',function(e){if(e.target&&e.target.tagName==='IMG')sched();},true);
+}catch(err){h.className=h.className.replace(/(^|\s)kp(\s|$)/,' ');}
+})();
+</script></body></html>

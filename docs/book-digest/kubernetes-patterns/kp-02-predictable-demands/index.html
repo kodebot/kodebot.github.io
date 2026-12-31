@@ -1,0 +1,612 @@
+<!doctype html>
+<html lang="en-GB"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex,nofollow,noarchive,nosnippet">
+<meta name="referrer" content="no-referrer">
+<title>Kubernetes Patterns 2: Predictable Demands</title>
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/book-digest/style.css">
+<script>
+(function(){var d=document.documentElement,q=location.search,m=null;
+try{var th=localStorage.getItem('theme');if(th=='dark'||th=='light')d.setAttribute('data-theme',th);}catch(e){}
+try{if(/[?&]kindle=1/.test(q)){localStorage.setItem('kmode','1');document.cookie='kmode=1;path=/book-digest;max-age=31536000';}
+else if(/[?&]kindle=0/.test(q)){localStorage.setItem('kmode','0');document.cookie='kmode=0;path=/book-digest;max-age=31536000';}}catch(e){}
+try{m=localStorage.getItem('kmode');}catch(e){}
+if(m===null){var c=document.cookie.match(/(?:^|; )kmode=(\d)/);if(c)m=c[1];}
+if(/[?&]kindle=1/.test(q))m='1';else if(/[?&]kindle=0/.test(q))m='0';
+if(m==='1'||(m!=='0'&&/Kindle|Silk|KF[A-Z]{2,}|Kobo/i.test(navigator.userAgent))){d.className+=' k';d.setAttribute('data-theme','light');}})();
+</script></head><body>
+<div class="top"><a class="btn" href="/book-digest/">&#9776; Index</a><a class="btn" href="/book-digest/kubernetes-patterns/">Contents</a><span class="ttl">Kubernetes Patterns</span><span class="sp"></span><a class="btn" href="/book-digest/kubernetes-patterns/kp-01-introduction/" aria-label="Previous">&lsaquo; Prev</a><a class="btn" href="/book-digest/kubernetes-patterns/kp-03-declarative-deployment/" aria-label="Next">Next &rsaquo;</a><button class="btn" id="th" type="button" title="Switch between light and dark theme">Dark</button><a class="btn" id="kt" href="?kindle=1" title="Page-turning view for e-readers">Kindle</a></div>
+<main>
+<div id="kpn" hidden data-prev="/book-digest/kubernetes-patterns/kp-01-introduction/" data-pl="chapter" data-next="/book-digest/kubernetes-patterns/kp-03-declarative-deployment/" data-nl="chapter"></div><h1 id="kubernetes-patterns-2-predictable-demands">Kubernetes Patterns 2: Predictable Demands</h1>
+<p>Source: Bilgin Ibryam and Roland Huß, <em>Kubernetes Patterns</em>, 2nd edition (O'Reilly, 2023), chapter 2 (Part I, Foundational Patterns). Previous: <a href="/book-digest/kubernetes-patterns/kp-01-introduction/">Kubernetes Patterns 1: Introduction</a>. Next: <a href="/book-digest/kubernetes-patterns/kp-03-declarative-deployment/">Kubernetes Patterns 3: Declarative Deployment</a>.</p>
+<div class="callout c-abstract"><div class="callout-title">Takeaways</div><div class="callout-body">
+<ul>
+<li><strong>Declare what your container needs</strong>: runtime dependencies (volumes, ports, ConfigMaps, Secrets) and resource profiles (requests and limits). Kubernetes uses them to place Pods and to decide what to kill first.</li>
+<li><strong>Requests</strong> drive scheduling; <strong>limits</strong> cap growth. CPU over its limit is throttled; memory over its limit gets the container killed.</li>
+<li>Requests and limits set the Pod's <strong>QoS class</strong> (Best-Effort, Burstable, Guaranteed), which sets the kill order when a node runs short.</li>
+<li>The authors' rule: <strong>memory requests equal limits; CPU requests but no CPU limits.</strong></li>
+<li><strong>PriorityClass</strong> orders scheduling and can <strong>preempt</strong> lower-priority Pods; <strong>ResourceQuota</strong> and <strong>LimitRange</strong> keep a namespace within bounds.</li>
+</ul>
+</div></div>
+<h2 id="problem">Problem</h2>
+<ul>
+<li>Kubernetes runs any language that fits in a container, but runtimes differ: compiled code typically runs faster and uses less memory than JIT or interpreted runtimes.</li>
+<li>Within one category of languages, the <strong>domain, business logic and implementation</strong> matter more for resource use than the language.</li>
+<li>Apps also depend on platform capabilities such as storage and configuration.</li>
+</ul>
+<h2 id="solution">Solution</h2>
+<ul>
+<li>Knowing each container's needs matters for two reasons:
+<ul>
+<li><strong>placement</strong>: with shared hardware and many processes of different priorities, the only way they coexist is if every process's demands are known in advance;</li>
+<li><strong>capacity planning</strong>: per-service profiles times instance counts tell you which machines to buy for each environment.</li>
+</ul>
+</li>
+</ul>
+<h3 id="runtime-dependencies">Runtime dependencies</h3>
+<p><img src="/book-digest/kubernetes-patterns/img/kp-02-dependencies.svg" alt="Where runtime dependencies bite" loading="lazy" /></p>
+<ul>
+<li><strong>Storage.</strong> A container's filesystem is ephemeral. A <strong>volume</strong> is Pod-level storage that survives container restarts.
+<ul>
+<li><code>emptyDir</code> lives exactly as long as the Pod.</li>
+<li>For data that must outlive the Pod, mount a volume backed by a <strong>PersistentVolumeClaim (PVC)</strong>.</li>
+<li>The scheduler checks the volume type: if no node can provide it, the Pod is <strong>never scheduled</strong>.</li>
+</ul>
+</li>
+<li>Example 2-1, a Pod that will not run until the claim <code>random-generator-log</code> exists and is bound:</li>
+</ul>
+<pre class="hl"><code><span class="c1"># pod-with-pvc.yaml</span>
+<span class="nt">apiVersion</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">v1</span>
+<span class="nt">kind</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">Pod</span>
+<span class="nt">metadata</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">random-generator</span>
+<span class="nt">spec</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">containers</span><span class="p">:</span>
+<span class="w">    </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">image</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">k8spatterns/random-generator:1.0</span>
+<span class="w">      </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">random-generator</span>
+<span class="w">      </span><span class="nt">volumeMounts</span><span class="p">:</span>
+<span class="w">        </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">mountPath</span><span class="p">:</span><span class="w"> </span><span class="s">"/logs"</span>
+<span class="w">          </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">log-volume</span>
+<span class="w">  </span><span class="nt">volumes</span><span class="p">:</span>
+<span class="w">    </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">log-volume</span>
+<span class="w">      </span><span class="nt">persistentVolumeClaim</span><span class="p">:</span>
+<span class="w">        </span><span class="nt">claimName</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">random-generator-log</span>
+</code></pre>
+<ul>
+<li><strong>Host ports.</strong> <code>hostPort</code> binds a container port to the same port on the node. Only one Pod per node can hold that port, so you can scale to at most as many Pods as you have nodes.</li>
+</ul>
+<div class="callout c-note"><div class="callout-title">Wording check: hostPort</div><div class="callout-body">
+<p>The book says <code>hostPort</code> &quot;reserves the port on each node in the cluster&quot;. In practice the port is taken only on the node where the Pod runs; the effect the book describes, one such Pod per node, follows from that. The Kubernetes configuration best practices advise against <code>hostPort</code> unless you need it, for exactly this scheduling limit.</p>
+</div></div>
+<ul>
+<li><strong>Configuration.</strong> ConfigMaps (and Secrets, &quot;slightly more secure&quot;) are consumed as environment variables or files (chapter 20).
+<ul>
+<li>A missing ConfigMap does <strong>not</strong> block scheduling: the Pod lands on a node, then the container <strong>fails to start</strong>.</li>
+</ul>
+</li>
+<li>Example 2-2, a mandatory dependency on the key <code>pattern</code> in ConfigMap <code>random-generator-config</code>:</li>
+</ul>
+<pre class="hl"><code><span class="c1"># pod-with-configmap.yaml</span>
+<span class="nt">apiVersion</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">v1</span>
+<span class="nt">kind</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">Pod</span>
+<span class="nt">metadata</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">random-generator</span>
+<span class="nt">spec</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">containers</span><span class="p">:</span>
+<span class="w">    </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">image</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">k8spatterns/random-generator:1.0</span>
+<span class="w">      </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">random-generator</span>
+<span class="w">      </span><span class="nt">env</span><span class="p">:</span>
+<span class="w">        </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">PATTERN</span>
+<span class="w">          </span><span class="nt">valueFrom</span><span class="p">:</span>
+<span class="w">            </span><span class="nt">configMapKeyRef</span><span class="p">:</span>
+<span class="w">              </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">random-generator-config</span>
+<span class="w">              </span><span class="nt">key</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">pattern</span>
+</code></pre>
+<ul>
+<li>Creating ConfigMaps and Secrets is a deployment task; storage and ports come from the nodes. Design with these constraints in mind, since each one narrows where (or whether) the Pod runs.</li>
+</ul>
+<h3 id="resource-profiles">Resource profiles</h3>
+<ul>
+<li>A <strong>compute resource</strong> can be requested by, allocated to and consumed by a container. Two kinds:
+<ul>
+<li><strong>compressible</strong> (CPU, network bandwidth): overuse means <strong>throttling</strong>;</li>
+<li><strong>incompressible</strong> (memory): overuse means the container is <strong>killed</strong>, because there is no other way to make an app give memory back.</li>
+</ul>
+</li>
+<li><strong>Requests</strong> are the minimum, <strong>limits</strong> the maximum: like soft and hard limits, or <code>-Xms</code> and <code>-Xmx</code> for a JVM heap.</li>
+<li>The scheduler uses <strong>only requests</strong>: a node qualifies if its free capacity covers the sum of all the Pod's container requests.</li>
+<li>Example 2-3: request 100 millicores and 200 MiB, limit memory to 200 MiB, and deliberately no CPU limit:</li>
+</ul>
+<pre class="hl"><code><span class="c1"># pod-resources.yaml</span>
+<span class="nt">apiVersion</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">v1</span>
+<span class="nt">kind</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">Pod</span>
+<span class="nt">metadata</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">random-generator</span>
+<span class="nt">spec</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">containers</span><span class="p">:</span>
+<span class="w">    </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">image</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">k8spatterns/random-generator:1.0</span>
+<span class="w">      </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">random-generator</span>
+<span class="w">      </span><span class="nt">resources</span><span class="p">:</span>
+<span class="w">        </span><span class="nt">requests</span><span class="p">:</span>
+<span class="w">          </span><span class="nt">cpu</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">100m</span>
+<span class="w">          </span><span class="nt">memory</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">200Mi</span>
+<span class="w">        </span><span class="nt">limits</span><span class="p">:</span>
+<span class="w">          </span><span class="nt">memory</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">200Mi</span>
+</code></pre>
+<p><img src="/book-digest/kubernetes-patterns/img/kp-02-requests-limits.svg" alt="Requests, limits, and what happens on overuse" loading="lazy" /></p>
+<ul>
+<li>Resource types you can request and limit:</li>
+</ul>
+<table>
+<thead>
+<tr>
+<th>Resource</th>
+<th>Kind</th>
+<th>What it covers</th>
+<th>Over the limit</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>memory</code></td>
+<td>incompressible</td>
+<td>heap and other memory, plus <code>emptyDir</code> with <code>medium: Memory</code></td>
+<td>container killed (see note)</td>
+</tr>
+<tr>
+<td><code>cpu</code></td>
+<td>compressible</td>
+<td>CPU cycles</td>
+<td>throttled; under contention, CPU is shared in proportion to requests</td>
+</tr>
+<tr>
+<td><code>ephemeral-storage</code></td>
+<td>incompressible</td>
+<td>logs, writable container layers, disk-backed <code>emptyDir</code></td>
+<td>Pod evicted from the node</td>
+</tr>
+<tr>
+<td><code>hugepages-&lt;size&gt;</code></td>
+<td>not overcommittable</td>
+<td>pre-allocated large memory pages (2 MB, 1 GB) mounted as volumes</td>
+<td>request must equal limit, for example <code>hugepages-1Gi: 2Gi</code> for two 1 GB pages</td>
+</tr>
+</tbody>
+</table>
+<div class="callout c-note"><div class="callout-title">Wording check: memory limit</div><div class="callout-body">
+<p>The book says exceeding the memory limit makes the Pod &quot;evicted&quot;, deleted and recreated perhaps on another node. Per the Kubernetes documentation, a container over its memory limit is <strong>OOM-killed</strong> by the kernel and restarted in place according to the Pod's restart policy. <strong>Eviction</strong> is a separate mechanism: the kubelet removes Pods when the whole node runs short (node-pressure eviction).</p>
+</div></div>
+<div class="callout c-note"><div class="callout-title">Java on Kubernetes</div><div class="callout-body">
+<p>The <code>-Xms</code>/<code>-Xmx</code> analogy is a good bridge. In a container, size the heap relative to the memory limit (for example with <code>-XX:MaxRAMPercentage</code>) and leave room for non-heap memory such as metaspace and thread stacks, or the container can hit its limit while the heap still looks healthy (unverified as a general rule; check with your JVM's container-awareness documentation).</p>
+</div></div>
+<h3 id="quality-of-service">Quality of Service</h3>
+<p><img src="/book-digest/kubernetes-patterns/img/kp-02-qos.svg" alt="QoS classes and kill order" loading="lazy" /></p>
+<ul>
+<li>What you set (or omit) gives the Pod a QoS class, which ranks it when the node runs out of incompressible resources:</li>
+</ul>
+<table>
+<thead>
+<tr>
+<th>QoS</th>
+<th>How you get it</th>
+<th>Under pressure</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Best-Effort</td>
+<td>no requests or limits on any container</td>
+<td>lowest priority, killed first</td>
+</tr>
+<tr>
+<td>Burstable</td>
+<td>requests set, limits higher than requests</td>
+<td>killed once no Best-Effort Pods remain</td>
+</tr>
+<tr>
+<td>Guaranteed</td>
+<td>requests equal limits</td>
+<td>highest priority, killed last; least surprise, no OOM-triggered evictions</td>
+</tr>
+</tbody>
+</table>
+<div class="callout c-warning"><div class="callout-title">The two recommendations interact</div><div class="callout-body">
+<p>The authors and others recommend:</p>
+<ul>
+<li><strong>memory</strong>: always set requests equal to limits;</li>
+<li><strong>CPU</strong>: set requests, no limits (see &quot;For the Love of God, Stop Using CPU Limits on Kubernetes&quot;).</li>
+</ul>
+<p>Per the Kubernetes QoS documentation, Guaranteed needs <strong>both</strong> CPU and memory requests equal to limits in every container. A Pod that follows the CPU advice (no CPU limit) is therefore <strong>Burstable</strong>, not Guaranteed. You still get predictable memory, but not the top QoS rank.</p>
+</div></div>
+<h3 id="pod-priority">Pod priority</h3>
+<ul>
+<li>A <strong>PriorityClass</strong> is a cluster-wide (non-namespaced) object holding an integer; higher means more important. Pods refer to it by <code>priorityClassName</code>.</li>
+<li>Example 2-4, a class of value 1,000 and a Pod that uses it:</li>
+</ul>
+<pre class="hl"><code><span class="c1"># priority.yaml</span>
+<span class="nt">apiVersion</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">scheduling.k8s.io/v1</span>
+<span class="nt">kind</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">PriorityClass</span>
+<span class="nt">metadata</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">high-priority</span>
+<span class="nt">value</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">1000</span>
+<span class="nt">globalDefault</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">false</span>
+<span class="nt">description</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">This is a very high-priority Pod class</span>
+<span class="nn">---</span>
+<span class="nt">apiVersion</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">v1</span>
+<span class="nt">kind</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">Pod</span>
+<span class="nt">metadata</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">random-generator</span>
+<span class="w">  </span><span class="nt">labels</span><span class="p">:</span>
+<span class="w">    </span><span class="nt">env</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">random-generator</span>
+<span class="nt">spec</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">containers</span><span class="p">:</span>
+<span class="w">    </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">image</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">k8spatterns/random-generator:1.0</span>
+<span class="w">      </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">random-generator</span>
+<span class="w">  </span><span class="nt">priorityClassName</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">high-priority</span>
+</code></pre>
+<ul>
+<li><code>globalDefault: true</code> applies a class to Pods that name none; only one class may have it.</li>
+<li>How it works:
+<ol>
+<li>the priority admission controller copies the class's value into each new Pod;</li>
+<li>the scheduler sorts pending Pods highest priority first;</li>
+<li>if no node has room for a high-priority Pod, the scheduler <strong>preempts</strong> (evicts) lower-priority Pods to make room;</li>
+<li>if it still cannot place the Pod, it moves on to lower-priority ones.</li>
+</ol>
+</li>
+<li><code>preemptionPolicy: Never</code> gives a class queue priority <strong>without</strong> evicting anyone.</li>
+</ul>
+<p><img src="/book-digest/kubernetes-patterns/img/kp-02-priority.svg" alt="Priority and preemption" loading="lazy" /></p>
+<ul>
+<li><strong>QoS and priority are separate features:</strong>
+<ul>
+<li>the <strong>kubelet</strong> protects node stability: when resources run low it looks at QoS first, then priority, before evicting;</li>
+<li>the <strong>scheduler</strong> ignores QoS when choosing preemption victims; it picks the lowest-priority set that frees enough room.</li>
+</ul>
+</li>
+<li>Risks:
+<ul>
+<li>graceful termination is honoured, but a <strong>PodDisruptionBudget is not guaranteed</strong> during preemption (chapter 10), which can break a quorum-based app;</li>
+<li>a careless or malicious user can create top-priority Pods and evict everyone
+<ul>
+<li>ResourceQuota can be scoped per PriorityClass, and the highest values are reserved for critical system Pods.</li>
+</ul>
+</li>
+</ul>
+</li>
+<li>The authors' conclusion: use priorities with caution. User-chosen numbers can be gamed, and a change can affect many Pods and break service-level agreements.</li>
+</ul>
+<h3 id="project-resources">Project resources</h3>
+<ul>
+<li>Kubernetes is self-service, so a shared cluster needs boundaries to stop one team taking everything.</li>
+<li><strong>ResourceQuota</strong> caps the total per namespace: CPU, memory, storage, and object counts (ConfigMaps, Secrets, Pods, Services). Example 2-5:</li>
+</ul>
+<pre class="hl"><code><span class="c1"># quota.yaml</span>
+<span class="nt">apiVersion</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">v1</span>
+<span class="nt">kind</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">ResourceQuota</span>
+<span class="nt">metadata</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">object-counts</span>
+<span class="w">  </span><span class="nt">namespace</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">default</span>
+<span class="nt">spec</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">hard</span><span class="p">:</span>
+<span class="w">    </span><span class="nt">pods</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">4</span>
+<span class="w">    </span><span class="nt">limits.memory</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">5Gi</span>
+</code></pre>
+<ul>
+<li>That allows four active Pods, and the memory limits of all Pods together may not exceed 5 GiB.</li>
+<li><strong>LimitRange</strong> sets per-container (or per-Pod, or per-PVC) minimums, maximums, defaults, and the allowed <strong>overcommit ratio</strong> between limit and request. Example 2-6:</li>
+</ul>
+<pre class="hl"><code><span class="c1"># limitrange.yaml</span>
+<span class="nt">apiVersion</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">v1</span>
+<span class="nt">kind</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">LimitRange</span>
+<span class="nt">metadata</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">limits</span>
+<span class="w">  </span><span class="nt">namespace</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">default</span>
+<span class="nt">spec</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">limits</span><span class="p">:</span>
+<span class="w">    </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">min</span><span class="p">:</span>
+<span class="w">        </span><span class="nt">memory</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">250Mi</span>
+<span class="w">        </span><span class="nt">cpu</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">500m</span>
+<span class="w">      </span><span class="nt">max</span><span class="p">:</span>
+<span class="w">        </span><span class="nt">memory</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">2Gi</span>
+<span class="w">        </span><span class="nt">cpu</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">2</span>
+<span class="w">      </span><span class="nt">default</span><span class="p">:</span>
+<span class="w">        </span><span class="nt">memory</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">500Mi</span>
+<span class="w">        </span><span class="nt">cpu</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">500m</span>
+<span class="w">      </span><span class="nt">defaultRequest</span><span class="p">:</span>
+<span class="w">        </span><span class="nt">memory</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">250Mi</span>
+<span class="w">        </span><span class="nt">cpu</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">250m</span>
+<span class="w">      </span><span class="nt">maxLimitRequestRatio</span><span class="p">:</span>
+<span class="w">        </span><span class="nt">memory</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">2</span>
+<span class="w">        </span><span class="nt">cpu</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">4</span>
+<span class="w">      </span><span class="nt">type</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">Container</span>
+</code></pre>
+<table>
+<thead>
+<tr>
+<th>Field</th>
+<th>Meaning in this example</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>min</code> / <code>max</code></td>
+<td>each container's requests and limits must sit between these</td>
+</tr>
+<tr>
+<td><code>default</code></td>
+<td>limit applied when a container sets none</td>
+</tr>
+<tr>
+<td><code>defaultRequest</code></td>
+<td>request applied when a container sets none</td>
+</tr>
+<tr>
+<td><code>maxLimitRequestRatio</code></td>
+<td>memory limit at most 2 times the request; CPU limit at most 4 times</td>
+</tr>
+<tr>
+<td><code>type</code></td>
+<td><code>Container</code>, <code>Pod</code> (all containers combined) or <code>PersistentVolumeClaim</code></td>
+</tr>
+</tbody>
+</table>
+<ul>
+<li>Why the ratio matters: the scheduler places by requests, so a big gap between requests and limits means more overcommit, and performance drops when many containers want their limit at once.</li>
+<li>Other node resources can run out before any limit is hit, for example <strong>process IDs</strong>. Administrators can reserve PIDs for the system and cap PIDs per Pod through kubelet settings
+<ul>
+<li>the book leaves these out as admin work.</li>
+</ul>
+</li>
+</ul>
+<h3 id="capacity-planning">Capacity planning</h3>
+<ul>
+<li>Non-production clusters can run mostly Best-Effort and Burstable containers: lots of churn, and a killed container is not fatal.</li>
+<li>Production clusters should run mostly Guaranteed (some Burstable); a killed container there signals that the cluster needs more capacity.</li>
+<li>Table 2-1, a worked example (the totals multiply each row by its instances):</li>
+</ul>
+<table>
+<thead>
+<tr>
+<th>Pod</th>
+<th>CPU request</th>
+<th>Memory request</th>
+<th>Memory limit</th>
+<th>Instances</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>A</td>
+<td>500m</td>
+<td>500 Mi</td>
+<td>500 Mi</td>
+<td>4</td>
+</tr>
+<tr>
+<td>B</td>
+<td>250m</td>
+<td>250 Mi</td>
+<td>1000 Mi</td>
+<td>2</td>
+</tr>
+<tr>
+<td>C</td>
+<td>500m</td>
+<td>1000 Mi</td>
+<td>2000 Mi</td>
+<td>2</td>
+</tr>
+<tr>
+<td>D</td>
+<td>500m</td>
+<td>500 Mi</td>
+<td>500 Mi</td>
+<td>1</td>
+</tr>
+<tr>
+<td><strong>Total</strong></td>
+<td><strong>4000m</strong></td>
+<td><strong>5000 Mi</strong></td>
+<td><strong>8500 Mi</strong></td>
+<td><strong>9</strong></td>
+</tr>
+</tbody>
+</table>
+<ul>
+<li>Real platforms have many more services (some retiring, some still in design), different counts per environment, and need headroom for autoscaling, build jobs and infrastructure containers
+<ul>
+<li>With the totals per environment, pick the most cost-effective machine types from your provider.</li>
+</ul>
+</li>
+</ul>
+<h2 id="discussion">Discussion</h2>
+<ul>
+<li>With resource profiles, containers become the building blocks for capacity planning, not just isolation and packaging. Run early tests to measure each container's needs.</li>
+<li>The <strong>Vertical Pod Autoscaler (VPA)</strong> watches consumption over time and recommends requests and limits (chapter 29).</li>
+<li>Most important:
+<ul>
+<li>resource declarations are how your app talks to the scheduler</li>
+<li>Without them, Kubernetes treats your containers as opaque boxes to drop &quot;when the cluster gets full&quot;, so treat declaring them as more or less mandatory.</li>
+</ul>
+</li>
+</ul>
+<h2 id="summary-points">Summary points</h2>
+<ul>
+<li>Declare every dependency and every resource need; each one constrains placement or start-up.</li>
+<li>Requests place Pods; limits cap them; memory overuse kills, CPU overuse throttles.</li>
+<li>QoS decides who dies first on a starved node; priority decides who gets scheduled first and who gets preempted.</li>
+<li>ResourceQuota caps a namespace's total; LimitRange shapes each container and its overcommit ratio.</li>
+</ul>
+<details class="callout c-note"><summary>Terms to carry forward</summary><div class="callout-body">
+<ul>
+<li><strong>Request / limit</strong>: guaranteed minimum used for scheduling / hard maximum.</li>
+<li><strong>Compressible / incompressible</strong>: throttled on overuse (CPU) / killed on overuse (memory).</li>
+<li><strong>QoS class</strong>: Best-Effort, Burstable, Guaranteed, derived from requests and limits.</li>
+<li><strong>PriorityClass / preemption</strong>: Pod importance, and evicting lower-priority Pods to place a higher one.</li>
+<li><strong>ResourceQuota / LimitRange</strong>: per-namespace totals / per-object bounds and defaults.</li>
+<li><strong>Overcommit</strong>: limits adding up to more than the node actually has.</li>
+</ul>
+</div></details>
+<h2 id="q-a">Q&amp;A</h2>
+<h2 id="source">Source</h2>
+<ul>
+<li>Bilgin Ibryam and Roland Huß, <em>Kubernetes Patterns</em>, 2nd edition (O'Reilly Media, 2023, ISBN 9781098131678), chapter 2: <a href="https://learning.oreilly.com/library/view/kubernetes-patterns-2nd/9781098131678/ch02.html" target="_blank" rel="noopener noreferrer">https://learning.oreilly.com/library/view/kubernetes-patterns-2nd/9781098131678/ch02.html</a></li>
+<li>Example code (CC BY 4.0): <a href="https://github.com/k8spatterns/examples" target="_blank" rel="noopener noreferrer">https://github.com/k8spatterns/examples</a> (Predictable Demands example)</li>
+<li>Kubernetes documentation:
+<ul>
+<li>Resource Management for Pods and Containers: <a href="https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/" target="_blank" rel="noopener noreferrer">https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/</a></li>
+<li>Pod Quality of Service Classes: <a href="https://kubernetes.io/docs/concepts/workloads/pods/pod-qos/" target="_blank" rel="noopener noreferrer">https://kubernetes.io/docs/concepts/workloads/pods/pod-qos/</a></li>
+<li>Node-pressure Eviction: <a href="https://kubernetes.io/docs/concepts/scheduling-eviction/node-pressure-eviction/" target="_blank" rel="noopener noreferrer">https://kubernetes.io/docs/concepts/scheduling-eviction/node-pressure-eviction/</a></li>
+<li>Pod Priority and Preemption: <a href="https://kubernetes.io/docs/concepts/scheduling-eviction/pod-priority-preemption/" target="_blank" rel="noopener noreferrer">https://kubernetes.io/docs/concepts/scheduling-eviction/pod-priority-preemption/</a></li>
+<li>Resource Quotas: <a href="https://kubernetes.io/docs/concepts/policy/resource-quotas/" target="_blank" rel="noopener noreferrer">https://kubernetes.io/docs/concepts/policy/resource-quotas/</a></li>
+<li>Limit Ranges: <a href="https://kubernetes.io/docs/concepts/policy/limit-range/" target="_blank" rel="noopener noreferrer">https://kubernetes.io/docs/concepts/policy/limit-range/</a></li>
+<li>Manage HugePages: <a href="https://kubernetes.io/docs/tasks/manage-hugepages/scheduling-hugepages/" target="_blank" rel="noopener noreferrer">https://kubernetes.io/docs/tasks/manage-hugepages/scheduling-hugepages/</a></li>
+<li>Process ID Limits and Reservations: <a href="https://kubernetes.io/docs/concepts/policy/pid-limiting/" target="_blank" rel="noopener noreferrer">https://kubernetes.io/docs/concepts/policy/pid-limiting/</a></li>
+<li>Configuration best practices (hostPort): <a href="https://kubernetes.io/docs/concepts/configuration/overview/" target="_blank" rel="noopener noreferrer">https://kubernetes.io/docs/concepts/configuration/overview/</a></li>
+</ul>
+</li>
+<li>Natan Yellin, &quot;For the Love of God, Stop Using CPU Limits on Kubernetes&quot;: <a href="https://home.robusta.dev/blog/stop-using-cpu-limits" target="_blank" rel="noopener noreferrer">https://home.robusta.dev/blog/stop-using-cpu-limits</a></li>
+<li>Natan Yellin, &quot;What Everyone Should Know About Kubernetes Memory Limits&quot;: <a href="https://home.robusta.dev/blog/kubernetes-memory-limit" target="_blank" rel="noopener noreferrer">https://home.robusta.dev/blog/kubernetes-memory-limit</a></li>
+<li>The chapter also lists interactive Katacoda labs; O'Reilly's Katacoda platform has since closed, so those links may not work (unverified).</li>
+<li>Own-words summary, read in O'Reilly online; the short manifests follow the book's CC BY 4.0 examples; diagrams drawn here.</li>
+</ul>
+<h2 id="related">Related</h2>
+<ul>
+<li><a href="/book-digest/kubernetes-patterns/kp-01-introduction/">Kubernetes Patterns 1: Introduction</a></li>
+<li><a href="/book-digest/kubernetes-patterns/kp-03-declarative-deployment/">Kubernetes Patterns 3: Declarative Deployment</a></li>
+<li><a href="/book-digest/kubernetes-patterns/kp-06-automated-placement/">Kubernetes Patterns 6: Automated Placement</a></li>
+<li><a href="/book-digest/kubernetes-patterns/kp-29-elastic-scale/">Kubernetes Patterns 29: Elastic Scale</a></li>
+<li><a href="/book-digest/kubernetes-patterns/kp-20-configuration-resource/">Kubernetes Patterns 20: Configuration Resource</a></li>
+</ul>
+<nav class="pager"><a href="/book-digest/kubernetes-patterns/kp-01-introduction/">&larr; Kubernetes Patterns 1: Introduction</a><a href="/book-digest/kubernetes-patterns/">Contents</a><a href="/book-digest/kubernetes-patterns/kp-03-declarative-deployment/">Kubernetes Patterns 3: Declarative Deployment &rarr;</a></nav></main>
+<style>
+main img{cursor:zoom-in}
+#zb{position:fixed;inset:0;background:rgba(0,0,0,.92);z-index:9999;display:none;touch-action:none;overflow:hidden}
+#zb img{position:absolute;left:0;top:0;transform-origin:0 0;max-width:none;background:#fff;border-radius:6px;user-select:none;-webkit-user-drag:none;cursor:grab}
+#zx{position:fixed;top:10px;right:12px;z-index:10000;display:none;font:600 15px system-ui;color:#fff;background:rgba(255,255,255,.18);border:0;border-radius:20px;padding:8px 14px}
+</style>
+<div id="zb"></div><button id="zx" aria-label="Close">Close</button>
+<script>
+(function(){
+var zb=document.getElementById('zb'),zx=document.getElementById('zx'),im=null,s=1,x=0,y=0,mn=1,P={},d0=0,s0=1,last=0,moved=false;
+function ap(){im.style.transform='translate('+x+'px,'+y+'px) scale('+s+')';}
+function fit(){var W=zb.clientWidth,H=zb.clientHeight,w=im.naturalWidth||W,h=im.naturalHeight||H;mn=Math.min(W/w,H/h,1);im.style.width=w+'px';im.style.height=h+'px';s=mn;x=(W-w*s)/2;y=(H-h*s)/2;ap();}
+function clamp(){var W=zb.clientWidth,H=zb.clientHeight,w=im.naturalWidth*s,h=im.naturalHeight*s;x=w<=W?(W-w)/2:Math.min(0,Math.max(W-w,x));y=h<=H?(H-h)/2:Math.min(0,Math.max(H-h,y));}
+function zoomAt(cx,cy,ns){ns=Math.max(mn,Math.min(ns,mn*8));x=cx-(cx-x)*ns/s;y=cy-(cy-y)*ns/s;s=ns;clamp();ap();}
+function open(src,alt){im=new Image();im.alt=alt||'';im.draggable=false;zb.innerHTML='';zb.appendChild(im);zb.style.display='block';zx.style.display='block';document.body.style.overflow='hidden';im.onload=fit;im.src=src;if(im.complete&&im.naturalWidth)fit();}
+function close(){zb.style.display='none';zx.style.display='none';zb.innerHTML='';document.body.style.overflow='';P={};}
+document.addEventListener('click',function(e){var t=e.target;if(t.tagName==='IMG'&&t.closest('main')&&zb.style.display!=='block'){e.preventDefault();open(t.currentSrc||t.src,t.alt);}});
+zx.addEventListener('click',close);
+document.addEventListener('keydown',function(e){if(e.key==='Escape')close();});
+zb.addEventListener('wheel',function(e){e.preventDefault();zoomAt(e.clientX,e.clientY,s*(e.deltaY<0?1.15:1/1.15));},{passive:false});
+zb.addEventListener('pointerdown',function(e){zb.setPointerCapture(e.pointerId);P[e.pointerId]={x:e.clientX,y:e.clientY};moved=false;var k=Object.keys(P);if(k.length===2){var a=P[k[0]],b=P[k[1]];d0=Math.hypot(a.x-b.x,a.y-b.y);s0=s;}});
+zb.addEventListener('pointermove',function(e){if(!P[e.pointerId])return;var k=Object.keys(P),o=P[e.pointerId];if(k.length===1){x+=e.clientX-o.x;y+=e.clientY-o.y;if(Math.abs(e.clientX-o.x)+Math.abs(e.clientY-o.y)>2)moved=true;P[e.pointerId]={x:e.clientX,y:e.clientY};clamp();ap();}else if(k.length===2){P[e.pointerId]={x:e.clientX,y:e.clientY};var a=P[k[0]],b=P[k[1]];moved=true;zoomAt((a.x+b.x)/2,(a.y+b.y)/2,s0*Math.hypot(a.x-b.x,a.y-b.y)/d0);}});
+function up(e){if(!P[e.pointerId])return;var wasOne=Object.keys(P).length===1;delete P[e.pointerId];if(wasOne&&!moved){var n=Date.now();if(n-last<300){zoomAt(e.clientX,e.clientY,s>mn*1.5?mn:mn*3);last=0;}else last=n;}}
+zb.addEventListener('pointerup',up);zb.addEventListener('pointercancel',function(e){delete P[e.pointerId];});
+})();
+</script>
+<script>
+(function(){var d=document.documentElement,b=document.getElementById('th');if(!b)return;
+var mq=window.matchMedia?matchMedia('(prefers-color-scheme: dark)'):null;
+function cur(){return d.getAttribute('data-theme')||(mq&&mq.matches?'dark':'light');}
+function lab(){b.textContent=cur()==='dark'?'Light':'Dark';}
+b.addEventListener('click',function(){var n=cur()==='dark'?'light':'dark';d.setAttribute('data-theme',n);try{localStorage.setItem('theme',n);}catch(e){}lab();});
+if(mq&&mq.addEventListener)mq.addEventListener('change',lab);lab();})();
+</script>
+<script>
+(function(){
+var h=document.documentElement;
+if(!/(^|\s)k(\s|$)/.test(h.className))return;
+try{
+var main=document.querySelector('main');if(!main)return;
+var G=32,W=0,PH=0,pg=0,np=1,fs=1.25,KEY='kpg:'+location.pathname,tm=null;
+function ls(k,v){try{if(v===undefined)return localStorage.getItem(k);localStorage.setItem(k,v);}catch(e){}return null;}
+var s0=parseFloat(ls('kfs'));if(s0>0.8&&s0<2.6)fs=s0;
+var kpn=main.querySelector('#kpn'),dP=kpn?kpn.getAttribute('data-prev'):'',dN=kpn?kpn.getAttribute('data-next'):'',lP=kpn?kpn.getAttribute('data-pl'):'',lN=kpn?kpn.getAttribute('data-nl'):'';
+var kp=document.createElement('div');kp.id='kp';
+while(main.firstChild)kp.appendChild(main.firstChild);
+main.appendChild(kp);
+var f=document.createElement('div');f.id='kf';
+// One bar at the top, so the whole screen below it is for reading: the site's own links (Index, Contents) first, then the page controls
+var nav='',tl=document.querySelectorAll('.top a.btn');
+for(var t=0;t<tl.length;t++){if(tl[t].id==='kt'||tl[t].getAttribute('aria-label'))continue;nav+='<a href="'+tl[t].getAttribute('href')+'">'+(tl[t].textContent||'').replace(/^\s*\u2630\s*/,'')+'</a>';}
+f.innerHTML=nav+'<button id="kfm" type="button">A&minus;</button><button id="kfp" type="button">A+</button><button id="kpv" type="button">&lsaquo; Back</button><span id="kn">1 / 1</span><button id="knx" type="button">Next &rsaquo;</button><a href="?kindle=0">Exit</a>';
+main.parentNode.insertBefore(f,main);
+h.className+=' kp';
+var kn=document.getElementById('kn'),bp=document.getElementById('kpv'),bn=document.getElementById('knx');
+function lay(keep){
+  var fr=np>1?pg/(np-1):0;
+  document.body.style.height=window.innerHeight+'px';
+  document.body.style.fontSize=fs+'em';
+  var cs=getComputedStyle(main);
+  W=Math.floor(main.clientWidth-parseFloat(cs.paddingLeft)-parseFloat(cs.paddingRight));
+  PH=Math.floor(main.clientHeight-parseFloat(cs.paddingTop)-parseFloat(cs.paddingBottom));
+  if(W<100||PH<100)return;
+  kp.style.width=W+'px';kp.style.height=PH+'px';
+  kp.style.webkitColumnWidth=W+'px';kp.style.columnWidth=W+'px';
+  kp.style.webkitColumnGap=G+'px';kp.style.columnGap=G+'px';
+  var im=kp.getElementsByTagName('img');
+  for(var i=0;i<im.length;i++)im[i].style.maxHeight=(PH-12)+'px';
+  var r0=kp.getBoundingClientRect().left,le=kp.lastElementChild,rt=le?le.getBoundingClientRect().right-r0:0;
+  var w=Math.max(kp.scrollWidth,rt);
+  np=Math.max(1,Math.ceil((w+G-4)/(W+G)));
+  pg=keep===false?pg:Math.round(fr*(np-1));
+  pg=Math.max(0,Math.min(np-1,pg));
+}
+function show(){
+  var tx='translateX('+(-pg*(W+G))+'px)';
+  kp.style.webkitTransform=tx;kp.style.transform=tx;
+  kn.textContent=(pg+1)+' / '+np;
+  bp.disabled=pg<=0&&!dP;bn.disabled=pg>=np-1&&!dN;
+  bp.innerHTML=(pg<=0&&dP)?'&lsaquo; Previous '+lP:'&lsaquo; Back';
+  bn.innerHTML=(pg>=np-1&&dN)?'Next '+lN+' &rsaquo;':'Next &rsaquo;';
+  main.scrollLeft=0;main.scrollTop=0;window.scrollTo(0,0);
+  ls(KEY,np>1?String(pg/(np-1)):'0');
+}
+function go(n){pg=Math.max(0,Math.min(np-1,n));show();}
+// At the last page Next goes on to the next chapter (or the next book); at the first page Back goes to the end of the previous one
+function leave(href,toEnd){try{var u=document.createElement('a');u.href=href;ls('kpg:'+u.pathname,toEnd?'1':'0');}catch(e){}location.href=href;}
+function nextP(){if(pg<np-1)go(pg+1);else if(dN)leave(dN,false);}
+function prevP(){if(pg>0)go(pg-1);else if(dP)leave(dP,true);}
+function sched(){clearTimeout(tm);tm=setTimeout(function(){lay(true);show();},60);}
+function toId(id){
+  var el=id&&document.getElementById(id);if(!el)return false;
+  var d=el.getBoundingClientRect().left-kp.getBoundingClientRect().left;
+  go(Math.floor((d+2)/(W+G)));return true;
+}
+function closest(n,sel){
+  var m=Element.prototype.matches||Element.prototype.webkitMatchesSelector||Element.prototype.msMatchesSelector;
+  while(n&&n.nodeType===1){if(m.call(n,sel))return n;n=n.parentNode;}
+  return null;
+}
+lay(false);
+var hid=location.hash?decodeURIComponent(location.hash.slice(1)):'';
+if(!(hid&&toId(hid))){
+  var sv=parseFloat(ls(KEY));
+  if(sv>=0&&sv<=1)pg=Math.round(sv*(np-1));
+  show();
+}
+document.addEventListener('click',function(e){
+  var n=e.target,a=closest(n,'a[href^="#"]');
+  if(a&&closest(a,'#kp')){e.preventDefault();toId(decodeURIComponent(a.getAttribute('href').slice(1)));return;}
+  if(closest(n,'a,button,summary,input,#kf,#zb,#zx,.top')||n.tagName==='IMG')return;
+  if(e.clientX/window.innerWidth<0.3)prevP();else nextP();
+});
+bp.addEventListener('click',prevP);
+bn.addEventListener('click',nextP);
+document.getElementById('kfm').addEventListener('click',function(){fs=Math.max(0.9,Math.round((fs-0.1)*10)/10);ls('kfs',String(fs));lay(true);show();});
+document.getElementById('kfp').addEventListener('click',function(){fs=Math.min(2.4,Math.round((fs+0.1)*10)/10);ls('kfs',String(fs));lay(true);show();});
+document.addEventListener('keydown',function(e){
+  var k=e.key;
+  if(k==='ArrowRight'||k==='PageDown'||k===' ')nextP();
+  else if(k==='ArrowLeft'||k==='PageUp')prevP();
+});
+main.addEventListener('scroll',function(){main.scrollLeft=0;main.scrollTop=0;});
+window.addEventListener('resize',sched);window.addEventListener('orientationchange',sched);window.addEventListener('load',sched);
+document.addEventListener('toggle',sched,true);
+kp.addEventListener('load',function(e){if(e.target&&e.target.tagName==='IMG')sched();},true);
+}catch(err){h.className=h.className.replace(/(^|\s)kp(\s|$)/,' ');}
+})();
+</script></body></html>

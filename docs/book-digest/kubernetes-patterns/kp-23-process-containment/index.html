@@ -1,0 +1,428 @@
+<!doctype html>
+<html lang="en-GB"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex,nofollow,noarchive,nosnippet">
+<meta name="referrer" content="no-referrer">
+<title>Kubernetes Patterns 23: Process Containment</title>
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/book-digest/style.css">
+<script>
+(function(){var d=document.documentElement,q=location.search,m=null;
+try{var th=localStorage.getItem('theme');if(th=='dark'||th=='light')d.setAttribute('data-theme',th);}catch(e){}
+try{if(/[?&]kindle=1/.test(q)){localStorage.setItem('kmode','1');document.cookie='kmode=1;path=/book-digest;max-age=31536000';}
+else if(/[?&]kindle=0/.test(q)){localStorage.setItem('kmode','0');document.cookie='kmode=0;path=/book-digest;max-age=31536000';}}catch(e){}
+try{m=localStorage.getItem('kmode');}catch(e){}
+if(m===null){var c=document.cookie.match(/(?:^|; )kmode=(\d)/);if(c)m=c[1];}
+if(/[?&]kindle=1/.test(q))m='1';else if(/[?&]kindle=0/.test(q))m='0';
+if(m==='1'||(m!=='0'&&/Kindle|Silk|KF[A-Z]{2,}|Kobo/i.test(navigator.userAgent))){d.className+=' k';d.setAttribute('data-theme','light');}})();
+</script></head><body>
+<div class="top"><a class="btn" href="/book-digest/">&#9776; Index</a><a class="btn" href="/book-digest/kubernetes-patterns/">Contents</a><span class="ttl">Kubernetes Patterns</span><span class="sp"></span><a class="btn" href="/book-digest/kubernetes-patterns/kp-22-configuration-template/" aria-label="Previous">&lsaquo; Prev</a><a class="btn" href="/book-digest/kubernetes-patterns/kp-24-network-segmentation/" aria-label="Next">Next &rsaquo;</a><button class="btn" id="th" type="button" title="Switch between light and dark theme">Dark</button><a class="btn" id="kt" href="?kindle=1" title="Page-turning view for e-readers">Kindle</a></div>
+<main>
+<div id="kpn" hidden data-prev="/book-digest/kubernetes-patterns/kp-22-configuration-template/" data-pl="chapter" data-next="/book-digest/kubernetes-patterns/kp-24-network-segmentation/" data-nl="chapter"></div><h1 id="kubernetes-patterns-23-process-containment">Kubernetes Patterns 23: Process Containment</h1>
+<p>Source: Bilgin Ibryam and Roland Huß, <em>Kubernetes Patterns</em>, 2nd edition (O'Reilly, 2023), chapter 23 (Part V, Security Patterns). Previous: <a href="/book-digest/kubernetes-patterns/kp-22-configuration-template/">Kubernetes Patterns 22: Configuration Template</a>. Next: <a href="/book-digest/kubernetes-patterns/kp-24-network-segmentation/">Kubernetes Patterns 24: Network Segmentation</a>.</p>
+<div class="callout c-abstract"><div class="callout-title">Takeaways</div><div class="callout-body">
+<ul>
+<li>Code scanning cannot rule out every vulnerability, so constrain each process at <strong>run time</strong> to the least privilege it needs: a second line of defence if the app is breached.</li>
+<li><code>securityContext</code> at Pod level (all containers and volumes) and container level (wins on conflict) sets user, group, non-root checks, privilege escalation, capabilities and a read-only root filesystem.</li>
+<li>Drop <strong>all</strong> Linux capabilities and add back only what is needed; avoid <code>privileged</code> containers.</li>
+<li><strong>Pod Security Standards</strong> (privileged, baseline, restricted) are enforced per namespace by <strong>Pod Security Admission</strong> with <code>enforce</code>, <code>audit</code> and <code>warn</code> labels; PodSecurityPolicy was removed in 1.25.</li>
+<li>A well-configured container is a <strong>security fence</strong>, not just packaging: &quot;what happens in a container stays in a container.&quot;</li>
+</ul>
+</div></div>
+<h2 id="problem">Problem</h2>
+<ul>
+<li>Application code is a primary attack vector for Kubernetes workloads. Ways to improve code security:
+<ul>
+<li><strong>static analysis</strong> of source for security flaws;</li>
+<li><strong>dynamic scanning</strong> that simulates attackers using well-known attacks: SQL injection (SQLi), cross-site request forgery (CSRF), cross-site scripting (XSS);</li>
+<li>regular <strong>dependency scanning</strong>;</li>
+<li><strong>image scanning</strong> during the build, checking the base image and packages against a database of vulnerable packages.</li>
+</ul>
+</li>
+<li>None of this guarantees zero risk
+<ul>
+<li>new code and dependencies bring new vulnerabilities. Without runtime controls, an attacker who breaches the app can try to take over the host or the whole cluster.</li>
+</ul>
+</li>
+<li>Goal: give a container only the permissions it needs, so Kubernetes configuration <strong>contains</strong> a rogue process inside its boundary.</li>
+</ul>
+<h2 id="solution">Solution</h2>
+<ul>
+<li>The container runtime (such as Docker) assigns default permissions; under Kubernetes they are controlled through <strong>security contexts</strong> in the Pod and container specs.
+<ul>
+<li><strong>Pod-level</strong> settings apply to the Pod's volumes and all its containers.</li>
+<li><strong>Container-level</strong> settings apply to one container and <strong>take precedence</strong> when both set the same field.</li>
+</ul>
+</li>
+<li>Most application developers should not hand-tune many security fields; they should be validated and enforced as <strong>global policy</strong>
+<ul>
+<li>Fine-tuning is mostly for infrastructure containers (build systems, node plugins)</li>
+<li>The chapter covers the common settings.</li>
+</ul>
+</li>
+</ul>
+<p><img src="/book-digest/kubernetes-patterns/img/kp-23-layers.svg" alt="Layers of containment" loading="lazy" /></p>
+<h3 id="running-containers-with-a-non-root-user">Running containers with a non-root user</h3>
+<ul>
+<li>Images have a user (and optionally a group) used for access to files, directories and mounts. Some images create no user and run as <strong>root</strong>
+<ul>
+<li>others create one but do not make it the default.</li>
+</ul>
+</li>
+<li>Override at run time with <code>securityContext</code> (Example 23-1):</li>
+</ul>
+<pre class="hl"><code><span class="c1"># pod-run-as-user.yaml</span>
+<span class="nt">apiVersion</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">v1</span>
+<span class="nt">kind</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">Pod</span>
+<span class="nt">metadata</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">web-app</span>
+<span class="nt">spec</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">securityContext</span><span class="p">:</span>
+<span class="w">    </span><span class="nt">runAsUser</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">1000</span>
+<span class="w">    </span><span class="nt">runAsGroup</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">2000</span>
+<span class="w">  </span><span class="nt">containers</span><span class="p">:</span>
+<span class="w">    </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">app</span>
+<span class="w">      </span><span class="nt">image</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">k8spatterns/random-generator:1.0</span>
+</code></pre>
+<ul>
+<li>Every container then runs as UID 1000 and GID 2000
+<ul>
+<li>The risk: files in the image are often owned by the image's own user, so a different UID can fail on permissions</li>
+<li>Check the image and use the IDs it defines.</li>
+</ul>
+</li>
+<li>Less intrusive: <code>.spec.securityContext.runAsNonRoot: true</code>. The kubelet then <strong>refuses to start</strong> any container running as UID 0; it changes no user, only checks.</li>
+<li>If root is needed to prepare files or volumes, limit it to a short-lived <strong>init container</strong> that adjusts file modes before the non-root app containers start.</li>
+<li>A non-root process can still gain root-like power through <strong>privilege escalation</strong> (like <code>sudo</code>). Block it with <code>allowPrivilegeEscalation: false</code> on the container
+<ul>
+<li>an app designed to run as non-root should not need escalation, so this rarely has side effects.</li>
+</ul>
+</li>
+<li>Keeping root away from container processes helps prevent <strong>container breakout</strong> attacks.</li>
+</ul>
+<h3 id="restricting-container-capabilities">Restricting container capabilities</h3>
+<ul>
+<li>A container is a process on the node; kernel-level calls need privileges, granted either by running as root (all privileges) or by specific <strong>capabilities</strong>.</li>
+<li><code>privileged: true</code> makes a container essentially <strong>root on the host</strong>, bypassing kernel permission checks: it bundles the container with the host instead of isolating it
+<ul>
+<li>Typical only for admin containers (network stack, hardware devices)</li>
+<li>Better: avoid privileged containers and grant specific capabilities.</li>
+</ul>
+</li>
+<li>Linux splits root's privileges into independently enabled <strong>capabilities</strong>. Finding which ones an app needs is hard; the book suggests:
+<ul>
+<li>start with <strong>none</strong> and add as each use case requires (an allow-list approach);</li>
+<li>get help from the security team, or run <strong>SELinux in permissive mode</strong> and read the audit logs.</li>
+</ul>
+</li>
+<li>Leaving <code>capabilities</code> empty does <strong>not</strong> mean none: the runtime's default set is &quot;far more generous than most processes need&quot;. Drop all and add only what is required (Example 23-2):</li>
+</ul>
+<pre class="hl"><code><span class="c1"># pod-capabilities.yaml</span>
+<span class="nt">apiVersion</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">v1</span>
+<span class="nt">kind</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">Pod</span>
+<span class="nt">metadata</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">web-app</span>
+<span class="nt">spec</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">containers</span><span class="p">:</span>
+<span class="w">    </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">app</span>
+<span class="w">      </span><span class="nt">image</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">docker.io/centos/httpd</span>
+<span class="w">      </span><span class="nt">securityContext</span><span class="p">:</span>
+<span class="w">        </span><span class="nt">capabilities</span><span class="p">:</span>
+<span class="w">          </span><span class="nt">drop</span><span class="p">:</span>
+<span class="w">            </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">ALL</span>
+<span class="w">          </span><span class="nt">add</span><span class="p">:</span>
+<span class="w">            </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">NET_BIND_SERVICE</span>
+</code></pre>
+<ul>
+<li><code>NET_BIND_SERVICE</code> allows binding ports below 1024. Alternative: use an image that binds an unprivileged port.</li>
+</ul>
+<p><img src="/book-digest/kubernetes-patterns/img/kp-23-capabilities.svg" alt="Dropping capabilities" loading="lazy" /></p>
+<ul>
+<li>An unconfigured or permissive security context makes compromise likelier; minimal capabilities make taking over the host harder after a breach.</li>
+</ul>
+<h3 id="avoiding-a-mutable-container-filesystem">Avoiding a mutable container filesystem</h3>
+<ul>
+<li>Containers are ephemeral, so apps should not write to the container filesystem: state goes to databases or external storage (chapter 11), logs to stdout or a remote collector.</li>
+<li>Then mount the root filesystem <strong>read-only</strong>, so an attacker cannot tamper with configuration or install executables. This also enforces immutable infrastructure.</li>
+</ul>
+<pre class="hl"><code><span class="c1"># container securityContext fragment</span>
+<span class="nt">securityContext</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">readOnlyRootFilesystem</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">true</span>
+</code></pre>
+<div class="callout c-note"><div class="callout-title">Field name</div><div class="callout-body">
+<p>The book writes <code>readOnlyRootFile</code>; the Kubernetes field is <strong><code>readOnlyRootFilesystem</code></strong>. Apps that need scratch space (a JVM's <code>/tmp</code>, for example) can mount an <code>emptyDir</code> there.</p>
+</div></div>
+<ul>
+<li>Two more must-check options:
+<ul>
+<li><strong><code>seccompProfile</code></strong>: a Linux kernel feature limiting a process to a subset of <strong>system calls</strong>, configured as profiles per container or Pod;</li>
+<li><strong><code>seLinuxOptions</code></strong>:
+<ul>
+<li>custom <strong>SELinux labels</strong> for containers and volumes; SELinux policies decide which processes may access which labelled objects</li>
+<li>In Kubernetes it typically restricts a process to files within its image</li>
+<li>On supporting hosts it can <strong>enforce</strong> (deny) or run <strong>permissive</strong> (log violations).</li>
+</ul>
+</li>
+</ul>
+</li>
+<li>Setting all this per Pod is error-prone, and workload authors are rarely security experts; hence cluster-level policies.</li>
+</ul>
+<h3 id="enforcing-security-policies">Enforcing security policies</h3>
+<ul>
+<li><strong>Pod Security Standards (PSS)</strong>
+<ul>
+<li>define a common vocabulary of policies</li>
+<li>the <strong>Pod Security Admission (PSA)</strong> controller enforces them. Policies stay independent of the enforcement mechanism, so third-party tools can apply them too.</li>
+</ul>
+</li>
+<li>Three cumulative profiles:</li>
+</ul>
+<table>
+<thead>
+<tr>
+<th>Profile</th>
+<th>For</th>
+<th>What it does</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Privileged</td>
+<td>trusted users, infrastructure workloads</td>
+<td>unrestricted, allow by default</td>
+</tr>
+<tr>
+<td>Baseline</td>
+<td>common, non-critical apps</td>
+<td>minimal restrictions that block known privilege escalations, such as privileged containers and certain capabilities</td>
+</tr>
+<tr>
+<td>Restricted</td>
+<td>security-critical apps, lower-trust users</td>
+<td>baseline plus hardening of <code>allowPrivilegeEscalation</code>, <code>runAsNonRoot</code>, <code>runAsUser</code> and more</td>
+</tr>
+</tbody>
+</table>
+<div class="callout c-note"><div class="callout-title">What &quot;restricted&quot; demands, per the Pod Security Standards page</div><div class="callout-body">
+<p>Besides non-root and no escalation, the restricted profile requires a seccomp profile set explicitly to <code>RuntimeDefault</code> or <code>Localhost</code> (unset or <code>Unconfined</code> is rejected), and containers must drop <code>ALL</code> capabilities, adding back only <code>NET_BIND_SERVICE</code>.</p>
+</div></div>
+<ul>
+<li><strong>PodSecurityPolicy</strong>,
+<ul>
+<li>the legacy mechanism, was replaced by PSA in <strong>Kubernetes 1.25</strong></li>
+<li>Today use the built-in PSA or a third-party admission plugin, configured per namespace with labels.</li>
+</ul>
+</li>
+<li>Modes, each with its own level:
+<ul>
+<li><strong>enforce</strong>: violating Pods are rejected;</li>
+<li><strong>audit</strong>: allowed, with an audit log entry;</li>
+<li><strong>warn</strong>: allowed, with a user-facing warning.</li>
+</ul>
+</li>
+<li>Example 23-3, enforce baseline and warn on restricted:</li>
+</ul>
+<pre class="hl"><code><span class="c1"># namespace-pss.yaml</span>
+<span class="nt">apiVersion</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">v1</span>
+<span class="nt">kind</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">Namespace</span>
+<span class="nt">metadata</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">baseline-namespace</span>
+<span class="w">  </span><span class="nt">labels</span><span class="p">:</span>
+<span class="w">    </span><span class="nt">pod-security.kubernetes.io/enforce</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">baseline</span>
+<span class="w">    </span><span class="nt">pod-security.kubernetes.io/enforce-version</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">v1.25</span>
+<span class="w">    </span><span class="nt">pod-security.kubernetes.io/warn</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">restricted</span>
+<span class="w">    </span><span class="nt">pod-security.kubernetes.io/warn-version</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">v1.25</span>
+</code></pre>
+<ul>
+<li>The <code>-version</code> labels are optional. Policies can also be added to existing namespaces; the Kubernetes docs explain how to roll them out with the least disruption.</li>
+</ul>
+<p><img src="/book-digest/kubernetes-patterns/img/kp-23-psa.svg" alt="Pod Security Admission" loading="lazy" /></p>
+<div class="callout c-note"><div class="callout-title">Since the book: user namespaces</div><div class="callout-body">
+<p>Setting <code>hostUsers: false</code> on a Pod runs it in its own <strong>user namespace</strong>, so UID 0 inside the container maps to an unprivileged UID on the node; the Kubernetes docs list user namespaces as <strong>stable since 1.36</strong>. It limits the damage of a container breakout even for images that insist on running as root.</p>
+</div></div>
+<h2 id="discussion">Discussion</h2>
+<ul>
+<li>A common challenge is legacy apps not built with Kubernetes security in mind; privileged containers may be impossible under strict policies.</li>
+<li>Understanding runtime containment lets you build apps that run securely
+<ul>
+<li>A container is a packaging format, a resource-isolation mechanism and, when configured properly, a <strong>security fence</strong>.</li>
+</ul>
+</li>
+<li><strong>Shift left</strong>: think about operational security early, including deploying with production security standards during development, to catch issues before last-minute surprises (the book points to Devopedia for the model).</li>
+<li>Guidance the chapter leaves you with:
+<ul>
+<li>do not write to the local filesystem;</li>
+<li>do not require root; give the image a designated non-root user;</li>
+<li>configure the security context with the minimum permissions;</li>
+<li>build boundaries between workloads and host, and limit resource use in case of a breach.</li>
+</ul>
+</li>
+</ul>
+<h2 id="summary-points">Summary points</h2>
+<ul>
+<li>Default every workload to: <code>runAsNonRoot: true</code>, <code>allowPrivilegeEscalation: false</code>, <code>capabilities.drop: [ALL]</code>, <code>readOnlyRootFilesystem: true</code>, <code>seccompProfile.type: RuntimeDefault</code>.</li>
+<li>Enforce at namespace level with Pod Security Admission; start in <code>warn</code> and <code>audit</code>, then <code>enforce</code>.</li>
+<li>Reserve <code>privileged</code> for infrastructure that truly needs host access.</li>
+</ul>
+<details class="callout c-note"><summary>Terms to carry forward</summary><div class="callout-body">
+<ul>
+<li><strong>Least privilege</strong>: grant only the permissions a process needs.</li>
+<li><strong>securityContext</strong>: Pod- and container-level security settings.</li>
+<li><strong>Capability</strong>: one independently granted slice of root's privileges.</li>
+<li><strong>seccomp / SELinux</strong>: syscall filtering / label-based mandatory access control.</li>
+<li><strong>PSS / PSA</strong>: Pod Security Standards / Pod Security Admission.</li>
+<li><strong>User namespace</strong>: maps container UIDs to unprivileged host UIDs.</li>
+<li><strong>Shift left</strong>: move security work earlier in the lifecycle.</li>
+</ul>
+</div></details>
+<h2 id="q-a">Q&amp;A</h2>
+<h2 id="source">Source</h2>
+<ul>
+<li>Bilgin Ibryam and Roland Huß, <em>Kubernetes Patterns</em>, 2nd edition (O'Reilly Media, 2023, ISBN 9781098131678), chapter 23: <a href="https://learning.oreilly.com/library/view/kubernetes-patterns-2nd/9781098131678/ch23.html" target="_blank" rel="noopener noreferrer">https://learning.oreilly.com/library/view/kubernetes-patterns-2nd/9781098131678/ch23.html</a></li>
+<li>Example code (CC BY 4.0): <a href="https://github.com/k8spatterns/examples" target="_blank" rel="noopener noreferrer">https://github.com/k8spatterns/examples</a> (Process Containment example)</li>
+<li>Kubernetes documentation, Configure a Security Context for a Pod or Container: <a href="https://kubernetes.io/docs/tasks/configure-pod-container/security-context/" target="_blank" rel="noopener noreferrer">https://kubernetes.io/docs/tasks/configure-pod-container/security-context/</a></li>
+<li>Kubernetes documentation, Pod Security Standards (restricted seccomp and capabilities rules, read 2026-12-31): <a href="https://kubernetes.io/docs/concepts/security/pod-security-standards/" target="_blank" rel="noopener noreferrer">https://kubernetes.io/docs/concepts/security/pod-security-standards/</a></li>
+<li>Kubernetes documentation, Pod Security Admission: <a href="https://kubernetes.io/docs/concepts/security/pod-security-admission/" target="_blank" rel="noopener noreferrer">https://kubernetes.io/docs/concepts/security/pod-security-admission/</a></li>
+<li>Kubernetes documentation, Enforce Pod Security Standards with Namespace Labels: <a href="https://kubernetes.io/docs/tasks/configure-pod-container/enforce-standards-namespace-labels/" target="_blank" rel="noopener noreferrer">https://kubernetes.io/docs/tasks/configure-pod-container/enforce-standards-namespace-labels/</a></li>
+<li>Kubernetes documentation, User Namespaces (stable 1.36): <a href="https://kubernetes.io/docs/concepts/workloads/pods/user-namespaces/" target="_blank" rel="noopener noreferrer">https://kubernetes.io/docs/concepts/workloads/pods/user-namespaces/</a></li>
+<li>Linux capabilities(7) manual page: <a href="https://man7.org/linux/man-pages/man7/capabilities.7.html" target="_blank" rel="noopener noreferrer">https://man7.org/linux/man-pages/man7/capabilities.7.html</a></li>
+<li>Devopedia, Shift Left: <a href="https://devopedia.org/shift-left" target="_blank" rel="noopener noreferrer">https://devopedia.org/shift-left</a></li>
+<li>Own-words summary, read in O'Reilly online; manifests follow the book's CC BY 4.0 examples; diagrams drawn here.</li>
+</ul>
+<h2 id="related">Related</h2>
+<ul>
+<li><a href="/book-digest/kubernetes-patterns/kp-11-stateless-service/">Kubernetes Patterns 11: Stateless Service</a></li>
+<li><a href="/book-digest/kubernetes-patterns/kp-15-init-container/">Kubernetes Patterns 15: Init Container</a></li>
+<li><a href="/book-digest/kubernetes-patterns/kp-24-network-segmentation/">Kubernetes Patterns 24: Network Segmentation</a></li>
+<li><a href="/book-digest/kubernetes-patterns/kp-26-access-control/">Kubernetes Patterns 26: Access Control</a></li>
+</ul>
+<nav class="pager"><a href="/book-digest/kubernetes-patterns/kp-22-configuration-template/">&larr; Kubernetes Patterns 22: Configuration Template</a><a href="/book-digest/kubernetes-patterns/">Contents</a><a href="/book-digest/kubernetes-patterns/kp-24-network-segmentation/">Kubernetes Patterns 24: Network Segmentation &rarr;</a></nav></main>
+<style>
+main img{cursor:zoom-in}
+#zb{position:fixed;inset:0;background:rgba(0,0,0,.92);z-index:9999;display:none;touch-action:none;overflow:hidden}
+#zb img{position:absolute;left:0;top:0;transform-origin:0 0;max-width:none;background:#fff;border-radius:6px;user-select:none;-webkit-user-drag:none;cursor:grab}
+#zx{position:fixed;top:10px;right:12px;z-index:10000;display:none;font:600 15px system-ui;color:#fff;background:rgba(255,255,255,.18);border:0;border-radius:20px;padding:8px 14px}
+</style>
+<div id="zb"></div><button id="zx" aria-label="Close">Close</button>
+<script>
+(function(){
+var zb=document.getElementById('zb'),zx=document.getElementById('zx'),im=null,s=1,x=0,y=0,mn=1,P={},d0=0,s0=1,last=0,moved=false;
+function ap(){im.style.transform='translate('+x+'px,'+y+'px) scale('+s+')';}
+function fit(){var W=zb.clientWidth,H=zb.clientHeight,w=im.naturalWidth||W,h=im.naturalHeight||H;mn=Math.min(W/w,H/h,1);im.style.width=w+'px';im.style.height=h+'px';s=mn;x=(W-w*s)/2;y=(H-h*s)/2;ap();}
+function clamp(){var W=zb.clientWidth,H=zb.clientHeight,w=im.naturalWidth*s,h=im.naturalHeight*s;x=w<=W?(W-w)/2:Math.min(0,Math.max(W-w,x));y=h<=H?(H-h)/2:Math.min(0,Math.max(H-h,y));}
+function zoomAt(cx,cy,ns){ns=Math.max(mn,Math.min(ns,mn*8));x=cx-(cx-x)*ns/s;y=cy-(cy-y)*ns/s;s=ns;clamp();ap();}
+function open(src,alt){im=new Image();im.alt=alt||'';im.draggable=false;zb.innerHTML='';zb.appendChild(im);zb.style.display='block';zx.style.display='block';document.body.style.overflow='hidden';im.onload=fit;im.src=src;if(im.complete&&im.naturalWidth)fit();}
+function close(){zb.style.display='none';zx.style.display='none';zb.innerHTML='';document.body.style.overflow='';P={};}
+document.addEventListener('click',function(e){var t=e.target;if(t.tagName==='IMG'&&t.closest('main')&&zb.style.display!=='block'){e.preventDefault();open(t.currentSrc||t.src,t.alt);}});
+zx.addEventListener('click',close);
+document.addEventListener('keydown',function(e){if(e.key==='Escape')close();});
+zb.addEventListener('wheel',function(e){e.preventDefault();zoomAt(e.clientX,e.clientY,s*(e.deltaY<0?1.15:1/1.15));},{passive:false});
+zb.addEventListener('pointerdown',function(e){zb.setPointerCapture(e.pointerId);P[e.pointerId]={x:e.clientX,y:e.clientY};moved=false;var k=Object.keys(P);if(k.length===2){var a=P[k[0]],b=P[k[1]];d0=Math.hypot(a.x-b.x,a.y-b.y);s0=s;}});
+zb.addEventListener('pointermove',function(e){if(!P[e.pointerId])return;var k=Object.keys(P),o=P[e.pointerId];if(k.length===1){x+=e.clientX-o.x;y+=e.clientY-o.y;if(Math.abs(e.clientX-o.x)+Math.abs(e.clientY-o.y)>2)moved=true;P[e.pointerId]={x:e.clientX,y:e.clientY};clamp();ap();}else if(k.length===2){P[e.pointerId]={x:e.clientX,y:e.clientY};var a=P[k[0]],b=P[k[1]];moved=true;zoomAt((a.x+b.x)/2,(a.y+b.y)/2,s0*Math.hypot(a.x-b.x,a.y-b.y)/d0);}});
+function up(e){if(!P[e.pointerId])return;var wasOne=Object.keys(P).length===1;delete P[e.pointerId];if(wasOne&&!moved){var n=Date.now();if(n-last<300){zoomAt(e.clientX,e.clientY,s>mn*1.5?mn:mn*3);last=0;}else last=n;}}
+zb.addEventListener('pointerup',up);zb.addEventListener('pointercancel',function(e){delete P[e.pointerId];});
+})();
+</script>
+<script>
+(function(){var d=document.documentElement,b=document.getElementById('th');if(!b)return;
+var mq=window.matchMedia?matchMedia('(prefers-color-scheme: dark)'):null;
+function cur(){return d.getAttribute('data-theme')||(mq&&mq.matches?'dark':'light');}
+function lab(){b.textContent=cur()==='dark'?'Light':'Dark';}
+b.addEventListener('click',function(){var n=cur()==='dark'?'light':'dark';d.setAttribute('data-theme',n);try{localStorage.setItem('theme',n);}catch(e){}lab();});
+if(mq&&mq.addEventListener)mq.addEventListener('change',lab);lab();})();
+</script>
+<script>
+(function(){
+var h=document.documentElement;
+if(!/(^|\s)k(\s|$)/.test(h.className))return;
+try{
+var main=document.querySelector('main');if(!main)return;
+var G=32,W=0,PH=0,pg=0,np=1,fs=1.25,KEY='kpg:'+location.pathname,tm=null;
+function ls(k,v){try{if(v===undefined)return localStorage.getItem(k);localStorage.setItem(k,v);}catch(e){}return null;}
+var s0=parseFloat(ls('kfs'));if(s0>0.8&&s0<2.6)fs=s0;
+var kpn=main.querySelector('#kpn'),dP=kpn?kpn.getAttribute('data-prev'):'',dN=kpn?kpn.getAttribute('data-next'):'',lP=kpn?kpn.getAttribute('data-pl'):'',lN=kpn?kpn.getAttribute('data-nl'):'';
+var kp=document.createElement('div');kp.id='kp';
+while(main.firstChild)kp.appendChild(main.firstChild);
+main.appendChild(kp);
+var f=document.createElement('div');f.id='kf';
+// One bar at the top, so the whole screen below it is for reading: the site's own links (Index, Contents) first, then the page controls
+var nav='',tl=document.querySelectorAll('.top a.btn');
+for(var t=0;t<tl.length;t++){if(tl[t].id==='kt'||tl[t].getAttribute('aria-label'))continue;nav+='<a href="'+tl[t].getAttribute('href')+'">'+(tl[t].textContent||'').replace(/^\s*\u2630\s*/,'')+'</a>';}
+f.innerHTML=nav+'<button id="kfm" type="button">A&minus;</button><button id="kfp" type="button">A+</button><button id="kpv" type="button">&lsaquo; Back</button><span id="kn">1 / 1</span><button id="knx" type="button">Next &rsaquo;</button><a href="?kindle=0">Exit</a>';
+main.parentNode.insertBefore(f,main);
+h.className+=' kp';
+var kn=document.getElementById('kn'),bp=document.getElementById('kpv'),bn=document.getElementById('knx');
+function lay(keep){
+  var fr=np>1?pg/(np-1):0;
+  document.body.style.height=window.innerHeight+'px';
+  document.body.style.fontSize=fs+'em';
+  var cs=getComputedStyle(main);
+  W=Math.floor(main.clientWidth-parseFloat(cs.paddingLeft)-parseFloat(cs.paddingRight));
+  PH=Math.floor(main.clientHeight-parseFloat(cs.paddingTop)-parseFloat(cs.paddingBottom));
+  if(W<100||PH<100)return;
+  kp.style.width=W+'px';kp.style.height=PH+'px';
+  kp.style.webkitColumnWidth=W+'px';kp.style.columnWidth=W+'px';
+  kp.style.webkitColumnGap=G+'px';kp.style.columnGap=G+'px';
+  var im=kp.getElementsByTagName('img');
+  for(var i=0;i<im.length;i++)im[i].style.maxHeight=(PH-12)+'px';
+  var r0=kp.getBoundingClientRect().left,le=kp.lastElementChild,rt=le?le.getBoundingClientRect().right-r0:0;
+  var w=Math.max(kp.scrollWidth,rt);
+  np=Math.max(1,Math.ceil((w+G-4)/(W+G)));
+  pg=keep===false?pg:Math.round(fr*(np-1));
+  pg=Math.max(0,Math.min(np-1,pg));
+}
+function show(){
+  var tx='translateX('+(-pg*(W+G))+'px)';
+  kp.style.webkitTransform=tx;kp.style.transform=tx;
+  kn.textContent=(pg+1)+' / '+np;
+  bp.disabled=pg<=0&&!dP;bn.disabled=pg>=np-1&&!dN;
+  bp.innerHTML=(pg<=0&&dP)?'&lsaquo; Previous '+lP:'&lsaquo; Back';
+  bn.innerHTML=(pg>=np-1&&dN)?'Next '+lN+' &rsaquo;':'Next &rsaquo;';
+  main.scrollLeft=0;main.scrollTop=0;window.scrollTo(0,0);
+  ls(KEY,np>1?String(pg/(np-1)):'0');
+}
+function go(n){pg=Math.max(0,Math.min(np-1,n));show();}
+// At the last page Next goes on to the next chapter (or the next book); at the first page Back goes to the end of the previous one
+function leave(href,toEnd){try{var u=document.createElement('a');u.href=href;ls('kpg:'+u.pathname,toEnd?'1':'0');}catch(e){}location.href=href;}
+function nextP(){if(pg<np-1)go(pg+1);else if(dN)leave(dN,false);}
+function prevP(){if(pg>0)go(pg-1);else if(dP)leave(dP,true);}
+function sched(){clearTimeout(tm);tm=setTimeout(function(){lay(true);show();},60);}
+function toId(id){
+  var el=id&&document.getElementById(id);if(!el)return false;
+  var d=el.getBoundingClientRect().left-kp.getBoundingClientRect().left;
+  go(Math.floor((d+2)/(W+G)));return true;
+}
+function closest(n,sel){
+  var m=Element.prototype.matches||Element.prototype.webkitMatchesSelector||Element.prototype.msMatchesSelector;
+  while(n&&n.nodeType===1){if(m.call(n,sel))return n;n=n.parentNode;}
+  return null;
+}
+lay(false);
+var hid=location.hash?decodeURIComponent(location.hash.slice(1)):'';
+if(!(hid&&toId(hid))){
+  var sv=parseFloat(ls(KEY));
+  if(sv>=0&&sv<=1)pg=Math.round(sv*(np-1));
+  show();
+}
+document.addEventListener('click',function(e){
+  var n=e.target,a=closest(n,'a[href^="#"]');
+  if(a&&closest(a,'#kp')){e.preventDefault();toId(decodeURIComponent(a.getAttribute('href').slice(1)));return;}
+  if(closest(n,'a,button,summary,input,#kf,#zb,#zx,.top')||n.tagName==='IMG')return;
+  if(e.clientX/window.innerWidth<0.3)prevP();else nextP();
+});
+bp.addEventListener('click',prevP);
+bn.addEventListener('click',nextP);
+document.getElementById('kfm').addEventListener('click',function(){fs=Math.max(0.9,Math.round((fs-0.1)*10)/10);ls('kfs',String(fs));lay(true);show();});
+document.getElementById('kfp').addEventListener('click',function(){fs=Math.min(2.4,Math.round((fs+0.1)*10)/10);ls('kfs',String(fs));lay(true);show();});
+document.addEventListener('keydown',function(e){
+  var k=e.key;
+  if(k==='ArrowRight'||k==='PageDown'||k===' ')nextP();
+  else if(k==='ArrowLeft'||k==='PageUp')prevP();
+});
+main.addEventListener('scroll',function(){main.scrollLeft=0;main.scrollTop=0;});
+window.addEventListener('resize',sched);window.addEventListener('orientationchange',sched);window.addEventListener('load',sched);
+document.addEventListener('toggle',sched,true);
+kp.addEventListener('load',function(e){if(e.target&&e.target.tagName==='IMG')sched();},true);
+}catch(err){h.className=h.className.replace(/(^|\s)kp(\s|$)/,' ');}
+})();
+</script></body></html>

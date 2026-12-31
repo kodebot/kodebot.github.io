@@ -1,0 +1,578 @@
+<!doctype html>
+<html lang="en-GB"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex,nofollow,noarchive,nosnippet">
+<meta name="referrer" content="no-referrer">
+<title>Kubernetes Patterns 28: Operator</title>
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/book-digest/style.css">
+<script>
+(function(){var d=document.documentElement,q=location.search,m=null;
+try{var th=localStorage.getItem('theme');if(th=='dark'||th=='light')d.setAttribute('data-theme',th);}catch(e){}
+try{if(/[?&]kindle=1/.test(q)){localStorage.setItem('kmode','1');document.cookie='kmode=1;path=/book-digest;max-age=31536000';}
+else if(/[?&]kindle=0/.test(q)){localStorage.setItem('kmode','0');document.cookie='kmode=0;path=/book-digest;max-age=31536000';}}catch(e){}
+try{m=localStorage.getItem('kmode');}catch(e){}
+if(m===null){var c=document.cookie.match(/(?:^|; )kmode=(\d)/);if(c)m=c[1];}
+if(/[?&]kindle=1/.test(q))m='1';else if(/[?&]kindle=0/.test(q))m='0';
+if(m==='1'||(m!=='0'&&/Kindle|Silk|KF[A-Z]{2,}|Kobo/i.test(navigator.userAgent))){d.className+=' k';d.setAttribute('data-theme','light');}})();
+</script></head><body>
+<div class="top"><a class="btn" href="/book-digest/">&#9776; Index</a><a class="btn" href="/book-digest/kubernetes-patterns/">Contents</a><span class="ttl">Kubernetes Patterns</span><span class="sp"></span><a class="btn" href="/book-digest/kubernetes-patterns/kp-27-controller/" aria-label="Previous">&lsaquo; Prev</a><a class="btn" href="/book-digest/kubernetes-patterns/kp-29-elastic-scale/" aria-label="Next">Next &rsaquo;</a><button class="btn" id="th" type="button" title="Switch between light and dark theme">Dark</button><a class="btn" id="kt" href="?kindle=1" title="Page-turning view for e-readers">Kindle</a></div>
+<main>
+<div id="kpn" hidden data-prev="/book-digest/kubernetes-patterns/kp-27-controller/" data-pl="chapter" data-next="/book-digest/kubernetes-patterns/kp-29-elastic-scale/" data-nl="chapter"></div><h1 id="kubernetes-patterns-28-operator">Kubernetes Patterns 28: Operator</h1>
+<p>Source: Bilgin Ibryam and Roland Huß, <em>Kubernetes Patterns</em>, 2nd edition (O'Reilly, 2023), chapter 28 (Part VI, Advanced Patterns). Previous: <a href="/book-digest/kubernetes-patterns/kp-27-controller/">Kubernetes Patterns 27: Controller</a>. Next: <a href="/book-digest/kubernetes-patterns/kp-29-elastic-scale/">Kubernetes Patterns 29: Elastic Scale</a>.</p>
+<div class="callout c-abstract"><div class="callout-title">Takeaways</div><div class="callout-body">
+<ul>
+<li>An <strong>operator</strong> is a controller that uses a <strong>CustomResourceDefinition (CRD)</strong> to encode operational knowledge of one application in automated form.</li>
+<li>CRDs add new resource kinds to the API (stored in etcd, validated by an OpenAPI v3 schema), with optional <code>status</code> and <code>scale</code> subresources.</li>
+<li>A spectrum runs from controllers on standard resources, to ConfigMaps standing in for CRDs, to CRD-based operators, to custom API servers via <strong>API aggregation</strong>.</li>
+<li>Tooling: <strong>Kubebuilder</strong> (Go, SIG API Machinery), <strong>Operator Framework</strong> (Operator SDK, OLM, Operator Hub), <strong>Metacontroller</strong> (logic behind a webhook in any language). Java options include Strimzi and the Java Operator SDK.</li>
+<li>Use an operator when your domain is declarative and benefits from Kubernetes tooling; otherwise build a normal API behind a Service.</li>
+</ul>
+</div></div>
+<h2 id="problem">Problem</h2>
+<ul>
+<li>Plain controllers can only watch and manage built-in resources. Sometimes we want <strong>new concepts</strong> in Kubernetes.</li>
+<li>Example: with Prometheus for monitoring, it would be good to have a <code>Prometheus</code> resource describing the setup, and resources naming the services to monitor (by label selector), managed like any other resource.</li>
+<li><strong>CRDs</strong> allow exactly that: custom resources used as if native. Custom resources plus a controller acting on them form the <strong>Operator pattern</strong>.</li>
+<li>The book quotes <strong>Jimmy Zelinskie</strong>: in short, an operator is a controller that understands two domains, Kubernetes and something else, and so automates tasks that would otherwise need a human who knows both (paraphrase).</li>
+</ul>
+<h2 id="solution">Solution</h2>
+<h3 id="custom-resource-definitions">Custom Resource Definitions</h3>
+<ul>
+<li>CRDs extend Kubernetes with your domain concepts; custom resources are managed through the API and stored in <strong>etcd</strong>.</li>
+<li>The CoreOS <strong>Prometheus operator</strong> implements the scenario above. Example 28-1, its CRD (schema omitted):</li>
+</ul>
+<pre class="hl"><code><span class="c1"># crd-prometheus.yaml</span>
+<span class="nt">apiVersion</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">apiextensions.k8s.io/v1</span>
+<span class="nt">kind</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">CustomResourceDefinition</span>
+<span class="nt">metadata</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">prometheuses.monitoring.coreos.com</span>
+<span class="nt">spec</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">group</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">monitoring.coreos.com</span>
+<span class="w">  </span><span class="nt">names</span><span class="p">:</span>
+<span class="w">    </span><span class="nt">kind</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">Prometheus</span>
+<span class="w">    </span><span class="nt">plural</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">prometheuses</span>
+<span class="w">  </span><span class="nt">scope</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">Namespaced</span>
+<span class="w">  </span><span class="nt">versions</span><span class="p">:</span>
+<span class="w">    </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">v1</span>
+<span class="w">      </span><span class="nt">storage</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">true</span>
+<span class="w">      </span><span class="nt">served</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">true</span>
+<span class="w">      </span><span class="nt">schema</span><span class="p">:</span>
+<span class="w">        </span><span class="nt">openAPIV3Schema</span><span class="p">:</span><span class="w"> </span><span class="p p-Indicator">{}</span><span class="w">  </span><span class="c1"># elided in the book</span>
+</code></pre>
+<ul>
+<li>Field by field:
+<ul>
+<li><code>metadata.name</code> is <code>&lt;plural&gt;.&lt;group&gt;</code>;</li>
+<li><code>group</code> is the API group; <code>names.kind</code> identifies instances; <code>names.plural</code> names lists;</li>
+<li><code>scope</code> is <code>Namespaced</code> or cluster-wide;</li>
+<li><code>versions</code>: exactly one is the <strong>storage</strong> version; <code>served</code> exposes it through the REST API;</li>
+<li><code>openAPIV3Schema</code> validates custom resources. Optional for simple cases, but production CRDs should have one to catch configuration errors early.</li>
+</ul>
+</li>
+</ul>
+<div class="callout c-note"><div class="callout-title">Since the book: CEL validation rules</div><div class="callout-body">
+<p>CRD schemas can carry <strong>validation rules</strong> in Common Expression Language via <code>x-kubernetes-validations</code>, stable since Kubernetes 1.29 per the CRD documentation, so many checks no longer need a validating webhook.</p>
+</div></div>
+<ul>
+<li>Two optional <strong>subresources</strong> (extra API endpoints within a resource type):
+<ul>
+<li><strong><code>scale</code></strong>:
+<ul>
+<li>JSON paths to desired replicas, actual replicas and (optionally) a label selector</li>
+<li>the selector is required to use the custom resource with the HorizontalPodAutoscaler (chapter 29)</li>
+</ul>
+</li>
+<li><strong><code>status</code></strong>:
+<ul>
+<li>a separate API call that updates only <code>status</code>, securable on its own, so the operator can report actual state</li>
+<li>a full update ignores any <code>status</code> sent, as for built-in resources.</li>
+</ul>
+</li>
+</ul>
+</li>
+<li>Example 28-2:</li>
+</ul>
+<pre class="hl"><code><span class="c1"># crd-subresources.yaml (fragment)</span>
+<span class="nt">kind</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">CustomResourceDefinition</span>
+<span class="c1"># ...</span>
+<span class="nt">spec</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">subresources</span><span class="p">:</span>
+<span class="w">    </span><span class="nt">status</span><span class="p">:</span><span class="w"> </span><span class="p p-Indicator">{}</span>
+<span class="w">    </span><span class="nt">scale</span><span class="p">:</span>
+<span class="w">      </span><span class="nt">specReplicasPath</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">.spec.replicas</span>
+<span class="w">      </span><span class="nt">statusReplicasPath</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">.status.replicas</span>
+<span class="w">      </span><span class="nt">labelSelectorPath</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">.status.labelSelector</span>
+</code></pre>
+<ul>
+<li>Example 28-3, a Prometheus custom resource; <code>metadata</code> follows normal rules, <code>spec</code> is validated against the CRD schema:</li>
+</ul>
+<pre class="hl"><code><span class="c1"># prometheus.yaml</span>
+<span class="nt">apiVersion</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">monitoring.coreos.com/v1</span>
+<span class="nt">kind</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">Prometheus</span>
+<span class="nt">metadata</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">prometheus</span>
+<span class="nt">spec</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">serviceMonitorSelector</span><span class="p">:</span>
+<span class="w">    </span><span class="nt">matchLabels</span><span class="p">:</span>
+<span class="w">      </span><span class="nt">team</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">frontend</span>
+<span class="w">  </span><span class="nt">resources</span><span class="p">:</span>
+<span class="w">    </span><span class="nt">requests</span><span class="p">:</span>
+<span class="w">      </span><span class="nt">memory</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">400Mi</span>
+</code></pre>
+<ul>
+<li>Custom resources mean nothing without a controller that watches and acts on them.</li>
+</ul>
+<h3 id="controller-and-operator-classification">Controller and operator classification</h3>
+<ul>
+<li>By what the CRD represents (the boundary is blurry; one operator can handle both, as Prometheus's does):
+<ul>
+<li><strong>installation CRDs</strong>: install and operate an application, such as <code>Prometheus</code> for Prometheus itself;</li>
+<li><strong>application CRDs</strong>: an application domain concept, such as <code>ServiceMonitor</code>, which registers Services to scrape; the operator updates the Prometheus configuration.</li>
+</ul>
+</li>
+<li>In the book's terms an operator <strong>is-a</strong> controller that uses CRDs. In between sits a controller using a <strong>ConfigMap</strong> as a CRD substitute:</li>
+</ul>
+<table>
+<thead>
+<tr>
+<th></th>
+<th>ConfigMap as config</th>
+<th>CRD</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Rights needed</td>
+<td>none beyond the namespace</td>
+<td>cluster-admin to register (impossible on some public clusters, such as OpenShift Online)</td>
+</tr>
+<tr>
+<td><code>kubectl get &lt;kind&gt;</code></td>
+<td>no</td>
+<td>yes</td>
+</tr>
+<tr>
+<td>API-server validation and versioning</td>
+<td>no</td>
+<td>yes</td>
+</tr>
+<tr>
+<td>Status model</td>
+<td>little control</td>
+<td>free to design (follow the API conventions)</td>
+</tr>
+<tr>
+<td>RBAC</td>
+<td>all ConfigMaps in a namespace share one permission setup</td>
+<td>permissions per kind</td>
+</tr>
+</tbody>
+</table>
+<ul>
+<li>Implementation:
+<ul>
+<li>for built-in objects the client library already has types</li>
+<li>for CRDs you go schemaless or define your own types, perhaps generated from the CRD's OpenAPI schema. Support varies by library.</li>
+</ul>
+</li>
+</ul>
+<p><img src="/book-digest/kubernetes-patterns/img/kp-28-spectrum.svg" alt="Spectrum of controllers and operators" loading="lazy" /></p>
+<ul>
+<li>Beyond CRDs, the <strong>aggregation layer</strong> lets you add your own API server: an <strong>APIService</strong> maps a new URL path in the Kubernetes API to a Service. Example 28-4, corrected:</li>
+</ul>
+<pre class="hl"><code><span class="c1"># apiservice.yaml</span>
+<span class="nt">apiVersion</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">apiregistration.k8s.io/v1</span>
+<span class="nt">kind</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">APIService</span>
+<span class="nt">metadata</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">v1alpha1.sample-api.k8spatterns.io</span>
+<span class="nt">spec</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">group</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">sample-api.k8spatterns.io</span>
+<span class="w">  </span><span class="nt">version</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">v1alpha1</span>
+<span class="w">  </span><span class="nt">service</span><span class="p">:</span>
+<span class="w">    </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">custom-api-server</span>
+<span class="w">    </span><span class="nt">namespace</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">default</span><span class="w">  </span><span class="c1"># illustrative</span>
+<span class="w">  </span><span class="nt">groupPriorityMinimum</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">1000</span><span class="w">  </span><span class="c1"># illustrative</span>
+<span class="w">  </span><span class="nt">versionPriority</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">15</span><span class="w">  </span><span class="c1"># illustrative</span>
+</code></pre>
+<div class="callout c-warning"><div class="callout-title">Slips in example 28-4</div><div class="callout-body">
+<ul>
+<li><code>apiregistration.k8s.io/v1beta1</code> is <strong>no longer served since 1.22</strong> (Kubernetes deprecation guide); use <code>v1</code>, available since 1.10.</li>
+<li>The group is misspelled <code>k8spattterns.io</code>; it must match the name's suffix <code>sample-api.k8spatterns.io</code>.</li>
+<li>A <code>service</code> reference needs a <code>namespace</code>, and <code>v1</code> requires <code>groupPriorityMinimum</code> and <code>versionPriority</code>; the values above are illustrative.</li>
+</ul>
+</div></div>
+<ul>
+<li>Requests to <code>https://&lt;api server&gt;/apis/sample-api.k8spatterns.io/v1alpha1/namespaces/&lt;ns&gt;/...</code> then go to your Service, which must handle them, <strong>including persistence</strong>
+<ul>
+<li>More freedom than CRDs (beyond lifecycle events) but much more to build; for typical cases a CRD operator suffices</li>
+<li>See the official docs, the <code>sample-apiserver</code> and <code>apiserver-builder</code>.</li>
+</ul>
+</li>
+</ul>
+<h3 id="operator-development-and-deployment">Operator development and deployment</h3>
+<h4 id="kubebuilder">Kubebuilder</h4>
+<ul>
+<li>From <strong>SIG API Machinery</strong>: a framework and library for building APIs via CRDs, with excellent documentation on Kubernetes programming in general.</li>
+<li>Focus: <strong>Go</strong> operators, with higher-level abstractions, project scaffolding, several CRDs per operator, use as a library, and a plugin architecture for other languages.</li>
+</ul>
+<h4 id="operator-framework">Operator Framework</h4>
+<ul>
+<li>A CNCF project with three parts:
+<ul>
+<li><strong>Operator SDK</strong>: high-level API and scaffolding;</li>
+<li><strong>Operator Lifecycle Manager (OLM)</strong>: releases and upgrades operators and their CRDs, an &quot;operator operator&quot;;</li>
+<li><strong>Operator Hub</strong>: public catalog of community operators.</li>
+</ul>
+</li>
+</ul>
+<div class="callout c-note"><div class="callout-title">Kubebuilder and the Operator SDK</div><div class="callout-body">
+<p>The first edition (2019) expected the two to merge. Instead, the overlapping parts moved into Kubebuilder, and the Operator SDK now depends on it for Go scaffolding and uses its plugin system for other kinds: in 2023 those were <strong>Ansible</strong>, <strong>Helm</strong> and <strong>Java on Quarkus</strong>. The SDK also wires in OLM and Operator Hub integration.</p>
+</div></div>
+<ul>
+<li>Why OLM matters: CRDs are cluster-wide and need <strong>cluster-admin</strong> to register, so ordinary namespace users cannot install operators alone.
+<ul>
+<li>OLM runs under a service account allowed to install CRDs.</li>
+<li>A <strong>ClusterServiceVersion (CSV)</strong> resource describes the operator's Deployment and its CRDs.</li>
+<li>OLM waits for the CRDs (and dependencies), deploys the operator, and can register CRDs on behalf of non-privileged users.</li>
+</ul>
+</li>
+<li><strong>Operator Hub</strong> shows name, icon and description from the CSV and offers <strong>channels</strong> (such as &quot;stable&quot; and &quot;alpha&quot;) for automatic updates.</li>
+</ul>
+<p><img src="/book-digest/kubernetes-patterns/img/kp-28-olm.svg" alt="OLM" loading="lazy" /></p>
+<h4 id="metacontroller">Metacontroller</h4>
+<ul>
+<li>Different in kind:
+<ul>
+<li>it extends Kubernetes with APIs for the common parts of controllers, running many controllers defined <strong>dynamically through its own CRDs</strong></li>
+<li>A delegating controller: <strong>declarative behaviour</strong>, as CRDs are declarative types.</li>
+</ul>
+</li>
+<li>You supply only a function with your business logic
+<ul>
+<li>Metacontroller talks to the API, runs the loop, and calls your function through a <strong>webhook</strong> with a well-defined event payload</li>
+<li>your function returns the resources to create or delete.</li>
+</ul>
+</li>
+<li>So the function can be in any language speaking HTTP and JSON, with no Kubernetes client, hosted in the cluster, on a FaaS provider or elsewhere
+<ul>
+<li>Its examples implement StatefulSet, Blue-Green Deployment, Indexed Job and Service-per-Pod.</li>
+</ul>
+</li>
+</ul>
+<div class="callout c-note"><div class="callout-title">Project home</div><div class="callout-body">
+<p>The book credits Metacontroller to Google Cloud Platform; it is now maintained by the community at <code>github.com/metacontroller/metacontroller</code> (not archived, checked 2026-12-31).</p>
+</div></div>
+<h3 id="example-a-configwatcher-operator">Example: a ConfigWatcher operator</h3>
+<ul>
+<li>Extends chapter 27:
+<ul>
+<li>a <strong>ConfigWatcher</strong> resource names a ConfigMap and the Pods to restart</li>
+<li>The ConfigMap no longer needs an annotation, and any combination of ConfigMaps and Pods is possible</li>
+<li>Example 28-5:</li>
+</ul>
+</li>
+</ul>
+<pre class="hl"><code><span class="c1"># configwatcher.yaml</span>
+<span class="nt">apiVersion</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">k8spatterns.io/v1</span>
+<span class="nt">kind</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">ConfigWatcher</span>
+<span class="nt">metadata</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">webapp-config-watcher</span>
+<span class="nt">spec</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">configMap</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">webapp-config</span>
+<span class="w">  </span><span class="nt">podSelector</span><span class="p">:</span>
+<span class="w">    </span><span class="nt">app</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">webapp</span>
+</code></pre>
+<p><img src="/book-digest/kubernetes-patterns/img/kp-28-configwatcher.svg" alt="ConfigWatcher operator" loading="lazy" /></p>
+<ul>
+<li>Example 28-6, its CRD, with the schema corrected to put the fields under <code>spec</code>:</li>
+</ul>
+<pre class="hl"><code><span class="c1"># crd-configwatcher.yaml</span>
+<span class="nt">apiVersion</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">apiextensions.k8s.io/v1</span>
+<span class="nt">kind</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">CustomResourceDefinition</span>
+<span class="nt">metadata</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">configwatchers.k8spatterns.io</span>
+<span class="nt">spec</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">scope</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">Namespaced</span>
+<span class="w">  </span><span class="nt">group</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">k8spatterns.io</span>
+<span class="w">  </span><span class="nt">names</span><span class="p">:</span>
+<span class="w">    </span><span class="nt">kind</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">ConfigWatcher</span>
+<span class="w">    </span><span class="nt">singular</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">configwatcher</span>
+<span class="w">    </span><span class="nt">plural</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">configwatchers</span>
+<span class="w">  </span><span class="nt">versions</span><span class="p">:</span>
+<span class="w">    </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">v1</span>
+<span class="w">      </span><span class="nt">storage</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">true</span>
+<span class="w">      </span><span class="nt">served</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">true</span>
+<span class="w">      </span><span class="nt">schema</span><span class="p">:</span>
+<span class="w">        </span><span class="nt">openAPIV3Schema</span><span class="p">:</span>
+<span class="w">          </span><span class="nt">type</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">object</span>
+<span class="w">          </span><span class="nt">properties</span><span class="p">:</span>
+<span class="w">            </span><span class="nt">spec</span><span class="p">:</span>
+<span class="w">              </span><span class="nt">type</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">object</span>
+<span class="w">              </span><span class="nt">properties</span><span class="p">:</span>
+<span class="w">                </span><span class="nt">configMap</span><span class="p">:</span>
+<span class="w">                  </span><span class="nt">type</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">string</span>
+<span class="w">                  </span><span class="nt">description</span><span class="p">:</span><span class="w"> </span><span class="s">"Name</span><span class="nv"> </span><span class="s">of</span><span class="nv"> </span><span class="s">the</span><span class="nv"> </span><span class="s">ConfigMap"</span>
+<span class="w">                </span><span class="nt">podSelector</span><span class="p">:</span>
+<span class="w">                  </span><span class="nt">type</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">object</span>
+<span class="w">                  </span><span class="nt">description</span><span class="p">:</span><span class="w"> </span><span class="s">"Label</span><span class="nv"> </span><span class="s">selector</span><span class="nv"> </span><span class="s">for</span><span class="nv"> </span><span class="s">Pods"</span>
+<span class="w">                  </span><span class="nt">additionalProperties</span><span class="p">:</span>
+<span class="w">                    </span><span class="nt">type</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">string</span>
+</code></pre>
+<div class="callout c-warning"><div class="callout-title">Schema slip in example 28-6</div><div class="callout-body">
+<p>The printed schema declares <code>configMap</code> and <code>podSelector</code> at the <strong>top level</strong>, but example 28-5 nests them under <code>spec</code>. With <code>apiextensions.k8s.io/v1</code> structural schemas, unknown fields are <strong>pruned</strong>, so <code>spec</code> would be dropped on save. The fields belong under <code>properties.spec</code>, as above.</p>
+</div></div>
+<ul>
+<li>Example 28-7, a Role granting all operations on ConfigWatchers (the book's text calls it example 28-6), bound to the operator's ServiceAccount:</li>
+</ul>
+<pre class="hl"><code><span class="c1"># role-configwatcher.yaml</span>
+<span class="nt">apiVersion</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">rbac.authorization.k8s.io/v1</span>
+<span class="nt">kind</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">Role</span>
+<span class="nt">metadata</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">config-watcher-crd</span>
+<span class="nt">rules</span><span class="p">:</span>
+<span class="w">  </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">apiGroups</span><span class="p">:</span>
+<span class="w">      </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">k8spatterns.io</span>
+<span class="w">    </span><span class="nt">resources</span><span class="p">:</span>
+<span class="w">      </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">configwatchers</span>
+<span class="w">      </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">configwatchers/finalizers</span>
+<span class="w">    </span><span class="nt">verbs</span><span class="p">:</span>
+<span class="w">      </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">get</span>
+<span class="w">      </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">list</span>
+<span class="w">      </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">create</span>
+<span class="w">      </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">update</span>
+<span class="w">      </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">delete</span>
+<span class="w">      </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">deletecollection</span>
+<span class="w">      </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">watch</span>
+</code></pre>
+<ul>
+<li>Example 28-8, the loop: on a ConfigMap <code>MODIFIED</code> event, list all ConfigWatchers, keep those naming this ConfigMap, and delete their Pods (helper functions omitted, as in the book):</li>
+</ul>
+<pre class="hl"><code><span class="c1"># configwatcher-controller.sh (reconciliation loop)</span>
+curl<span class="w"> </span>-Ns<span class="w"> </span><span class="nv">$base</span>/api/v1/<span class="si">${</span><span class="nv">ns</span><span class="si">}</span>/configmaps?watch<span class="o">=</span><span class="nb">true</span><span class="w"> </span><span class="p">|</span><span class="w"> </span><span class="se">\</span>
+<span class="k">while</span><span class="w"> </span><span class="nb">read</span><span class="w"> </span>-r<span class="w"> </span>event
+<span class="k">do</span>
+<span class="w">  </span><span class="nv">type</span><span class="o">=</span><span class="k">$(</span><span class="nb">echo</span><span class="w"> </span><span class="s2">"</span><span class="nv">$event</span><span class="s2">"</span><span class="w"> </span><span class="p">|</span><span class="w"> </span>jq<span class="w"> </span>-r<span class="w"> </span><span class="s1">'.type'</span><span class="k">)</span>
+<span class="w">  </span><span class="k">if</span><span class="w"> </span><span class="o">[</span><span class="w"> </span><span class="nv">$type</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">"MODIFIED"</span><span class="w"> </span><span class="o">]</span><span class="p">;</span><span class="w"> </span><span class="k">then</span>
+
+<span class="w">    </span><span class="nv">watch_url</span><span class="o">=</span><span class="s2">"</span><span class="nv">$base</span><span class="s2">/apis/k8spatterns.io/v1/</span><span class="si">${</span><span class="nv">ns</span><span class="si">}</span><span class="s2">/configwatchers"</span>
+<span class="w">    </span><span class="nv">config_map</span><span class="o">=</span><span class="k">$(</span><span class="nb">echo</span><span class="w"> </span><span class="s2">"</span><span class="nv">$event</span><span class="s2">"</span><span class="w"> </span><span class="p">|</span><span class="w"> </span>jq<span class="w"> </span>-r<span class="w"> </span><span class="s1">'.object.metadata.name'</span><span class="k">)</span>
+
+<span class="w">    </span><span class="nv">watcher_list</span><span class="o">=</span><span class="k">$(</span>curl<span class="w"> </span>-s<span class="w"> </span><span class="nv">$watch_url</span><span class="w"> </span><span class="p">|</span><span class="w"> </span>jq<span class="w"> </span>-r<span class="w"> </span><span class="s1">'.items[]'</span><span class="k">)</span>
+
+<span class="w">    </span><span class="nv">watchers</span><span class="o">=</span><span class="k">$(</span><span class="nb">echo</span><span class="w"> </span><span class="nv">$watcher_list</span><span class="w"> </span><span class="p">|</span><span class="w"> </span><span class="se">\</span>
+<span class="w">               </span>jq<span class="w"> </span>-r<span class="w"> </span><span class="s2">"select(.spec.configMap == \"</span><span class="nv">$config_map</span><span class="s2">\") | .metadata.name"</span><span class="k">)</span>
+
+<span class="w">    </span><span class="k">for</span><span class="w"> </span>watcher<span class="w"> </span><span class="k">in</span><span class="w"> </span><span class="nv">$watchers</span><span class="p">;</span><span class="w"> </span><span class="k">do</span>
+<span class="w">      </span><span class="nv">label_selector</span><span class="o">=</span><span class="k">$(</span>extract_label_selector<span class="w"> </span><span class="nv">$watcher</span><span class="k">)</span>
+<span class="w">      </span>delete_pods_with_selector<span class="w"> </span><span class="s2">"</span><span class="nv">$label_selector</span><span class="s2">"</span>
+<span class="w">    </span><span class="k">done</span>
+<span class="w">  </span><span class="k">fi</span>
+<span class="k">done</span>
+</code></pre>
+<div class="callout c-warning"><div class="callout-title">Loop slip in example 28-8</div><div class="callout-body">
+<p>The book writes <code>for watcher in watchers</code>, which iterates over the literal word &quot;watchers&quot;; it needs <code>$watchers</code>, as above.</p>
+</div></div>
+<ul>
+<li>The test app is chapter 27's, with an unannotated ConfigMap. The script ignores edge and error cases; look at production operators instead:
+<ul>
+<li><strong>Operator Hub</strong>, the canonical catalog;</li>
+<li>the <strong>Prometheus operator</strong>; the <strong>etcd operator</strong> (Go; backup and restore), whose CoreOS repository is now <strong>archived</strong> (checked 2026-12-31);</li>
+<li><strong>Strimzi</strong>, a Java operator managing Apache Kafka;</li>
+<li>the Operator SDK's <strong>Java plugin</strong>, young in 2023.</li>
+</ul>
+</li>
+</ul>
+<div class="callout c-note"><div class="callout-title">For your Java services</div><div class="callout-body">
+<p>The <strong>Java Operator SDK</strong> (<code>javaoperatorsdk.io</code>, under the operator-framework organization) is the usual starting point for Java operators, with a Quarkus extension behind the Operator SDK's Java plugin. Strimzi is a large real-world example to read.</p>
+</div></div>
+<h2 id="discussion">Discussion</h2>
+<ul>
+<li>Operators are not a silver bullet
+<ul>
+<li>check the use case fits the Kubernetes paradigm. A plain controller on standard resources is often enough and needs no cluster-admin rights, but is weaker on security and validation.</li>
+</ul>
+</li>
+<li>Consider an operator with CRDs when:
+<ul>
+<li>you want tight integration with tooling such as <code>kubectl</code>;</li>
+<li>it is a greenfield project designed from the ground up;</li>
+<li>you benefit from resource paths, API groups, versioning and especially namespaces;</li>
+<li>you want client support for watches, authentication, RBAC and metadata selectors.</li>
+</ul>
+</li>
+<li>Need those but more freedom in implementation and persistence? A <strong>custom API server</strong>.</li>
+<li>Not declarative, data that does not fit the resource model, or no need for platform integration? Write a standalone API behind a Service or Ingress
+<ul>
+<li>The Kubernetes docs have guidance on choosing between controller, operator, API aggregation and a custom API.</li>
+</ul>
+</li>
+</ul>
+<h2 id="summary-points">Summary points</h2>
+<ul>
+<li>CRD + controller = operator; give CRDs a real schema (structural, with CEL rules) and a <code>status</code> subresource.</li>
+<li>Pick the simplest point on the spectrum that meets the need.</li>
+<li>Build with Kubebuilder or Operator SDK (Go), Java Operator SDK (Java), or Metacontroller (any language); distribute with OLM if non-admins must install it.</li>
+</ul>
+<details class="callout c-note"><summary>Terms to carry forward</summary><div class="callout-body">
+<ul>
+<li><strong>CRD / custom resource</strong>: new API kind / an instance of it.</li>
+<li><strong>Structural schema and pruning</strong>: v1 CRDs drop fields not in the schema.</li>
+<li><strong>Subresource (status, scale)</strong>: extra endpoints on a resource.</li>
+<li><strong>API aggregation / APIService</strong>: route an API group to your own server.</li>
+<li><strong>OLM / ClusterServiceVersion / Operator Hub</strong>: operator installer / its manifest / catalog.</li>
+<li><strong>Installation vs application CRD</strong>: installs software / models a domain concept.</li>
+</ul>
+</div></details>
+<h2 id="q-a">Q&amp;A</h2>
+<h2 id="source">Source</h2>
+<ul>
+<li>Bilgin Ibryam and Roland Huß, <em>Kubernetes Patterns</em>, 2nd edition (O'Reilly Media, 2023, ISBN 9781098131678), chapter 28: <a href="https://learning.oreilly.com/library/view/kubernetes-patterns-2nd/9781098131678/ch28.html" target="_blank" rel="noopener noreferrer">https://learning.oreilly.com/library/view/kubernetes-patterns-2nd/9781098131678/ch28.html</a></li>
+<li>Example code (CC BY 4.0): <a href="https://github.com/k8spatterns/examples" target="_blank" rel="noopener noreferrer">https://github.com/k8spatterns/examples</a> (Operator example)</li>
+<li>Kubernetes documentation, Extend the Kubernetes API with CustomResourceDefinitions (CEL validation rules stable 1.29; read 2026-12-31): <a href="https://kubernetes.io/docs/tasks/extend-kubernetes/custom-resources/custom-resource-definitions/" target="_blank" rel="noopener noreferrer">https://kubernetes.io/docs/tasks/extend-kubernetes/custom-resources/custom-resource-definitions/</a></li>
+<li>Kubernetes documentation, Custom Resources: <a href="https://kubernetes.io/docs/concepts/extend-kubernetes/api-extension/custom-resources/" target="_blank" rel="noopener noreferrer">https://kubernetes.io/docs/concepts/extend-kubernetes/api-extension/custom-resources/</a></li>
+<li>Kubernetes documentation, Deprecated API Migration Guide (APIService v1beta1 removed 1.22): <a href="https://kubernetes.io/docs/reference/using-api/deprecation-guide/" target="_blank" rel="noopener noreferrer">https://kubernetes.io/docs/reference/using-api/deprecation-guide/</a></li>
+<li>Kubebuilder: <a href="https://book.kubebuilder.io/" target="_blank" rel="noopener noreferrer">https://book.kubebuilder.io/</a></li>
+<li>Operator Framework: <a href="https://operatorframework.io/" target="_blank" rel="noopener noreferrer">https://operatorframework.io/</a></li>
+<li>Metacontroller: <a href="https://github.com/metacontroller/metacontroller" target="_blank" rel="noopener noreferrer">https://github.com/metacontroller/metacontroller</a></li>
+<li>Java Operator SDK: <a href="https://javaoperatorsdk.io/" target="_blank" rel="noopener noreferrer">https://javaoperatorsdk.io/</a></li>
+<li>Strimzi: <a href="https://strimzi.io/" target="_blank" rel="noopener noreferrer">https://strimzi.io/</a></li>
+<li>Own-words summary, read in O'Reilly online; manifests and script follow the book's CC BY 4.0 examples; diagrams drawn here.</li>
+</ul>
+<h2 id="related">Related</h2>
+<ul>
+<li><a href="/book-digest/kubernetes-patterns/kp-26-access-control/">Kubernetes Patterns 26: Access Control</a></li>
+<li><a href="/book-digest/kubernetes-patterns/kp-27-controller/">Kubernetes Patterns 27: Controller</a></li>
+<li><a href="/book-digest/kubernetes-patterns/kp-29-elastic-scale/">Kubernetes Patterns 29: Elastic Scale</a></li>
+<li><a href="/book-digest/kubernetes-patterns/kp-15-init-container/">Kubernetes Patterns 15: Init Container</a></li>
+</ul>
+<nav class="pager"><a href="/book-digest/kubernetes-patterns/kp-27-controller/">&larr; Kubernetes Patterns 27: Controller</a><a href="/book-digest/kubernetes-patterns/">Contents</a><a href="/book-digest/kubernetes-patterns/kp-29-elastic-scale/">Kubernetes Patterns 29: Elastic Scale &rarr;</a></nav></main>
+<style>
+main img{cursor:zoom-in}
+#zb{position:fixed;inset:0;background:rgba(0,0,0,.92);z-index:9999;display:none;touch-action:none;overflow:hidden}
+#zb img{position:absolute;left:0;top:0;transform-origin:0 0;max-width:none;background:#fff;border-radius:6px;user-select:none;-webkit-user-drag:none;cursor:grab}
+#zx{position:fixed;top:10px;right:12px;z-index:10000;display:none;font:600 15px system-ui;color:#fff;background:rgba(255,255,255,.18);border:0;border-radius:20px;padding:8px 14px}
+</style>
+<div id="zb"></div><button id="zx" aria-label="Close">Close</button>
+<script>
+(function(){
+var zb=document.getElementById('zb'),zx=document.getElementById('zx'),im=null,s=1,x=0,y=0,mn=1,P={},d0=0,s0=1,last=0,moved=false;
+function ap(){im.style.transform='translate('+x+'px,'+y+'px) scale('+s+')';}
+function fit(){var W=zb.clientWidth,H=zb.clientHeight,w=im.naturalWidth||W,h=im.naturalHeight||H;mn=Math.min(W/w,H/h,1);im.style.width=w+'px';im.style.height=h+'px';s=mn;x=(W-w*s)/2;y=(H-h*s)/2;ap();}
+function clamp(){var W=zb.clientWidth,H=zb.clientHeight,w=im.naturalWidth*s,h=im.naturalHeight*s;x=w<=W?(W-w)/2:Math.min(0,Math.max(W-w,x));y=h<=H?(H-h)/2:Math.min(0,Math.max(H-h,y));}
+function zoomAt(cx,cy,ns){ns=Math.max(mn,Math.min(ns,mn*8));x=cx-(cx-x)*ns/s;y=cy-(cy-y)*ns/s;s=ns;clamp();ap();}
+function open(src,alt){im=new Image();im.alt=alt||'';im.draggable=false;zb.innerHTML='';zb.appendChild(im);zb.style.display='block';zx.style.display='block';document.body.style.overflow='hidden';im.onload=fit;im.src=src;if(im.complete&&im.naturalWidth)fit();}
+function close(){zb.style.display='none';zx.style.display='none';zb.innerHTML='';document.body.style.overflow='';P={};}
+document.addEventListener('click',function(e){var t=e.target;if(t.tagName==='IMG'&&t.closest('main')&&zb.style.display!=='block'){e.preventDefault();open(t.currentSrc||t.src,t.alt);}});
+zx.addEventListener('click',close);
+document.addEventListener('keydown',function(e){if(e.key==='Escape')close();});
+zb.addEventListener('wheel',function(e){e.preventDefault();zoomAt(e.clientX,e.clientY,s*(e.deltaY<0?1.15:1/1.15));},{passive:false});
+zb.addEventListener('pointerdown',function(e){zb.setPointerCapture(e.pointerId);P[e.pointerId]={x:e.clientX,y:e.clientY};moved=false;var k=Object.keys(P);if(k.length===2){var a=P[k[0]],b=P[k[1]];d0=Math.hypot(a.x-b.x,a.y-b.y);s0=s;}});
+zb.addEventListener('pointermove',function(e){if(!P[e.pointerId])return;var k=Object.keys(P),o=P[e.pointerId];if(k.length===1){x+=e.clientX-o.x;y+=e.clientY-o.y;if(Math.abs(e.clientX-o.x)+Math.abs(e.clientY-o.y)>2)moved=true;P[e.pointerId]={x:e.clientX,y:e.clientY};clamp();ap();}else if(k.length===2){P[e.pointerId]={x:e.clientX,y:e.clientY};var a=P[k[0]],b=P[k[1]];moved=true;zoomAt((a.x+b.x)/2,(a.y+b.y)/2,s0*Math.hypot(a.x-b.x,a.y-b.y)/d0);}});
+function up(e){if(!P[e.pointerId])return;var wasOne=Object.keys(P).length===1;delete P[e.pointerId];if(wasOne&&!moved){var n=Date.now();if(n-last<300){zoomAt(e.clientX,e.clientY,s>mn*1.5?mn:mn*3);last=0;}else last=n;}}
+zb.addEventListener('pointerup',up);zb.addEventListener('pointercancel',function(e){delete P[e.pointerId];});
+})();
+</script>
+<script>
+(function(){var d=document.documentElement,b=document.getElementById('th');if(!b)return;
+var mq=window.matchMedia?matchMedia('(prefers-color-scheme: dark)'):null;
+function cur(){return d.getAttribute('data-theme')||(mq&&mq.matches?'dark':'light');}
+function lab(){b.textContent=cur()==='dark'?'Light':'Dark';}
+b.addEventListener('click',function(){var n=cur()==='dark'?'light':'dark';d.setAttribute('data-theme',n);try{localStorage.setItem('theme',n);}catch(e){}lab();});
+if(mq&&mq.addEventListener)mq.addEventListener('change',lab);lab();})();
+</script>
+<script>
+(function(){
+var h=document.documentElement;
+if(!/(^|\s)k(\s|$)/.test(h.className))return;
+try{
+var main=document.querySelector('main');if(!main)return;
+var G=32,W=0,PH=0,pg=0,np=1,fs=1.25,KEY='kpg:'+location.pathname,tm=null;
+function ls(k,v){try{if(v===undefined)return localStorage.getItem(k);localStorage.setItem(k,v);}catch(e){}return null;}
+var s0=parseFloat(ls('kfs'));if(s0>0.8&&s0<2.6)fs=s0;
+var kpn=main.querySelector('#kpn'),dP=kpn?kpn.getAttribute('data-prev'):'',dN=kpn?kpn.getAttribute('data-next'):'',lP=kpn?kpn.getAttribute('data-pl'):'',lN=kpn?kpn.getAttribute('data-nl'):'';
+var kp=document.createElement('div');kp.id='kp';
+while(main.firstChild)kp.appendChild(main.firstChild);
+main.appendChild(kp);
+var f=document.createElement('div');f.id='kf';
+// One bar at the top, so the whole screen below it is for reading: the site's own links (Index, Contents) first, then the page controls
+var nav='',tl=document.querySelectorAll('.top a.btn');
+for(var t=0;t<tl.length;t++){if(tl[t].id==='kt'||tl[t].getAttribute('aria-label'))continue;nav+='<a href="'+tl[t].getAttribute('href')+'">'+(tl[t].textContent||'').replace(/^\s*\u2630\s*/,'')+'</a>';}
+f.innerHTML=nav+'<button id="kfm" type="button">A&minus;</button><button id="kfp" type="button">A+</button><button id="kpv" type="button">&lsaquo; Back</button><span id="kn">1 / 1</span><button id="knx" type="button">Next &rsaquo;</button><a href="?kindle=0">Exit</a>';
+main.parentNode.insertBefore(f,main);
+h.className+=' kp';
+var kn=document.getElementById('kn'),bp=document.getElementById('kpv'),bn=document.getElementById('knx');
+function lay(keep){
+  var fr=np>1?pg/(np-1):0;
+  document.body.style.height=window.innerHeight+'px';
+  document.body.style.fontSize=fs+'em';
+  var cs=getComputedStyle(main);
+  W=Math.floor(main.clientWidth-parseFloat(cs.paddingLeft)-parseFloat(cs.paddingRight));
+  PH=Math.floor(main.clientHeight-parseFloat(cs.paddingTop)-parseFloat(cs.paddingBottom));
+  if(W<100||PH<100)return;
+  kp.style.width=W+'px';kp.style.height=PH+'px';
+  kp.style.webkitColumnWidth=W+'px';kp.style.columnWidth=W+'px';
+  kp.style.webkitColumnGap=G+'px';kp.style.columnGap=G+'px';
+  var im=kp.getElementsByTagName('img');
+  for(var i=0;i<im.length;i++)im[i].style.maxHeight=(PH-12)+'px';
+  var r0=kp.getBoundingClientRect().left,le=kp.lastElementChild,rt=le?le.getBoundingClientRect().right-r0:0;
+  var w=Math.max(kp.scrollWidth,rt);
+  np=Math.max(1,Math.ceil((w+G-4)/(W+G)));
+  pg=keep===false?pg:Math.round(fr*(np-1));
+  pg=Math.max(0,Math.min(np-1,pg));
+}
+function show(){
+  var tx='translateX('+(-pg*(W+G))+'px)';
+  kp.style.webkitTransform=tx;kp.style.transform=tx;
+  kn.textContent=(pg+1)+' / '+np;
+  bp.disabled=pg<=0&&!dP;bn.disabled=pg>=np-1&&!dN;
+  bp.innerHTML=(pg<=0&&dP)?'&lsaquo; Previous '+lP:'&lsaquo; Back';
+  bn.innerHTML=(pg>=np-1&&dN)?'Next '+lN+' &rsaquo;':'Next &rsaquo;';
+  main.scrollLeft=0;main.scrollTop=0;window.scrollTo(0,0);
+  ls(KEY,np>1?String(pg/(np-1)):'0');
+}
+function go(n){pg=Math.max(0,Math.min(np-1,n));show();}
+// At the last page Next goes on to the next chapter (or the next book); at the first page Back goes to the end of the previous one
+function leave(href,toEnd){try{var u=document.createElement('a');u.href=href;ls('kpg:'+u.pathname,toEnd?'1':'0');}catch(e){}location.href=href;}
+function nextP(){if(pg<np-1)go(pg+1);else if(dN)leave(dN,false);}
+function prevP(){if(pg>0)go(pg-1);else if(dP)leave(dP,true);}
+function sched(){clearTimeout(tm);tm=setTimeout(function(){lay(true);show();},60);}
+function toId(id){
+  var el=id&&document.getElementById(id);if(!el)return false;
+  var d=el.getBoundingClientRect().left-kp.getBoundingClientRect().left;
+  go(Math.floor((d+2)/(W+G)));return true;
+}
+function closest(n,sel){
+  var m=Element.prototype.matches||Element.prototype.webkitMatchesSelector||Element.prototype.msMatchesSelector;
+  while(n&&n.nodeType===1){if(m.call(n,sel))return n;n=n.parentNode;}
+  return null;
+}
+lay(false);
+var hid=location.hash?decodeURIComponent(location.hash.slice(1)):'';
+if(!(hid&&toId(hid))){
+  var sv=parseFloat(ls(KEY));
+  if(sv>=0&&sv<=1)pg=Math.round(sv*(np-1));
+  show();
+}
+document.addEventListener('click',function(e){
+  var n=e.target,a=closest(n,'a[href^="#"]');
+  if(a&&closest(a,'#kp')){e.preventDefault();toId(decodeURIComponent(a.getAttribute('href').slice(1)));return;}
+  if(closest(n,'a,button,summary,input,#kf,#zb,#zx,.top')||n.tagName==='IMG')return;
+  if(e.clientX/window.innerWidth<0.3)prevP();else nextP();
+});
+bp.addEventListener('click',prevP);
+bn.addEventListener('click',nextP);
+document.getElementById('kfm').addEventListener('click',function(){fs=Math.max(0.9,Math.round((fs-0.1)*10)/10);ls('kfs',String(fs));lay(true);show();});
+document.getElementById('kfp').addEventListener('click',function(){fs=Math.min(2.4,Math.round((fs+0.1)*10)/10);ls('kfs',String(fs));lay(true);show();});
+document.addEventListener('keydown',function(e){
+  var k=e.key;
+  if(k==='ArrowRight'||k==='PageDown'||k===' ')nextP();
+  else if(k==='ArrowLeft'||k==='PageUp')prevP();
+});
+main.addEventListener('scroll',function(){main.scrollLeft=0;main.scrollTop=0;});
+window.addEventListener('resize',sched);window.addEventListener('orientationchange',sched);window.addEventListener('load',sched);
+document.addEventListener('toggle',sched,true);
+kp.addEventListener('load',function(e){if(e.target&&e.target.tagName==='IMG')sched();},true);
+}catch(err){h.className=h.className.replace(/(^|\s)kp(\s|$)/,' ');}
+})();
+</script></body></html>

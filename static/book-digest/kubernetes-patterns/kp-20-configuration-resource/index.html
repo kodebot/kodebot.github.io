@@ -1,0 +1,416 @@
+<!doctype html>
+<html lang="en-GB"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex,nofollow,noarchive,nosnippet">
+<meta name="referrer" content="no-referrer">
+<title>Kubernetes Patterns 20: Configuration Resource</title>
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/book-digest/style.css">
+<script>
+(function(){var d=document.documentElement,q=location.search,m=null;
+try{var th=localStorage.getItem('theme');if(th=='dark'||th=='light')d.setAttribute('data-theme',th);}catch(e){}
+try{if(/[?&]kindle=1/.test(q)){localStorage.setItem('kmode','1');document.cookie='kmode=1;path=/book-digest;max-age=31536000';}
+else if(/[?&]kindle=0/.test(q)){localStorage.setItem('kmode','0');document.cookie='kmode=0;path=/book-digest;max-age=31536000';}}catch(e){}
+try{m=localStorage.getItem('kmode');}catch(e){}
+if(m===null){var c=document.cookie.match(/(?:^|; )kmode=(\d)/);if(c)m=c[1];}
+if(/[?&]kindle=1/.test(q))m='1';else if(/[?&]kindle=0/.test(q))m='0';
+if(m==='1'||(m!=='0'&&/Kindle|Silk|KF[A-Z]{2,}|Kobo/i.test(navigator.userAgent))){d.className+=' k';d.setAttribute('data-theme','light');}})();
+</script></head><body>
+<div class="top"><a class="btn" href="/book-digest/">&#9776; Index</a><a class="btn" href="/book-digest/kubernetes-patterns/">Contents</a><span class="ttl">Kubernetes Patterns</span><span class="sp"></span><a class="btn" href="/book-digest/kubernetes-patterns/kp-19-envvar-configuration/" aria-label="Previous">&lsaquo; Prev</a><a class="btn" href="/book-digest/kubernetes-patterns/kp-21-immutable-configuration/" aria-label="Next">Next &rsaquo;</a><button class="btn" id="th" type="button" title="Switch between light and dark theme">Dark</button><a class="btn" id="kt" href="?kindle=1" title="Page-turning view for e-readers">Kindle</a></div>
+<main>
+<div id="kpn" hidden data-prev="/book-digest/kubernetes-patterns/kp-19-envvar-configuration/" data-pl="chapter" data-next="/book-digest/kubernetes-patterns/kp-21-immutable-configuration/" data-nl="chapter"></div><h1 id="kubernetes-patterns-20-configuration-resource">Kubernetes Patterns 20: Configuration Resource</h1>
+<p>Source: Bilgin Ibryam and Roland Huß, <em>Kubernetes Patterns</em>, 2nd edition (O'Reilly, 2023), chapter 20 (Part IV, Configuration Patterns). Previous: <a href="/book-digest/kubernetes-patterns/kp-19-envvar-configuration/">Kubernetes Patterns 19: EnvVar Configuration</a>. Next: <a href="/book-digest/kubernetes-patterns/kp-21-immutable-configuration/">Kubernetes Patterns 21: Immutable Configuration</a>.</p>
+<div class="callout c-abstract"><div class="callout-title">Takeaways</div><div class="callout-body">
+<ul>
+<li><strong>ConfigMaps</strong> (general data) and <strong>Secrets</strong> (sensitive data) store key-value configuration as API objects, decoupling the configuration lifecycle from the application lifecycle.</li>
+<li>Consume keys as <strong>environment variables</strong> (<code>configMapKeyRef</code>, <code>envFrom</code> with an optional prefix) or as <strong>files</strong> in a volume (key = file name); a key can hold a whole file such as <code>application.properties</code>.</li>
+<li>Mounted files update when the object changes (after a delay); env vars do not.</li>
+<li>Secret values are only <strong>Base64-encoded</strong>; their protection comes from node-limited distribution, tmpfs, optional etcd encryption and RBAC, and anyone who can create Pods in the namespace can still read them.</li>
+<li><code>immutable: true</code> (since 1.21) blocks updates and reduces API server load; limit is <strong>1 MiB</strong> per object.</li>
+</ul>
+</div></div>
+<h2 id="problem">Problem</h2>
+<ul>
+<li>EnvVar Configuration (chapter 19) suits only a handful of simple values.</li>
+<li>Env vars can be defined in many places, so a definition is hard to find, and even then may be overridden elsewhere
+<ul>
+<li>for example a variable set in an OCI image can be replaced at run time by a Deployment.</li>
+</ul>
+</li>
+<li>Better to keep configuration in one place, but putting a whole config file into an env var makes no sense. An extra indirection gives flexibility: Kubernetes configuration resources.</li>
+</ul>
+<h2 id="solution">Solution</h2>
+<ul>
+<li><strong>ConfigMap</strong> and <strong>Secret</strong> are used the same way: both store and manage key-value pairs. Apart from encoding (Secret values are Base64), there is no technical difference in use.</li>
+<li>Two ways to consume keys:
+<ul>
+<li>as <strong>environment variables</strong>, the key being the variable name;</li>
+<li>as <strong>files</strong> in a mounted volume, the key being the file name.</li>
+</ul>
+</li>
+<li>Mounted files are <strong>updated</strong> when the object changes through the API, so an app that hot-reloads files benefits at once; env vars are never updated in a running process.</li>
+<li>Another alternative: keep configuration in external volumes and mount them.</li>
+</ul>
+<p><img src="/book-digest/kubernetes-patterns/img/kp-20-two-ways.svg" alt="Two ways to consume a ConfigMap" loading="lazy" /></p>
+<div class="callout c-note"><div class="callout-title">Update timing and `subPath`</div><div class="callout-body">
+<p>Per the Kubernetes ConfigMap docs, a mounted update can take up to the kubelet sync period (1 minute by default) plus the kubelet's ConfigMap cache TTL (1 minute by default); and a ConfigMap or Secret mounted with <strong><code>subPath</code> never receives updates</strong>.</p>
+</div></div>
+<ul>
+<li>Example 20-1, a ConfigMap holding single values and a whole file:</li>
+</ul>
+<pre class="hl"><code><span class="c1"># configmap.yaml</span>
+<span class="nt">apiVersion</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">v1</span>
+<span class="nt">kind</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">ConfigMap</span>
+<span class="nt">metadata</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">random-generator-config</span>
+<span class="nt">data</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">PATTERN</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">Configuration Resource</span>
+<span class="w">  </span><span class="nt">application.properties</span><span class="p">:</span><span class="w"> </span><span class="p p-Indicator">|</span>
+<span class="w">    </span><span class="no"># Random Generator config</span>
+<span class="w">    </span><span class="no">log.file=/tmp/generator.log</span>
+<span class="w">    </span><span class="no">server.port=7070</span>
+<span class="w">  </span><span class="nt">EXTRA_OPTIONS</span><span class="p">:</span><span class="w"> </span><span class="s">"high-secure,native"</span>
+<span class="w">  </span><span class="nt">SEED</span><span class="p">:</span><span class="w"> </span><span class="s">"432576345"</span>
+</code></pre>
+<ul>
+<li>The book's convention:
+<ul>
+<li><strong>upper-case keys</strong> for env var use, <strong>proper file names</strong> for mounted files</li>
+<li>A key carrying a full config file (here a Spring Boot <code>application.properties</code>) can make <code>data</code> large.</li>
+</ul>
+</li>
+<li>Example 20-2, the same with <code>kubectl</code>:</li>
+</ul>
+<pre class="hl"><code><span class="gp">$ </span>kubectl<span class="w"> </span>create<span class="w"> </span>cm<span class="w"> </span>spring-boot-config<span class="w"> </span><span class="se">\</span>
+<span class="w">    </span>--from-literal<span class="o">=</span><span class="nv">PATTERN</span><span class="o">=</span><span class="s2">"Configuration Resource"</span><span class="w"> </span><span class="se">\</span>
+<span class="w">    </span>--from-literal<span class="o">=</span><span class="nv">EXTRA_OPTIONS</span><span class="o">=</span><span class="s2">"high-secure,native"</span><span class="w"> </span><span class="se">\</span>
+<span class="w">    </span>--from-literal<span class="o">=</span><span class="nv">SEED</span><span class="o">=</span><span class="s2">"432576345"</span><span class="w"> </span><span class="se">\</span>
+<span class="w">    </span>--from-file<span class="o">=</span>application.properties
+</code></pre>
+<ul>
+<li>Example 20-3, one env var from a ConfigMap key (fragment):</li>
+</ul>
+<pre class="hl"><code><span class="c1"># pod-configmap-env.yaml (fragment)</span>
+<span class="nt">apiVersion</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">v1</span>
+<span class="nt">kind</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">Pod</span>
+<span class="nt">metadata</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">random-generator</span>
+<span class="nt">spec</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">containers</span><span class="p">:</span>
+<span class="w">    </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">env</span><span class="p">:</span>
+<span class="w">        </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">PATTERN</span>
+<span class="w">          </span><span class="nt">valueFrom</span><span class="p">:</span>
+<span class="w">            </span><span class="nt">configMapKeyRef</span><span class="p">:</span>
+<span class="w">              </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">random-generator-config</span>
+<span class="w">              </span><span class="nt">key</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">PATTERN</span>
+</code></pre>
+<ul>
+<li><strong><code>envFrom</code></strong> exposes every key that is a valid env var name, optionally with a prefix:
+<ul>
+<li>keys that are not valid names (such as <code>illeg.al</code>) are ignored;</li>
+<li>with duplicate keys across several sources, the <strong>last</strong> <code>envFrom</code> entry wins;</li>
+<li>an explicitly set <code>env</code> variable of the same name wins over all of them.</li>
+</ul>
+</li>
+<li>Example 20-4 (corrected):</li>
+</ul>
+<pre class="hl"><code><span class="c1"># pod-envfrom.yaml (fragment)</span>
+<span class="nt">apiVersion</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">v1</span>
+<span class="nt">kind</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">Pod</span>
+<span class="nt">metadata</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">random-generator</span>
+<span class="nt">spec</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">containers</span><span class="p">:</span>
+<span class="w">    </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">random-generator</span>
+<span class="w">      </span><span class="nt">image</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">k8spatterns/random-generator:1.0</span>
+<span class="w">      </span><span class="nt">envFrom</span><span class="p">:</span>
+<span class="w">        </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">configMapRef</span><span class="p">:</span>
+<span class="w">            </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">random-generator-config</span>
+<span class="w">          </span><span class="nt">prefix</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">CONFIG_</span>
+</code></pre>
+<div class="callout c-warning"><div class="callout-title">Two slips in example 20-4</div><div class="callout-body">
+<ul>
+<li>The printed listing puts <code>envFrom</code> directly under <code>containers</code>, with no container list entry, which is not valid; it belongs inside a container, as above.</li>
+<li>The callout names the result <code>CONFIG_PATTERN_NAME</code>, but the key in example 20-1 is <code>PATTERN</code>, so the variables are <code>CONFIG_PATTERN</code>, <code>CONFIG_EXTRA_OPTIONS</code> and <code>CONFIG_SEED</code> (on clusters before 1.32, <code>application.properties</code> is skipped as an invalid name; see the next note).</li>
+</ul>
+</div></div>
+<div class="callout c-note"><div class="callout-title">Since the book: almost any key is now a valid name</div><div class="callout-body">
+<p>The <code>RelaxedEnvironmentVariableValidation</code> feature (beta and on by default from 1.32, stable in 1.34, per the feature-gates reference) allows env var names of <strong>any printable ASCII character except <code>=</code></strong>. On current clusters <code>illeg.al</code> and <code>application.properties</code> are therefore imported by <code>envFrom</code> too (as <code>CONFIG_application.properties</code>, for example); a shell cannot reference such names, but the process environment holds them.</p>
+</div></div>
+<ul>
+<li>For Secrets, use <code>secretKeyRef</code> and <code>secretRef</code> in place of <code>configMapKeyRef</code> and <code>configMapRef</code>.</li>
+<li>As a <strong>volume</strong>, the whole ConfigMap is projected, one file per key. Example 20-5:</li>
+</ul>
+<pre class="hl"><code><span class="c1"># pod-configmap-volume.yaml</span>
+<span class="nt">apiVersion</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">v1</span>
+<span class="nt">kind</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">Pod</span>
+<span class="nt">metadata</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">random-generator</span>
+<span class="nt">spec</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">containers</span><span class="p">:</span>
+<span class="w">    </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">image</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">k8spatterns/random-generator:1.0</span>
+<span class="w">      </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">random-generator</span>
+<span class="w">      </span><span class="nt">volumeMounts</span><span class="p">:</span>
+<span class="w">        </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">config-volume</span>
+<span class="w">          </span><span class="nt">mountPath</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">/config</span>
+<span class="w">  </span><span class="nt">volumes</span><span class="p">:</span>
+<span class="w">    </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">config-volume</span>
+<span class="w">      </span><span class="nt">configMap</span><span class="p">:</span>
+<span class="w">        </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">random-generator-config</span>
+</code></pre>
+<ul>
+<li>With example 20-1 this gives four files in <code>/config</code>: <code>application.properties</code> with its content, and <code>PATTERN</code>, <code>EXTRA_OPTIONS</code> and <code>SEED</code>, each holding one line.</li>
+<li>Example 20-6 selects keys, file paths and permissions:</li>
+</ul>
+<pre class="hl"><code><span class="c1"># pod-configmap-items.yaml</span>
+<span class="nt">apiVersion</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">v1</span>
+<span class="nt">kind</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">Pod</span>
+<span class="nt">metadata</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">random-generator</span>
+<span class="nt">spec</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">containers</span><span class="p">:</span>
+<span class="w">    </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">image</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">k8spatterns/random-generator:1.0</span>
+<span class="w">      </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">random-generator</span>
+<span class="w">      </span><span class="nt">volumeMounts</span><span class="p">:</span>
+<span class="w">        </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">config-volume</span>
+<span class="w">          </span><span class="nt">mountPath</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">/config</span>
+<span class="w">  </span><span class="nt">volumes</span><span class="p">:</span>
+<span class="w">    </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">config-volume</span>
+<span class="w">      </span><span class="nt">configMap</span><span class="p">:</span>
+<span class="w">        </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">random-generator-config</span>
+<span class="w">        </span><span class="nt">items</span><span class="p">:</span>
+<span class="w">          </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">key</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">application.properties</span>
+<span class="w">            </span><span class="nt">path</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">spring/myapp.properties</span>
+<span class="w">            </span><span class="nt">mode</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">0400</span>
+</code></pre>
+<ul>
+<li>Only <code>application.properties</code> appears, as <code>/config/spring/myapp.properties</code> with mode <code>0400</code>.</li>
+<li>Hot reload avoids a redeployment and the service interruption it can cause. But live edits are <strong>not tracked</strong>, can be lost on restart, and cause hard-to-detect <strong>configuration drift</strong>
+<ul>
+<li>hence many prefer immutable configuration (chapter 21, and the cheap option below).</li>
+</ul>
+</li>
+</ul>
+<div class="callout c-warning"><div class="callout-title">How secure are Secrets?</div><div class="callout-body">
+<ul>
+<li><strong>Base64 is not encryption</strong>: security-wise it is plain text. It exists so Secrets can hold binary data.</li>
+<li>What does protect Secrets, per the book:
+<ul>
+<li>a Secret goes only to nodes running Pods that need it;</li>
+<li>on nodes it lives in memory (<strong>tmpfs</strong>), never on physical storage, and is removed with the Pod;</li>
+<li>in <strong>etcd</strong> it can be stored encrypted.</li>
+</ul>
+</li>
+<li>Gaps remain: a root user can get at Secrets, and so can anyone who creates a Pod that mounts one.</li>
+<li><strong>RBAC</strong> (chapter 26) can restrict reading Secrets, but a user or controller who can <strong>create Pods</strong> in a namespace can run a Pod under a more privileged service account and read every Secret and ConfigMap there.</li>
+<li>So sensitive data is often also encrypted at application level; chapter 25 covers stronger options, especially for GitOps.</li>
+</ul>
+</div></div>
+<p><img src="/book-digest/kubernetes-patterns/img/kp-20-secret-security.svg" alt="Secret protection" loading="lazy" /></p>
+<ul>
+<li>Since <strong>Kubernetes 1.21</strong>, <code>immutable: true</code> on a ConfigMap or Secret prevents updates. Benefits:
+<ul>
+<li>no unwanted updates;</li>
+<li>better cluster performance, because watches on immutable objects are closed (the ConfigMap docs: &quot;significantly reducing load on kube-apiserver&quot;).</li>
+</ul>
+</li>
+<li>To change one: delete and recreate it, then restart the Pods using it. Example 20-7:</li>
+</ul>
+<pre class="hl"><code><span class="c1"># secret-immutable.yaml</span>
+<span class="nt">apiVersion</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">v1</span>
+<span class="nt">kind</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">Secret</span>
+<span class="nt">metadata</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">random-config</span>
+<span class="nt">data</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">user</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">cm9sYW5k</span>
+<span class="nt">immutable</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">true</span>
+</code></pre>
+<p><img src="/book-digest/kubernetes-patterns/img/kp-20-immutable.svg" alt="Mutable versus immutable" loading="lazy" /></p>
+<h2 id="discussion">Discussion</h2>
+<ul>
+<li>The main advantage:
+<ul>
+<li>configuration <strong>definition is decoupled from its use</strong>, so the consuming objects are managed independently</li>
+<li>They are also native platform features, with no custom construct like the one in chapter 21.</li>
+</ul>
+</li>
+<li>Restrictions:
+<ul>
+<li><strong>size</strong>: the book gives 1 MB for Secrets, leaving about 700 KB for binary data after Base64; the ConfigMap docs give the same <strong>1 MiB</strong> limit for ConfigMaps;</li>
+<li>not suited to non-configuration application data;</li>
+<li>real clusters often set a <strong>quota</strong> on the number of ConfigMaps per namespace or project. ConfigMap is not a golden hammer.</li>
+</ul>
+</li>
+<li>Large configuration is handled by Immutable Configuration and Configuration Template (chapters 21 and 22).</li>
+</ul>
+<div class="callout c-note"><div class="callout-title">For your Spring services</div><div class="callout-body">
+<p>Spring Boot can import a mounted ConfigMap directory with <code>spring.config.import=optional:configtree:/config/</code>, turning each file into a property (Spring Boot externalized configuration docs, &quot;Using Configuration Trees&quot;). Hot reload of changed files needs extra tooling such as Spring Cloud Kubernetes; otherwise a restart picks up new values.</p>
+</div></div>
+<h2 id="summary-points">Summary points</h2>
+<ul>
+<li>Put configuration in ConfigMaps and Secrets, not in Pod specs or images.</li>
+<li>Mount as files when you want updates or whole config files; use env vars for a few fixed values.</li>
+<li>Never treat Base64 as protection; lock down who can create Pods and read Secrets.</li>
+<li>Mark stable configuration <code>immutable: true</code>, and roll out a new object to change it.</li>
+</ul>
+<details class="callout c-note"><summary>Terms to carry forward</summary><div class="callout-body">
+<ul>
+<li><strong>ConfigMap / Secret</strong>: API objects holding configuration / sensitive key-value data.</li>
+<li><strong>envFrom</strong>: import all valid keys as env vars, with optional prefix.</li>
+<li><strong>Projected volume file</strong>: one file per key in a mounted ConfigMap or Secret.</li>
+<li><strong>Configuration drift</strong>: live, untracked changes that diverge from the declared state.</li>
+<li><strong>Immutable ConfigMap/Secret</strong>: <code>immutable: true</code>, cannot be updated.</li>
+</ul>
+</div></details>
+<h2 id="q-a">Q&amp;A</h2>
+<h2 id="source">Source</h2>
+<ul>
+<li>Bilgin Ibryam and Roland Huß, <em>Kubernetes Patterns</em>, 2nd edition (O'Reilly Media, 2023, ISBN 9781098131678), chapter 20: <a href="https://learning.oreilly.com/library/view/kubernetes-patterns-2nd/9781098131678/ch20.html" target="_blank" rel="noopener noreferrer">https://learning.oreilly.com/library/view/kubernetes-patterns-2nd/9781098131678/ch20.html</a></li>
+<li>Example code (CC BY 4.0): <a href="https://github.com/k8spatterns/examples" target="_blank" rel="noopener noreferrer">https://github.com/k8spatterns/examples</a> (Configuration Resource example)</li>
+<li>Kubernetes documentation, ConfigMaps (1 MiB limit, subPath note, immutable watches, read 2026-12-31): <a href="https://kubernetes.io/docs/concepts/configuration/configmap/" target="_blank" rel="noopener noreferrer">https://kubernetes.io/docs/concepts/configuration/configmap/</a></li>
+<li>Kubernetes documentation, Configure a Pod to Use a ConfigMap (update delay): <a href="https://kubernetes.io/docs/tasks/configure-pod-container/configure-pod-configmap/" target="_blank" rel="noopener noreferrer">https://kubernetes.io/docs/tasks/configure-pod-container/configure-pod-configmap/</a></li>
+<li>Kubernetes documentation, feature gates (<code>RelaxedEnvironmentVariableValidation</code> beta 1.32, stable 1.34): <a href="https://kubernetes.io/docs/reference/command-line-tools-reference/feature-gates/" target="_blank" rel="noopener noreferrer">https://kubernetes.io/docs/reference/command-line-tools-reference/feature-gates/</a></li>
+<li>Kubernetes documentation, Define Environment Variables for a Container (printable ASCII except <code>=</code>): <a href="https://kubernetes.io/docs/tasks/inject-data-application/define-environment-variable-container/" target="_blank" rel="noopener noreferrer">https://kubernetes.io/docs/tasks/inject-data-application/define-environment-variable-container/</a></li>
+<li>Kubernetes documentation, Secrets: <a href="https://kubernetes.io/docs/concepts/configuration/secret/" target="_blank" rel="noopener noreferrer">https://kubernetes.io/docs/concepts/configuration/secret/</a></li>
+<li>Kubernetes documentation, Encrypting Confidential Data at Rest: <a href="https://kubernetes.io/docs/tasks/administer-cluster/encrypt-data/" target="_blank" rel="noopener noreferrer">https://kubernetes.io/docs/tasks/administer-cluster/encrypt-data/</a></li>
+<li>Spring Boot reference, Externalized Configuration (configuration trees): <a href="https://docs.spring.io/spring-boot/reference/features/external-config.html" target="_blank" rel="noopener noreferrer">https://docs.spring.io/spring-boot/reference/features/external-config.html</a></li>
+<li>Own-words summary, read in O'Reilly online; manifests follow the book's CC BY 4.0 examples; diagrams drawn here.</li>
+</ul>
+<h2 id="related">Related</h2>
+<ul>
+<li><a href="/book-digest/kubernetes-patterns/kp-14-self-awareness/">Kubernetes Patterns 14: Self Awareness</a></li>
+<li><a href="/book-digest/kubernetes-patterns/kp-19-envvar-configuration/">Kubernetes Patterns 19: EnvVar Configuration</a></li>
+<li><a href="/book-digest/kubernetes-patterns/kp-21-immutable-configuration/">Kubernetes Patterns 21: Immutable Configuration</a></li>
+<li><a href="/book-digest/kubernetes-patterns/kp-25-secure-configuration/">Kubernetes Patterns 25: Secure Configuration</a></li>
+<li><a href="/book-digest/kubernetes-patterns/kp-26-access-control/">Kubernetes Patterns 26: Access Control</a></li>
+</ul>
+<nav class="pager"><a href="/book-digest/kubernetes-patterns/kp-19-envvar-configuration/">&larr; Kubernetes Patterns 19: EnvVar Configuration</a><a href="/book-digest/kubernetes-patterns/">Contents</a><a href="/book-digest/kubernetes-patterns/kp-21-immutable-configuration/">Kubernetes Patterns 21: Immutable Configuration &rarr;</a></nav></main>
+<style>
+main img{cursor:zoom-in}
+#zb{position:fixed;inset:0;background:rgba(0,0,0,.92);z-index:9999;display:none;touch-action:none;overflow:hidden}
+#zb img{position:absolute;left:0;top:0;transform-origin:0 0;max-width:none;background:#fff;border-radius:6px;user-select:none;-webkit-user-drag:none;cursor:grab}
+#zx{position:fixed;top:10px;right:12px;z-index:10000;display:none;font:600 15px system-ui;color:#fff;background:rgba(255,255,255,.18);border:0;border-radius:20px;padding:8px 14px}
+</style>
+<div id="zb"></div><button id="zx" aria-label="Close">Close</button>
+<script>
+(function(){
+var zb=document.getElementById('zb'),zx=document.getElementById('zx'),im=null,s=1,x=0,y=0,mn=1,P={},d0=0,s0=1,last=0,moved=false;
+function ap(){im.style.transform='translate('+x+'px,'+y+'px) scale('+s+')';}
+function fit(){var W=zb.clientWidth,H=zb.clientHeight,w=im.naturalWidth||W,h=im.naturalHeight||H;mn=Math.min(W/w,H/h,1);im.style.width=w+'px';im.style.height=h+'px';s=mn;x=(W-w*s)/2;y=(H-h*s)/2;ap();}
+function clamp(){var W=zb.clientWidth,H=zb.clientHeight,w=im.naturalWidth*s,h=im.naturalHeight*s;x=w<=W?(W-w)/2:Math.min(0,Math.max(W-w,x));y=h<=H?(H-h)/2:Math.min(0,Math.max(H-h,y));}
+function zoomAt(cx,cy,ns){ns=Math.max(mn,Math.min(ns,mn*8));x=cx-(cx-x)*ns/s;y=cy-(cy-y)*ns/s;s=ns;clamp();ap();}
+function open(src,alt){im=new Image();im.alt=alt||'';im.draggable=false;zb.innerHTML='';zb.appendChild(im);zb.style.display='block';zx.style.display='block';document.body.style.overflow='hidden';im.onload=fit;im.src=src;if(im.complete&&im.naturalWidth)fit();}
+function close(){zb.style.display='none';zx.style.display='none';zb.innerHTML='';document.body.style.overflow='';P={};}
+document.addEventListener('click',function(e){var t=e.target;if(t.tagName==='IMG'&&t.closest('main')&&zb.style.display!=='block'){e.preventDefault();open(t.currentSrc||t.src,t.alt);}});
+zx.addEventListener('click',close);
+document.addEventListener('keydown',function(e){if(e.key==='Escape')close();});
+zb.addEventListener('wheel',function(e){e.preventDefault();zoomAt(e.clientX,e.clientY,s*(e.deltaY<0?1.15:1/1.15));},{passive:false});
+zb.addEventListener('pointerdown',function(e){zb.setPointerCapture(e.pointerId);P[e.pointerId]={x:e.clientX,y:e.clientY};moved=false;var k=Object.keys(P);if(k.length===2){var a=P[k[0]],b=P[k[1]];d0=Math.hypot(a.x-b.x,a.y-b.y);s0=s;}});
+zb.addEventListener('pointermove',function(e){if(!P[e.pointerId])return;var k=Object.keys(P),o=P[e.pointerId];if(k.length===1){x+=e.clientX-o.x;y+=e.clientY-o.y;if(Math.abs(e.clientX-o.x)+Math.abs(e.clientY-o.y)>2)moved=true;P[e.pointerId]={x:e.clientX,y:e.clientY};clamp();ap();}else if(k.length===2){P[e.pointerId]={x:e.clientX,y:e.clientY};var a=P[k[0]],b=P[k[1]];moved=true;zoomAt((a.x+b.x)/2,(a.y+b.y)/2,s0*Math.hypot(a.x-b.x,a.y-b.y)/d0);}});
+function up(e){if(!P[e.pointerId])return;var wasOne=Object.keys(P).length===1;delete P[e.pointerId];if(wasOne&&!moved){var n=Date.now();if(n-last<300){zoomAt(e.clientX,e.clientY,s>mn*1.5?mn:mn*3);last=0;}else last=n;}}
+zb.addEventListener('pointerup',up);zb.addEventListener('pointercancel',function(e){delete P[e.pointerId];});
+})();
+</script>
+<script>
+(function(){var d=document.documentElement,b=document.getElementById('th');if(!b)return;
+var mq=window.matchMedia?matchMedia('(prefers-color-scheme: dark)'):null;
+function cur(){return d.getAttribute('data-theme')||(mq&&mq.matches?'dark':'light');}
+function lab(){b.textContent=cur()==='dark'?'Light':'Dark';}
+b.addEventListener('click',function(){var n=cur()==='dark'?'light':'dark';d.setAttribute('data-theme',n);try{localStorage.setItem('theme',n);}catch(e){}lab();});
+if(mq&&mq.addEventListener)mq.addEventListener('change',lab);lab();})();
+</script>
+<script>
+(function(){
+var h=document.documentElement;
+if(!/(^|\s)k(\s|$)/.test(h.className))return;
+try{
+var main=document.querySelector('main');if(!main)return;
+var G=32,W=0,PH=0,pg=0,np=1,fs=1.25,KEY='kpg:'+location.pathname,tm=null;
+function ls(k,v){try{if(v===undefined)return localStorage.getItem(k);localStorage.setItem(k,v);}catch(e){}return null;}
+var s0=parseFloat(ls('kfs'));if(s0>0.8&&s0<2.6)fs=s0;
+var kpn=main.querySelector('#kpn'),dP=kpn?kpn.getAttribute('data-prev'):'',dN=kpn?kpn.getAttribute('data-next'):'',lP=kpn?kpn.getAttribute('data-pl'):'',lN=kpn?kpn.getAttribute('data-nl'):'';
+var kp=document.createElement('div');kp.id='kp';
+while(main.firstChild)kp.appendChild(main.firstChild);
+main.appendChild(kp);
+var f=document.createElement('div');f.id='kf';
+// One bar at the top, so the whole screen below it is for reading: the site's own links (Index, Contents) first, then the page controls
+var nav='',tl=document.querySelectorAll('.top a.btn');
+for(var t=0;t<tl.length;t++){if(tl[t].id==='kt'||tl[t].getAttribute('aria-label'))continue;nav+='<a href="'+tl[t].getAttribute('href')+'">'+(tl[t].textContent||'').replace(/^\s*\u2630\s*/,'')+'</a>';}
+f.innerHTML=nav+'<button id="kfm" type="button">A&minus;</button><button id="kfp" type="button">A+</button><button id="kpv" type="button">&lsaquo; Back</button><span id="kn">1 / 1</span><button id="knx" type="button">Next &rsaquo;</button><a href="?kindle=0">Exit</a>';
+main.parentNode.insertBefore(f,main);
+h.className+=' kp';
+var kn=document.getElementById('kn'),bp=document.getElementById('kpv'),bn=document.getElementById('knx');
+function lay(keep){
+  var fr=np>1?pg/(np-1):0;
+  document.body.style.height=window.innerHeight+'px';
+  document.body.style.fontSize=fs+'em';
+  var cs=getComputedStyle(main);
+  W=Math.floor(main.clientWidth-parseFloat(cs.paddingLeft)-parseFloat(cs.paddingRight));
+  PH=Math.floor(main.clientHeight-parseFloat(cs.paddingTop)-parseFloat(cs.paddingBottom));
+  if(W<100||PH<100)return;
+  kp.style.width=W+'px';kp.style.height=PH+'px';
+  kp.style.webkitColumnWidth=W+'px';kp.style.columnWidth=W+'px';
+  kp.style.webkitColumnGap=G+'px';kp.style.columnGap=G+'px';
+  var im=kp.getElementsByTagName('img');
+  for(var i=0;i<im.length;i++)im[i].style.maxHeight=(PH-12)+'px';
+  var r0=kp.getBoundingClientRect().left,le=kp.lastElementChild,rt=le?le.getBoundingClientRect().right-r0:0;
+  var w=Math.max(kp.scrollWidth,rt);
+  np=Math.max(1,Math.ceil((w+G-4)/(W+G)));
+  pg=keep===false?pg:Math.round(fr*(np-1));
+  pg=Math.max(0,Math.min(np-1,pg));
+}
+function show(){
+  var tx='translateX('+(-pg*(W+G))+'px)';
+  kp.style.webkitTransform=tx;kp.style.transform=tx;
+  kn.textContent=(pg+1)+' / '+np;
+  bp.disabled=pg<=0&&!dP;bn.disabled=pg>=np-1&&!dN;
+  bp.innerHTML=(pg<=0&&dP)?'&lsaquo; Previous '+lP:'&lsaquo; Back';
+  bn.innerHTML=(pg>=np-1&&dN)?'Next '+lN+' &rsaquo;':'Next &rsaquo;';
+  main.scrollLeft=0;main.scrollTop=0;window.scrollTo(0,0);
+  ls(KEY,np>1?String(pg/(np-1)):'0');
+}
+function go(n){pg=Math.max(0,Math.min(np-1,n));show();}
+// At the last page Next goes on to the next chapter (or the next book); at the first page Back goes to the end of the previous one
+function leave(href,toEnd){try{var u=document.createElement('a');u.href=href;ls('kpg:'+u.pathname,toEnd?'1':'0');}catch(e){}location.href=href;}
+function nextP(){if(pg<np-1)go(pg+1);else if(dN)leave(dN,false);}
+function prevP(){if(pg>0)go(pg-1);else if(dP)leave(dP,true);}
+function sched(){clearTimeout(tm);tm=setTimeout(function(){lay(true);show();},60);}
+function toId(id){
+  var el=id&&document.getElementById(id);if(!el)return false;
+  var d=el.getBoundingClientRect().left-kp.getBoundingClientRect().left;
+  go(Math.floor((d+2)/(W+G)));return true;
+}
+function closest(n,sel){
+  var m=Element.prototype.matches||Element.prototype.webkitMatchesSelector||Element.prototype.msMatchesSelector;
+  while(n&&n.nodeType===1){if(m.call(n,sel))return n;n=n.parentNode;}
+  return null;
+}
+lay(false);
+var hid=location.hash?decodeURIComponent(location.hash.slice(1)):'';
+if(!(hid&&toId(hid))){
+  var sv=parseFloat(ls(KEY));
+  if(sv>=0&&sv<=1)pg=Math.round(sv*(np-1));
+  show();
+}
+document.addEventListener('click',function(e){
+  var n=e.target,a=closest(n,'a[href^="#"]');
+  if(a&&closest(a,'#kp')){e.preventDefault();toId(decodeURIComponent(a.getAttribute('href').slice(1)));return;}
+  if(closest(n,'a,button,summary,input,#kf,#zb,#zx,.top')||n.tagName==='IMG')return;
+  if(e.clientX/window.innerWidth<0.3)prevP();else nextP();
+});
+bp.addEventListener('click',prevP);
+bn.addEventListener('click',nextP);
+document.getElementById('kfm').addEventListener('click',function(){fs=Math.max(0.9,Math.round((fs-0.1)*10)/10);ls('kfs',String(fs));lay(true);show();});
+document.getElementById('kfp').addEventListener('click',function(){fs=Math.min(2.4,Math.round((fs+0.1)*10)/10);ls('kfs',String(fs));lay(true);show();});
+document.addEventListener('keydown',function(e){
+  var k=e.key;
+  if(k==='ArrowRight'||k==='PageDown'||k===' ')nextP();
+  else if(k==='ArrowLeft'||k==='PageUp')prevP();
+});
+main.addEventListener('scroll',function(){main.scrollLeft=0;main.scrollTop=0;});
+window.addEventListener('resize',sched);window.addEventListener('orientationchange',sched);window.addEventListener('load',sched);
+document.addEventListener('toggle',sched,true);
+kp.addEventListener('load',function(e){if(e.target&&e.target.tagName==='IMG')sched();},true);
+}catch(err){h.className=h.className.replace(/(^|\s)kp(\s|$)/,' ');}
+})();
+</script></body></html>

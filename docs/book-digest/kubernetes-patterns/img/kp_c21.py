@@ -1,0 +1,33 @@
+import os
+os.environ.setdefault("STYLE", "excalidraw")
+from dlib import *
+
+s = Svg(1000, 340)
+T(s, 500, 26, "Docker: volume linking from a config container (after figure 21-1)", 12, bold=True)
+s.box(30, 90, 280, 120, ["config-dev container", "FROM scratch", "VOLUME /config"], "warn")
+s.box(380, 90, 240, 120, ["shared volume", "/config", "app.properties"], "plain")
+s.box(690, 90, 280, 120, ["welcome-servlet", "--volumes-from", "config-dev"], "core")
+s.line(310, 150, 380, 150)
+s.line(620, 150, 690, 150)
+T(s, 500, 270, "production: start with --volumes-from config-prod; the app image is unchanged", 10)
+s.save("kp-21-docker.svg")
+
+s = Svg(1000, 360)
+T(s, 500, 26, "Kubernetes: an init container copies config into an emptyDir (after figure 21-2)", 12, bold=True)
+s.box(30, 90, 280, 130, ["init: config-dev:1", "FROM busybox", "cp /config-src/* /config"], "warn")
+s.box(380, 90, 240, 130, ["emptyDir", "config-directory"], "plain")
+s.box(690, 90, 280, 130, ["demo:1", "reads /var/config"], "core")
+s.line(310, 155, 380, 155)
+s.line(620, 155, 690, 155)
+T(s, 500, 280, "switch environment by switching the init container image (config-prod:1)", 10)
+s.save("kp-21-init.svg")
+
+s = Svg(1000, 340)
+T(s, 500, 26, "Since the book: mount the config image directly (image volumes)", 12, bold=True)
+s.box(30, 90, 300, 120, ["OCI image or artifact", "in a registry", "config-prod:1"], "warn")
+s.box(400, 90, 220, 120, ["volume of type", "image"], "good")
+s.box(690, 90, 280, 120, ["app container", "mounts it, no copy", "no init container"], "core")
+s.line(330, 150, 400, 150)
+s.line(620, 150, 690, 150)
+T(s, 500, 270, "stable in Kubernetes 1.36; the container runtime must support it", 10)
+s.save("kp-21-image-volume.svg")

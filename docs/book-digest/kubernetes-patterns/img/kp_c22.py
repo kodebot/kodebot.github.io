@@ -1,0 +1,28 @@
+import os
+os.environ.setdefault("STYLE", "excalidraw")
+from dlib import *
+
+s = Svg(1000, 430)
+T(s, 500, 26, "Configuration template processed by an init container (after figure 22-1)", 12, bold=True)
+s.box(20, 70, 260, 100, ["ConfigMap wildfly-cm", "config.yml:", "logFormat: ..."], "core")
+s.nest(330, 60, 330, 250, "Pod", None, "plain")
+s.box(350, 110, 290, 90, ["init: Gomplate", "templates in /in", "params in /params"], "warn")
+s.box(350, 220, 290, 70, ["emptyDir wildfly-config"], "plain")
+s.box(710, 200, 270, 110, ["server: WildFly", "-Djboss.server.", "config.dir=/config"], "good")
+s.line(280, 120, 350, 150)
+T(s, 150, 195, "mounted at /params", 10)
+s.line(495, 200, 495, 220)
+s.line(640, 255, 710, 255)
+T(s, 495, 340, "1. init writes the full standalone.xml to /out (the emptyDir)", 10)
+T(s, 495, 365, "2. WildFly starts and reads it from /config (the same emptyDir)", 10)
+s.save("kp-22-template.svg")
+
+s = Svg(1000, 340)
+T(s, 500, 26, "One template, small per-environment differences", 12, bold=True)
+s.box(360, 70, 280, 90, ["standalone.xml template", "{{(datasource \"config\")", ".logFormat}}"], "core")
+s.box(40, 200, 360, 90, ["dev ConfigMap", "logFormat: DEVELOPMENT: ..."], "info")
+s.box(600, 200, 360, 90, ["prod ConfigMap", "logFormat: PRODUCTION: ..."], "info")
+s.line(220, 200, 430, 160)
+s.line(780, 200, 570, 160)
+T(s, 500, 320, "same Deployment and init image in both environments; only the ConfigMap differs", 10)
+s.save("kp-22-dry.svg")

@@ -1,0 +1,763 @@
+<!doctype html>
+<html lang="en-GB"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex,nofollow,noarchive,nosnippet">
+<meta name="referrer" content="no-referrer">
+<title>Kubernetes Patterns 29: Elastic Scale</title>
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/book-digest/style.css">
+<script>
+(function(){var d=document.documentElement,q=location.search,m=null;
+try{var th=localStorage.getItem('theme');if(th=='dark'||th=='light')d.setAttribute('data-theme',th);}catch(e){}
+try{if(/[?&]kindle=1/.test(q)){localStorage.setItem('kmode','1');document.cookie='kmode=1;path=/book-digest;max-age=31536000';}
+else if(/[?&]kindle=0/.test(q)){localStorage.setItem('kmode','0');document.cookie='kmode=0;path=/book-digest;max-age=31536000';}}catch(e){}
+try{m=localStorage.getItem('kmode');}catch(e){}
+if(m===null){var c=document.cookie.match(/(?:^|; )kmode=(\d)/);if(c)m=c[1];}
+if(/[?&]kindle=1/.test(q))m='1';else if(/[?&]kindle=0/.test(q))m='0';
+if(m==='1'||(m!=='0'&&/Kindle|Silk|KF[A-Z]{2,}|Kobo/i.test(navigator.userAgent))){d.className+=' k';d.setAttribute('data-theme','light');}})();
+</script></head><body>
+<div class="top"><a class="btn" href="/book-digest/">&#9776; Index</a><a class="btn" href="/book-digest/kubernetes-patterns/">Contents</a><span class="ttl">Kubernetes Patterns</span><span class="sp"></span><a class="btn" href="/book-digest/kubernetes-patterns/kp-28-operator/" aria-label="Previous">&lsaquo; Prev</a><a class="btn" href="/book-digest/kubernetes-patterns/kp-30-image-builder/" aria-label="Next">Next &rsaquo;</a><button class="btn" id="th" type="button" title="Switch between light and dark theme">Dark</button><a class="btn" id="kt" href="?kindle=1" title="Page-turning view for e-readers">Kindle</a></div>
+<main>
+<div id="kpn" hidden data-prev="/book-digest/kubernetes-patterns/kp-28-operator/" data-pl="chapter" data-next="/book-digest/kubernetes-patterns/kp-30-image-builder/" data-nl="chapter"></div><h1 id="kubernetes-patterns-29-elastic-scale">Kubernetes Patterns 29: Elastic Scale</h1>
+<p>Source: Bilgin Ibryam and Roland Huß, <em>Kubernetes Patterns</em>, 2nd edition (O'Reilly, 2023), chapter 29 (Part VI, Advanced Patterns). Previous: <a href="/book-digest/kubernetes-patterns/kp-28-operator/">Kubernetes Patterns 28: Operator</a>. Next: <a href="/book-digest/kubernetes-patterns/kp-30-image-builder/">Kubernetes Patterns 30: Image Builder</a>.</p>
+<div class="callout c-abstract"><div class="callout-title">Takeaways</div><div class="callout-body">
+<ul>
+<li>Scale in three dimensions: <strong>horizontal</strong> (more Pod replicas), <strong>vertical</strong> (bigger resource requests) and <strong>cluster</strong> (more nodes), manually or automatically.</li>
+<li>The <strong>HPA</strong> is built in and scales on resource, custom or external metrics with <code>desired = ceil(current x currentMetric / targetMetric)</code>; tune it with <code>.spec.behavior</code>.</li>
+<li><strong>Knative</strong> (push, HTTP concurrency) and <strong>KEDA</strong> (pull, external event sources) add <strong>scale-to-zero</strong> and complement each other.</li>
+<li>The <strong>VPA</strong> recommends or applies right-sized requests, but in the book's time applying them meant evicting Pods; do not let VPA and HPA act on the same CPU or memory metric.</li>
+<li>The <strong>Cluster Autoscaler</strong> adds nodes for unschedulable Pods and removes underused ones. Tune the application first, then requests, then replicas, then nodes.</li>
+</ul>
+</div></div>
+<h2 id="problem">Problem</h2>
+<ul>
+<li>Kubernetes keeps a declared state, but workloads are <strong>seasonal</strong> and change over time
+<ul>
+<li>Working out the right resources per container and replicas per service to meet SLAs takes time and effort.</li>
+</ul>
+</li>
+<li>Kubernetes makes it easy to change container resources, replicas or node count, manually or automatically by rules.</li>
+<li>Beyond keeping a fixed setup, it can watch load and capacity events and scale itself, adapting to <strong>actual usage</strong> rather than forecasts
+<ul>
+<li>The book calls this gaining <strong>antifragile</strong> traits.</li>
+</ul>
+</li>
+</ul>
+<h2 id="solution">Solution</h2>
+<ul>
+<li><strong>Horizontal</strong>
+<ul>
+<li>scaling means more Pod replicas</li>
+<li><strong>vertical</strong> means more resources for running containers. Getting autoscaling right on a shared platform, without hurting other services, takes significant trial and error.</li>
+</ul>
+</li>
+</ul>
+<h3 id="manual-horizontal-scaling">Manual horizontal scaling</h3>
+<ul>
+<li>A human issues the commands
+<ul>
+<li>Useful without autoscaling, for gradually finding a good configuration, and for <strong>anticipatory</strong> scaling: knowing the season, you scale out before the load arrives rather than reacting to it.</li>
+</ul>
+</li>
+<li><strong>Imperative</strong>: change the replica count directly; the ReplicaSet creates or deletes Pods. Example 29-1, corrected (the book omits the resource type):</li>
+</ul>
+<pre class="hl"><code><span class="gp">$ </span>kubectl<span class="w"> </span>scale<span class="w"> </span>deployment<span class="w"> </span>random-generator<span class="w"> </span>--replicas<span class="o">=</span><span class="m">4</span>
+</code></pre>
+<ul>
+<li><strong>Declarative</strong>:
+<ul>
+<li><code>kubectl scale</code> is good for emergencies but the change lives only in the cluster</li>
+<li>recreating the resource from source control resets it. Change <code>replicas</code> in the stored definition and apply it, avoiding <strong>configuration drift</strong> (Example 29-2):</li>
+</ul>
+</li>
+</ul>
+<pre class="hl"><code><span class="gp">$ </span>kubectl<span class="w"> </span>apply<span class="w"> </span>-f<span class="w"> </span>random-generator-deployment.yaml
+</code></pre>
+<ul>
+<li>What scales and how:
+<ul>
+<li>ReplicaSets, Deployments and StatefulSets scale through <code>.spec.replicas</code>;</li>
+<li>a StatefulSet with <code>.spec.volumeClaimTemplates</code> creates PVCs when scaling up but <strong>keeps them</strong> when scaling down, to protect the data (chapter 12);</li>
+<li>a Job scales through <code>.spec.parallelism</code> (chapter 7), with the same effect: more processing units acting as one logical unit.</li>
+</ul>
+</li>
+<li>The book writes fields in JSON path notation: <code>.spec.replicas</code> is <code>replicas</code> under <code>spec</code>.</li>
+<li>Both manual styles need a human to observe or anticipate load, so they suit slow changes, not workloads that need continuous adaptation.</li>
+</ul>
+<h3 id="horizontal-pod-autoscaling">Horizontal Pod autoscaling</h3>
+<ul>
+<li>The <strong>HorizontalPodAutoscaler (HPA)</strong> is built in and needs no installation. In the book's time it <strong>could not scale to zero</strong>; Knative and KEDA add that.</li>
+</ul>
+<div class="callout c-note"><div class="callout-title">Since the book: HPA scale to zero</div><div class="callout-body">
+<p><code>minReplicas: 0</code> is now <strong>beta since Kubernetes 1.37, enabled by default</strong> (feature gate <code>HPAScaleToZero</code>), for HPAs scaling on object or external metrics; at least one such metric is required (Kubernetes HPA docs, read 2026-12-31). Waking on the first HTTP request still needs something like Knative's activator.</p>
+</div></div>
+<h4 id="the-kubernetes-horizontalpodautoscaler">The Kubernetes HorizontalPodAutoscaler</h4>
+<ul>
+<li>Two prerequisites: the Deployment must declare CPU <strong>requests</strong> (chapter 2), and the <strong>metrics server</strong> (a cluster-wide aggregator of resource usage) must run.</li>
+<li>Example 29-3:</li>
+</ul>
+<pre class="hl"><code><span class="gp">$ </span>kubectl<span class="w"> </span>autoscale<span class="w"> </span>deployment<span class="w"> </span>random-generator<span class="w"> </span>--cpu-percent<span class="o">=</span><span class="m">50</span><span class="w"> </span>--min<span class="o">=</span><span class="m">1</span><span class="w"> </span>--max<span class="o">=</span><span class="m">5</span>
+</code></pre>
+<ul>
+<li>It creates Example 29-4:</li>
+</ul>
+<pre class="hl"><code><span class="c1"># hpa.yaml</span>
+<span class="nt">apiVersion</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">autoscaling/v2</span>
+<span class="nt">kind</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">HorizontalPodAutoscaler</span>
+<span class="nt">metadata</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">random-generator</span>
+<span class="nt">spec</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">minReplicas</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">1</span>
+<span class="w">  </span><span class="nt">maxReplicas</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">5</span>
+<span class="w">  </span><span class="nt">scaleTargetRef</span><span class="p">:</span>
+<span class="w">    </span><span class="nt">apiVersion</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">apps/v1</span>
+<span class="w">    </span><span class="nt">kind</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">Deployment</span>
+<span class="w">    </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">random-generator</span>
+<span class="w">  </span><span class="nt">metrics</span><span class="p">:</span>
+<span class="w">    </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">type</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">Resource</span>
+<span class="w">      </span><span class="nt">resource</span><span class="p">:</span>
+<span class="w">        </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">cpu</span>
+<span class="w">        </span><span class="nt">target</span><span class="p">:</span>
+<span class="w">          </span><span class="nt">type</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">Utilization</span>
+<span class="w">          </span><span class="nt">averageUtilization</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">50</span>
+</code></pre>
+<ul>
+<li>The target is a percentage of <strong>requested</strong> CPU:
+<ul>
+<li>with <code>requests.cpu: 200m</code>, scale-up starts when average use exceeds 100m (50%)</li>
+<li>(The book's prose once says &quot;resource limit&quot; here; utilisation is measured against requests.)</li>
+</ul>
+</li>
+<li>An HPA works on anything with the <code>scale</code> subresource, but attach it to the <strong>Deployment</strong>, not its ReplicaSet: a rollout creates a new ReplicaSet without copying the HPA, so an HPA on the old one is lost.</li>
+<li>The HPA controller loops continuously:
+<ol>
+<li><strong>Fetch metrics</strong> for the target Pods, not from the Pods themselves but from the aggregated <strong>Metrics API</strong> (resource metrics) or the <strong>Custom Metrics API</strong> (everything else).</li>
+<li><strong>Calculate</strong> the replica count: <code>desiredReplicas = ceil(currentReplicas x currentMetricValue / desiredMetricValue)</code>, using the average across Pods.</li>
+<li><strong>Update</strong> <code>replicas</code> on the target; other controllers do the rest.</li>
+</ol>
+</li>
+<li>Example:
+<ul>
+<li>one Pod at 90% of requested CPU with a 50% target gives <code>ceil(1 x 90/50) = 2</code></li>
+<li>The real algorithm handles many Pods, several metric types and fluctuations; with several metrics it computes each and <strong>takes the largest</strong></li>
+<li>The docs add that it skips scaling when the ratio is within a <strong>tolerance</strong> of 1.0 (0.1 by default).</li>
+</ul>
+</li>
+</ul>
+<p><img src="/book-digest/kubernetes-patterns/img/kp-29-hpa.svg" alt="HPA mechanism" loading="lazy" /></p>
+<ul>
+<li>Three kinds of metric (the book writes <code>.spec.metrics.resource[].type</code>; the field is <code>.spec.metrics[].type</code>):</li>
+</ul>
+<table>
+<thead>
+<tr>
+<th>Type</th>
+<th><code>type</code> value</th>
+<th>Source</th>
+<th>Notes</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Standard</td>
+<td><code>Resource</code></td>
+<td>metrics server</td>
+<td>CPU and memory, any container; percentage or absolute; based on <strong>requests</strong>, not limits</td>
+</tr>
+<tr>
+<td>Custom</td>
+<td><code>Pods</code> or <code>Object</code></td>
+<td>aggregated <code>custom.metrics.k8s.io</code> from an adapter (Prometheus, Datadog, Azure, Google Stackdriver)</td>
+<td>Pod-specific or any other object; needs a monitoring setup</td>
+</tr>
+<tr>
+<td>External</td>
+<td><code>External</code></td>
+<td>external metrics plugin</td>
+<td>outside the cluster, such as queue depth; only <strong>one</strong> external metrics endpoint per API server, so many sources need an aggregator like KEDA</td>
+</tr>
+</tbody>
+</table>
+<ul>
+<li>Areas to tune:
+<ul>
+<li><strong>Metric selection</strong>:
+<ul>
+<li>the metric must correlate (ideally linearly) with replica count</li>
+<li>Requests per second and CPU fall as Pods are added</li>
+<li><strong>Memory</strong> usually does not: a non-clustered app keeps its memory, so the HPA keeps adding Pods up to the maximum.</li>
+</ul>
+</li>
+<li><strong>Preventing thrashing</strong>:
+<ul>
+<li>during scale-up the HPA ignores high CPU samples from initialising Pods</li>
+<li>during scale-down it takes the <strong>highest</strong> recommendation within a time window, so a short dip does not remove Pods.</li>
+</ul>
+</li>
+<li><strong>Delayed reaction</strong>:
+<ul>
+<li>cAdvisor collects for the kubelet, the metrics server collects from kubelets, the HPA loop runs periodically, and anti-thrashing adds more delay. More delay means less responsive</li>
+<li>less delay means more platform load and more thrashing.</li>
+</ul>
+</li>
+</ul>
+</li>
+<li><code>.spec.behavior</code> tunes each direction with:
+<ul>
+<li><strong><code>policies</code></strong>: the most replicas to change in a period;</li>
+<li><strong><code>stabilizationWindowSeconds</code></strong>:
+<ul>
+<li>the window of past recommendations considered, to prevent flapping. The book describes it as a period with no further decisions</li>
+<li>per the docs, the HPA uses the highest (scale-down) or lowest (scale-up) recommendation in the window.</li>
+</ul>
+</li>
+</ul>
+</li>
+<li>Example 29-5:</li>
+</ul>
+<pre class="hl"><code><span class="c1"># hpa-behavior.yaml (fragment)</span>
+<span class="nt">apiVersion</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">autoscaling/v2</span>
+<span class="nt">kind</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">HorizontalPodAutoscaler</span>
+<span class="c1"># ...</span>
+<span class="nt">spec</span><span class="p">:</span>
+<span class="w">  </span><span class="c1"># ...</span>
+<span class="w">  </span><span class="nt">behavior</span><span class="p">:</span>
+<span class="w">    </span><span class="nt">scaleDown</span><span class="p">:</span>
+<span class="w">      </span><span class="nt">stabilizationWindowSeconds</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">300</span>
+<span class="w">      </span><span class="nt">policies</span><span class="p">:</span>
+<span class="w">        </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">type</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">Percent</span>
+<span class="w">          </span><span class="nt">value</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">10</span>
+<span class="w">          </span><span class="nt">periodSeconds</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">60</span>
+<span class="w">    </span><span class="nt">scaleUp</span><span class="p">:</span>
+<span class="w">      </span><span class="nt">policies</span><span class="p">:</span>
+<span class="w">        </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">type</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">Pods</span>
+<span class="w">          </span><span class="nt">value</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">4</span>
+<span class="w">          </span><span class="nt">periodSeconds</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">15</span>
+</code></pre>
+<ul>
+<li>Down: a 5-minute window, and at most 10% of replicas removed per minute. Up: at most 4 Pods per 15 seconds.</li>
+<li>The missing piece is <strong>scale-to-zero</strong>, which stops paying for idle memory, CPU and network. Scaling to zero is easy
+<ul>
+<li><strong>waking up</strong> on a trigger (an HTTP request, an event) is the hard part.</li>
+</ul>
+</li>
+<li><strong>Knative</strong>
+<ul>
+<li>and <strong>KEDA</strong> are complementary, not alternatives: Knative specialises in stateless <strong>HTTP</strong> with its own algorithm</li>
+<li>KEDA is <strong>pull-based</strong> with many trigger sources (Kafka, IBM MQ and more).</li>
+</ul>
+</li>
+</ul>
+<h4 id="knative">Knative</h4>
+<ul>
+<li>A CNCF project started by <strong>Google in 2018</strong>, backed by IBM, VMware and Red Hat. Three parts:
+<ul>
+<li><strong>Serving</strong>: simplified deployment model with sophisticated autoscaling, traffic splitting and scale-to-zero;</li>
+<li><strong>Eventing</strong>: an event mesh connecting sources producing <strong>CloudEvents</strong> (a CNCF event format standard) to sinks, usually Serving services;</li>
+<li><strong>Functions</strong>: scaffolds and builds Serving services from source, with an AWS Lambda-like model.</li>
+</ul>
+</li>
+<li>For HTTP, CPU and memory correlate only indirectly with use
+<ul>
+<li>The better metric is <strong>concurrent requests per Pod</strong>: unlike requests per second, it captures both frequency and duration, so it tracks latency</li>
+<li>Selectable per app or as a global default.</li>
+</ul>
+</li>
+<li>Knative was once a custom metrics adapter for the HPA
+<ul>
+<li>it built its own <strong>Knative Pod Autoscaler (KPA)</strong> for control over the algorithm and to escape the one-custom-adapter-per-cluster bottleneck. It still supports the HPA for CPU or memory.</li>
+</ul>
+</li>
+<li>KPA components:
+<ul>
+<li><strong>activator</strong>: an always-available proxy that <strong>buffers</strong> requests while at zero and triggers scale-up, so no request is lost during a cold start;</li>
+<li><strong>queue proxy</strong>: an ambassador sidecar (chapter 18) injected into each Pod, measuring concurrency;</li>
+<li><strong>autoscaler</strong>: decides from the activator's and queue proxy's data and sets the ReplicaSet's replicas.</li>
+</ul>
+</li>
+</ul>
+<p><img src="/book-digest/kubernetes-patterns/img/kp-29-knative.svg" alt="Knative Pod Autoscaler" loading="lazy" /></p>
+<ul>
+<li>Table 29-1, per-service annotations (prefix <code>autoscaling.knative.dev/</code> omitted); global defaults live in a ConfigMap:</li>
+</ul>
+<table>
+<thead>
+<tr>
+<th>Annotation</th>
+<th>Meaning</th>
+<th>Default</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>target</code></td>
+<td>soft concurrency per replica (may be exceeded in bursts; <code>.spec.concurrencyLimit</code> is the hard limit)</td>
+<td>100</td>
+</tr>
+<tr>
+<td><code>target-utilization-percentage</code></td>
+<td>start new replicas at this fraction of the limit</td>
+<td>70</td>
+</tr>
+<tr>
+<td><code>min-scale</code></td>
+<td>minimum replicas; above zero disables scale-to-zero</td>
+<td>0</td>
+</tr>
+<tr>
+<td><code>max-scale</code></td>
+<td>maximum replicas; 0 means unlimited</td>
+<td>0</td>
+</tr>
+<tr>
+<td><code>activation-scale</code></td>
+<td>replicas created when scaling up from zero</td>
+<td>1</td>
+</tr>
+<tr>
+<td><code>scale-down-delay</code></td>
+<td>how long scale-down conditions must hold; keeps replicas warm</td>
+<td>0s</td>
+</tr>
+<tr>
+<td><code>window</code></td>
+<td>averaging window for metrics</td>
+<td>60s</td>
+</tr>
+</tbody>
+</table>
+<div class="callout c-note"><div class="callout-title">Field name</div><div class="callout-body">
+<p>In the Knative Service spec the hard limit is <code>containerConcurrency</code> (<code>.spec.template.spec.containerConcurrency</code>), per the Knative concurrency docs; <code>.spec.concurrencyLimit</code> in the book is not a Knative field.</p>
+</div></div>
+<ul>
+<li>The docs also describe bursty traffic handling:
+<ul>
+<li>scaling up more aggressively when concurrency jumps over a threshold. Example 29-6 (annotations moved, see the warning below), a Knative Service (API group <code>serving.knative.dev</code>, distinct from a core Service)</li>
+<li>only the image is mandatory, and Knative creates the ReplicaSet, Service and Ingress:</li>
+</ul>
+</li>
+</ul>
+<pre class="hl"><code><span class="c1"># knative-service.yaml</span>
+<span class="nt">apiVersion</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">serving.knative.dev/v1</span>
+<span class="nt">kind</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">Service</span>
+<span class="nt">metadata</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">random</span>
+<span class="nt">spec</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">template</span><span class="p">:</span>
+<span class="w">    </span><span class="nt">metadata</span><span class="p">:</span>
+<span class="w">      </span><span class="nt">annotations</span><span class="p">:</span>
+<span class="w">        </span><span class="nt">autoscaling.knative.dev/target</span><span class="p">:</span><span class="w"> </span><span class="s">"80"</span>
+<span class="w">        </span><span class="nt">autoscaling.knative.dev/window</span><span class="p">:</span><span class="w"> </span><span class="s">"120s"</span>
+<span class="w">    </span><span class="nt">spec</span><span class="p">:</span>
+<span class="w">      </span><span class="nt">containers</span><span class="p">:</span>
+<span class="w">        </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">image</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">k8spatterns/random</span>
+</code></pre>
+<div class="callout c-warning"><div class="callout-title">Annotation placement</div><div class="callout-body">
+<p>The book prints the annotations on the Service's top-level metadata. Knative's concurrency docs put per-revision autoscaling annotations on the <strong>revision template</strong> (<code>spec.template.metadata.annotations</code>), as above.</p>
+</div></div>
+<ul>
+<li>Knative Serving also does traffic splitting for the rollouts of chapter 3; Eventing and Functions suit event-driven architectures.</li>
+</ul>
+<h4 id="keda">KEDA</h4>
+<ul>
+<li><strong>Kubernetes Event-Driven Autoscaling</strong>
+<ul>
+<li>is a CNCF project created by <strong>Microsoft and Red Hat in 2019</strong></li>
+<li>Pull-based, scaling on <strong>external metrics</strong>, with little overlap with Knative</li>
+<li>(Its HTTP add-on was, per the book, immature in 2023.)</li>
+</ul>
+</li>
+<li>Components:
+<ul>
+<li>the <strong>KEDA operator</strong> reconciles a <strong>ScaledObject</strong> linking a target (Deployment, StatefulSet) to triggers that reach external systems through <strong>scalers</strong>, and configures an HPA;</li>
+<li>the <strong>metrics service</strong> registers as an <strong>APIService</strong> in the aggregation layer (chapter 28), so the HPA can use it as its external metrics source.</li>
+</ul>
+</li>
+<li>KEDA is hybrid:
+<ul>
+<li><strong>0 to 1</strong> (activation): the operator itself scales when a scaler's metric crosses a threshold;</li>
+<li><strong>1 to n</strong>: the HPA scales on KEDA's external metric.</li>
+</ul>
+</li>
+<li>Creating a ScaledObject makes KEDA create the HPA. Example 29-7, scaling on Kafka messages:</li>
+</ul>
+<pre class="hl"><code><span class="c1"># scaledobject.yaml</span>
+<span class="nt">apiVersion</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">keda.sh/v1alpha1</span>
+<span class="nt">kind</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">ScaledObject</span>
+<span class="nt">metadata</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">kafka-scaledobject</span>
+<span class="nt">spec</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">scaleTargetRef</span><span class="p">:</span>
+<span class="w">    </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">kafka-consumer</span>
+<span class="w">  </span><span class="nt">pollingInterval</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">30</span>
+<span class="w">  </span><span class="nt">triggers</span><span class="p">:</span>
+<span class="w">    </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">type</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">kafka</span>
+<span class="w">      </span><span class="nt">metadata</span><span class="p">:</span>
+<span class="w">        </span><span class="nt">bootstrapServers</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">bootstrap.kafka.svc:9092</span>
+<span class="w">        </span><span class="nt">consumerGroup</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">my-group</span>
+<span class="w">        </span><span class="nt">topic</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">my-topic</span>
+</code></pre>
+<ul>
+<li><code>scaleTargetRef</code> defaults to a Deployment
+<ul>
+<li><code>pollingInterval: 30</code> polls every 30 seconds</li>
+<li><code>type: kafka</code> picks the scaler. The ScaledObject API is still <code>keda.sh/v1alpha1</code> in KEDA's current reference.</li>
+</ul>
+</li>
+</ul>
+<p><img src="/book-digest/kubernetes-patterns/img/kp-29-keda.svg" alt="KEDA components" loading="lazy" /></p>
+<ul>
+<li>Many built-in scalers exist
+<ul>
+<li>custom ones plug in over <strong>gRPC</strong>
+<ul>
+<li>KEDA resembles a <strong>Batch Job</strong> (chapter 7): it runs only when there is work and scales out for parallel processing, but automatically</li>
+<li><strong>ScaledJob</strong> starts Jobs instead of scaling replicas</li>
+</ul>
+</li>
+<li>each Job's parallelism stays fixed, and Jobs themselves act as replicas.</li>
+</ul>
+</li>
+</ul>
+<div class="callout c-tip"><div class="callout-title">Push versus pull autoscalers</div><div class="callout-body">
+<ul>
+<li><strong>Push</strong>: metrics are pushed to the autoscaler by a closely integrated component; Knative's activator pushes concurrency to its autoscaler. Fits apps that <strong>receive</strong> work (HTTP).</li>
+<li><strong>Pull</strong>: the autoscaler fetches metrics from the app or external systems; KEDA polls queues. Fits apps that <strong>fetch</strong> work (message queues).</li>
+</ul>
+</div></div>
+<ul>
+<li>Table 29-2:</li>
+</ul>
+<table>
+<thead>
+<tr>
+<th></th>
+<th>HPA</th>
+<th>Knative</th>
+<th>KEDA</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Scale metric</td>
+<td>resource usage</td>
+<td>HTTP requests</td>
+<td>external metrics such as queue backlog</td>
+</tr>
+<tr>
+<td>Scale to zero</td>
+<td>no (beta since 1.37, see above)</td>
+<td>yes</td>
+<td>yes</td>
+</tr>
+<tr>
+<td>Type</td>
+<td>pull</td>
+<td>push</td>
+<td>pull</td>
+</tr>
+<tr>
+<td>Typical use</td>
+<td>stable-traffic web apps, batch</td>
+<td>serverless apps and functions with rapid scaling</td>
+<td>message-driven microservices</td>
+</tr>
+</tbody>
+</table>
+<h3 id="vertical-pod-autoscaling">Vertical Pod autoscaling</h3>
+<ul>
+<li>Horizontal is preferred because it is less disruptive for stateless services; <strong>stateful</strong> services may prefer vertical, and vertical helps tune requests to real load.</li>
+<li>Requests and limits are a <strong>contract</strong> with the scheduler (chapter 2):
+<ul>
+<li>memory requests too low pack nodes tightly, risking OOM errors and eviction under memory pressure;</li>
+<li>CPU limits too low cause starvation;</li>
+<li>requests too high waste capacity and weaken horizontal scaling.</li>
+</ul>
+</li>
+<li>The <strong>Vertical Pod Autoscaler (VPA)</strong> adjusts requests from real usage. Example 29-8, on a cluster with VPA and the metrics server:</li>
+</ul>
+<pre class="hl"><code><span class="c1"># vpa.yaml</span>
+<span class="nt">apiVersion</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">autoscaling.k8s.io/v1</span>
+<span class="nt">kind</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">VerticalPodAutoscaler</span>
+<span class="nt">metadata</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">random-generator-vpa</span>
+<span class="nt">spec</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">targetRef</span><span class="p">:</span>
+<span class="w">    </span><span class="nt">apiVersion</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">apps/v1</span>
+<span class="w">    </span><span class="nt">kind</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">Deployment</span>
+<span class="w">    </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">random-generator</span>
+<span class="w">  </span><span class="nt">updatePolicy</span><span class="p">:</span>
+<span class="w">    </span><span class="nt">updateMode</span><span class="p">:</span><span class="w"> </span><span class="s">"Off"</span>
+</code></pre>
+<ul>
+<li>Parts of the definition:
+<ul>
+<li><strong>target reference</strong>: a controller (Deployment, StatefulSet) whose selector finds the Pods; an error in status if it has none;</li>
+<li><strong>update policy</strong>: how changes are applied;</li>
+<li><strong>resource policy</strong> (optional): per-container lower and upper bounds.</li>
+</ul>
+</li>
+<li>Three decoupled, replaceable components:
+<ul>
+<li><strong>recommender</strong>, <strong>admission plugin</strong> and <strong>updater</strong></li>
+<li>The recommender, inspired by Google's <strong>Borg</strong>, builds a histogram of usage over a period (eight days by default), picks a high percentile, and also weighs evictions and OOM events.</li>
+</ul>
+</li>
+<li>Update modes, least to most disruptive:
+<ol>
+<li><strong>Off</strong>: recommendations only, stored in the VPA status; a dry run for sizing.</li>
+<li><strong>Initial</strong>: the VPA <strong>admission controller</strong> (a mutating webhook) sets requests on <strong>newly created</strong> Pods only. No restarts, but new requests can move a Pod to another node, or leave it unschedulable if capacity is short.</li>
+<li><strong>Recreate</strong> and <strong>Auto</strong>: the <strong>updater</strong> evicts Pods to apply recommendations. In 2023 <code>Auto</code> behaved like <code>Recreate</code>, pending in-place updates.</li>
+</ol>
+</li>
+</ul>
+<p><img src="/book-digest/kubernetes-patterns/img/kp-29-vpa.svg" alt="VPA update modes" loading="lazy" /></p>
+<div class="callout c-note"><div class="callout-title">Since the book: in-place resize</div><div class="callout-body">
+<ul>
+<li><strong>In-place Pod resize</strong> (changing CPU and memory of running containers through the <code>resize</code> subresource, with a per-resource <code>resizePolicy</code>) graduated to <strong>stable in Kubernetes 1.35</strong>.</li>
+<li>The VPA now offers an <strong><code>InPlaceOrRecreate</code></strong> mode. <code>Auto</code> is <strong>deprecated</strong>, and <code>Recreate</code> is the default (VPA quickstart, read 2026-12-31).</li>
+</ul>
+</div></div>
+<ul>
+<li>Pod specs were designed as immutable, which suits horizontal scaling but makes vertical changes mean deleting and recreating Pods, even to release resources.</li>
+<li>VPA and HPA are <strong>unaware of each other</strong>: if both act on CPU or memory, you get double scaling.</li>
+</ul>
+<h3 id="cluster-autoscaling">Cluster autoscaling</h3>
+<ul>
+<li>The <strong>Cluster Autoscaler (CA)</strong> is usually an operations concern, covered briefly
+<ul>
+<li>It follows cloud pay-as-you-go: it asks the cloud provider for nodes at peak and removes idle ones</li>
+<li>HPA and VPA give elasticity <strong>within</strong> the cluster; CA gives it <strong>at</strong> cluster capacity.</li>
+</ul>
+</li>
+</ul>
+<div class="callout c-note"><div class="callout-title">Cluster API</div><div class="callout-body">
+<p>Provider-specific CA plugins led to lock-in and uneven support. <strong>Cluster API</strong> offers APIs for creating, configuring and managing clusters, backed by AWS, IBM Cloud, Azure, GCE, vSphere and OpenStack, and lets CA work on premises. Its core is a <strong>machine controller</strong>, with implementations such as the Kubermatic machine-controller and OpenShift's machine-api-operator.</p>
+</div></div>
+<ul>
+<li>CA is an add-on with min and max node counts, working only on infrastructure that can provision and remove nodes on demand (AWS, IBM Cloud Kubernetes Service, Azure, Google Compute Engine).</li>
+<li><strong>Scale-up</strong>: when a Pod is <strong>unschedulable</strong> for lack of capacity, CA checks whether a new node would fit it and resizes.
+<ul>
+<li>It picks from <strong>node groups</strong> (a CA and Cluster API abstraction, not a Kubernetes resource), assuming nodes in a group share capacity, labels and system Pods, so it can estimate the gain.</li>
+<li>With several matching groups, an <strong>expander</strong> chooses: least cost, least waste, most Pods, or random. A new machine typically joins in a few minutes.</li>
+</ul>
+</li>
+<li><strong>Scale-down</strong> happens when no scale-up is needed and a node is unneeded:
+<ul>
+<li>less than <strong>50%</strong> of its allocatable capacity is requested;</li>
+<li>all movable Pods (not static or DaemonSet Pods) fit elsewhere, proven by a <strong>scheduling simulation</strong>;</li>
+<li>nothing else forbids it, such as an annotation excluding the node;</li>
+<li>no unmovable Pods: unsatisfiable PodDisruptionBudgets, local storage, eviction-blocking annotations, controller-less Pods, system Pods.</li>
+</ul>
+</li>
+<li>If all hold for a while (<strong>10 minutes</strong> by default), the node is marked unschedulable and drained.</li>
+<li>Pod scaling and node scaling are decoupled but complementary; CA also absorbs bursts from batch Jobs, recurring tasks and CI.</li>
+</ul>
+<h3 id="scaling-levels">Scaling levels</h3>
+<ul>
+<li>Automate scaling rather than relying on humans. From fine to coarse:</li>
+</ul>
+<p><img src="/book-digest/kubernetes-patterns/img/kp-29-levels.svg" alt="Scaling levels" loading="lazy" /></p>
+<ol>
+<li><strong>Application tuning</strong> (not a Kubernetes activity): make the app use its allocation well, before production. For <strong>Java</strong>, right-size thread pools to the CPU share and tune heap, non-heap and thread stacks, usually by configuration.
+<ul>
+<li>Container-aware start scripts compute defaults from container resources rather than node capacity
+<ul>
+<li>libraries such as Netflix's <strong>Adaptive Concurrency Limits</strong> self-tune concurrency (in-app autoscaling).</li>
+</ul>
+</li>
+<li>Tuning can regress like a code change (a smaller heap can cause OutOfMemory that no scaling fixes), so test it. Scaling an app that wastes its allocation helps little.</li>
+</ul>
+</li>
+<li><strong>Vertical Pod autoscaling</strong>: right requests and limits; risks disruption from recreation, can make Pods unschedulable, and may need re-tuning.</li>
+<li><strong>Horizontal Pod autoscaling</strong>: leaves the Pod spec alone, so fewer regressions and easier automation. HPA, Knative and KEDA, now with custom and external metrics for better cost correlation. Enable once levels 1 and 2 have set good values.</li>
+<li><strong>Cluster autoscaling</strong>: grows or shrinks capacity regardless of why demand changed.</li>
+</ol>
+<div class="callout c-tip"><div class="callout-title">For your Java services</div><div class="callout-body">
+<p>Modern JVMs size heap from the container memory limit (for example <code>-XX:MaxRAMPercentage</code>) and threads from the CPU quota, which is the &quot;container-aware defaults&quot; step. Prefer scaling on CPU or a request-rate metric (from <code>/actuator/prometheus</code> via an adapter) over memory, since a JVM rarely gives memory back as Pods are added.</p>
+</div></div>
+<h2 id="discussion">Discussion</h2>
+<ul>
+<li>Elasticity is still evolving: the book calls VPA experimental, and serverless pushed scale-to-zero and fast scaling up the agenda, which Knative and KEDA address.</li>
+<li>Kubernetes already makes systems reliable by self-healing
+<ul>
+<li>Properly configured, it goes further: under load it scales Pods and nodes, getting bigger rather than breaking, which the authors call <strong>antifragile</strong>.</li>
+</ul>
+</li>
+</ul>
+<h2 id="summary-points">Summary points</h2>
+<ul>
+<li>Manual scaling is fine for anticipation; keep it declarative to avoid drift.</li>
+<li>HPA: set CPU requests, target the Deployment, pick a metric that falls as Pods are added, and tune <code>behavior</code>.</li>
+<li>Knative for HTTP scale-to-zero (concurrency, activator); KEDA for queue- and event-driven scaling (ScaledObject, ScaledJob).</li>
+<li>VPA <code>Off</code> mode is a safe way to size requests; never combine VPA and HPA on the same resource metric.</li>
+<li>CA handles capacity; tune the app first.</li>
+</ul>
+<details class="callout c-note"><summary>Terms to carry forward</summary><div class="callout-body">
+<ul>
+<li><strong>HPA / VPA / CA</strong>: horizontal Pod, vertical Pod and cluster autoscalers.</li>
+<li><strong>Metrics API / Custom Metrics API / external metrics</strong>: aggregated metric sources the HPA reads.</li>
+<li><strong>Stabilisation window</strong>: past recommendations considered to avoid flapping.</li>
+<li><strong>KPA, activator, queue proxy</strong>: Knative's autoscaler and its request buffer and per-Pod meter.</li>
+<li><strong>ScaledObject / ScaledJob / scaler</strong>: KEDA's resources and connectors.</li>
+<li><strong>Node group / expander</strong>: CA's set of identical nodes / its choice strategy.</li>
+<li><strong>Antifragile</strong>: gets stronger under stress (the authors' framing).</li>
+</ul>
+</div></details>
+<h2 id="q-a">Q&amp;A</h2>
+<h2 id="source">Source</h2>
+<ul>
+<li>Bilgin Ibryam and Roland Huß, <em>Kubernetes Patterns</em>, 2nd edition (O'Reilly Media, 2023, ISBN 9781098131678), chapter 29: <a href="https://learning.oreilly.com/library/view/kubernetes-patterns-2nd/9781098131678/ch29.html" target="_blank" rel="noopener noreferrer">https://learning.oreilly.com/library/view/kubernetes-patterns-2nd/9781098131678/ch29.html</a></li>
+<li>Example code (CC BY 4.0): <a href="https://github.com/k8spatterns/examples" target="_blank" rel="noopener noreferrer">https://github.com/k8spatterns/examples</a> (Elastic Scale example)</li>
+<li>Kubernetes documentation, Horizontal Pod Autoscaling (tolerance stable 1.37; scale to zero beta 1.37; read 2026-12-31): <a href="https://kubernetes.io/docs/tasks/run-application/horizontal-pod-autoscale/" target="_blank" rel="noopener noreferrer">https://kubernetes.io/docs/tasks/run-application/horizontal-pod-autoscale/</a></li>
+<li>Kubernetes documentation, Resize CPU and Memory Resources assigned to Containers: <a href="https://kubernetes.io/docs/tasks/configure-pod-container/resize-container-resources/" target="_blank" rel="noopener noreferrer">https://kubernetes.io/docs/tasks/configure-pod-container/resize-container-resources/</a></li>
+<li>Kubernetes blog, &quot;Kubernetes 1.35: In-Place Pod Resize Graduates to Stable&quot; (2025-12-19): <a href="https://kubernetes.io/blog/2025/12/19/kubernetes-v1-35-in-place-pod-resize-ga/" target="_blank" rel="noopener noreferrer">https://kubernetes.io/blog/2025/12/19/kubernetes-v1-35-in-place-pod-resize-ga/</a></li>
+<li>Vertical Pod Autoscaler quickstart (update modes): <a href="https://github.com/kubernetes/autoscaler/blob/master/vertical-pod-autoscaler/docs/quickstart.md" target="_blank" rel="noopener noreferrer">https://github.com/kubernetes/autoscaler/blob/master/vertical-pod-autoscaler/docs/quickstart.md</a></li>
+<li>Cluster Autoscaler FAQ: <a href="https://github.com/kubernetes/autoscaler/blob/master/cluster-autoscaler/FAQ.md" target="_blank" rel="noopener noreferrer">https://github.com/kubernetes/autoscaler/blob/master/cluster-autoscaler/FAQ.md</a></li>
+<li>Knative autoscaling: <a href="https://knative.dev/docs/serving/autoscaling/" target="_blank" rel="noopener noreferrer">https://knative.dev/docs/serving/autoscaling/</a></li>
+<li>Knative, Configuring concurrency (containerConcurrency, annotation placement): <a href="https://knative.dev/docs/serving/autoscaling/concurrency/" target="_blank" rel="noopener noreferrer">https://knative.dev/docs/serving/autoscaling/concurrency/</a></li>
+<li>KEDA ScaledObject specification: <a href="https://keda.sh/docs/latest/reference/scaledobject-spec/" target="_blank" rel="noopener noreferrer">https://keda.sh/docs/latest/reference/scaledobject-spec/</a></li>
+<li>Cluster API: <a href="https://cluster-api.sigs.k8s.io/" target="_blank" rel="noopener noreferrer">https://cluster-api.sigs.k8s.io/</a></li>
+<li>Netflix concurrency-limits library: <a href="https://github.com/Netflix/concurrency-limits" target="_blank" rel="noopener noreferrer">https://github.com/Netflix/concurrency-limits</a></li>
+<li>Own-words summary, read in O'Reilly online; manifests follow the book's CC BY 4.0 examples; diagrams drawn here.</li>
+</ul>
+<h2 id="related">Related</h2>
+<ul>
+<li><a href="/book-digest/kubernetes-patterns/kp-02-predictable-demands/">Kubernetes Patterns 2: Predictable Demands</a></li>
+<li><a href="/book-digest/kubernetes-patterns/kp-03-declarative-deployment/">Kubernetes Patterns 3: Declarative Deployment</a></li>
+<li><a href="/book-digest/kubernetes-patterns/kp-07-batch-job/">Kubernetes Patterns 7: Batch Job</a></li>
+<li><a href="/book-digest/kubernetes-patterns/kp-12-stateful-service/">Kubernetes Patterns 12: Stateful Service</a></li>
+<li><a href="/book-digest/kubernetes-patterns/kp-18-ambassador/">Kubernetes Patterns 18: Ambassador</a></li>
+<li><a href="/book-digest/kubernetes-patterns/kp-28-operator/">Kubernetes Patterns 28: Operator</a></li>
+<li><a href="/book-digest/cloud-native-spring-in-action/cnsa-13-observability-and-monitoring/">Cloud Native Spring in Action 13: Observability and Monitoring</a></li>
+</ul>
+<nav class="pager"><a href="/book-digest/kubernetes-patterns/kp-28-operator/">&larr; Kubernetes Patterns 28: Operator</a><a href="/book-digest/kubernetes-patterns/">Contents</a><a href="/book-digest/kubernetes-patterns/kp-30-image-builder/">Kubernetes Patterns 30: Image Builder &rarr;</a></nav></main>
+<style>
+main img{cursor:zoom-in}
+#zb{position:fixed;inset:0;background:rgba(0,0,0,.92);z-index:9999;display:none;touch-action:none;overflow:hidden}
+#zb img{position:absolute;left:0;top:0;transform-origin:0 0;max-width:none;background:#fff;border-radius:6px;user-select:none;-webkit-user-drag:none;cursor:grab}
+#zx{position:fixed;top:10px;right:12px;z-index:10000;display:none;font:600 15px system-ui;color:#fff;background:rgba(255,255,255,.18);border:0;border-radius:20px;padding:8px 14px}
+</style>
+<div id="zb"></div><button id="zx" aria-label="Close">Close</button>
+<script>
+(function(){
+var zb=document.getElementById('zb'),zx=document.getElementById('zx'),im=null,s=1,x=0,y=0,mn=1,P={},d0=0,s0=1,last=0,moved=false;
+function ap(){im.style.transform='translate('+x+'px,'+y+'px) scale('+s+')';}
+function fit(){var W=zb.clientWidth,H=zb.clientHeight,w=im.naturalWidth||W,h=im.naturalHeight||H;mn=Math.min(W/w,H/h,1);im.style.width=w+'px';im.style.height=h+'px';s=mn;x=(W-w*s)/2;y=(H-h*s)/2;ap();}
+function clamp(){var W=zb.clientWidth,H=zb.clientHeight,w=im.naturalWidth*s,h=im.naturalHeight*s;x=w<=W?(W-w)/2:Math.min(0,Math.max(W-w,x));y=h<=H?(H-h)/2:Math.min(0,Math.max(H-h,y));}
+function zoomAt(cx,cy,ns){ns=Math.max(mn,Math.min(ns,mn*8));x=cx-(cx-x)*ns/s;y=cy-(cy-y)*ns/s;s=ns;clamp();ap();}
+function open(src,alt){im=new Image();im.alt=alt||'';im.draggable=false;zb.innerHTML='';zb.appendChild(im);zb.style.display='block';zx.style.display='block';document.body.style.overflow='hidden';im.onload=fit;im.src=src;if(im.complete&&im.naturalWidth)fit();}
+function close(){zb.style.display='none';zx.style.display='none';zb.innerHTML='';document.body.style.overflow='';P={};}
+document.addEventListener('click',function(e){var t=e.target;if(t.tagName==='IMG'&&t.closest('main')&&zb.style.display!=='block'){e.preventDefault();open(t.currentSrc||t.src,t.alt);}});
+zx.addEventListener('click',close);
+document.addEventListener('keydown',function(e){if(e.key==='Escape')close();});
+zb.addEventListener('wheel',function(e){e.preventDefault();zoomAt(e.clientX,e.clientY,s*(e.deltaY<0?1.15:1/1.15));},{passive:false});
+zb.addEventListener('pointerdown',function(e){zb.setPointerCapture(e.pointerId);P[e.pointerId]={x:e.clientX,y:e.clientY};moved=false;var k=Object.keys(P);if(k.length===2){var a=P[k[0]],b=P[k[1]];d0=Math.hypot(a.x-b.x,a.y-b.y);s0=s;}});
+zb.addEventListener('pointermove',function(e){if(!P[e.pointerId])return;var k=Object.keys(P),o=P[e.pointerId];if(k.length===1){x+=e.clientX-o.x;y+=e.clientY-o.y;if(Math.abs(e.clientX-o.x)+Math.abs(e.clientY-o.y)>2)moved=true;P[e.pointerId]={x:e.clientX,y:e.clientY};clamp();ap();}else if(k.length===2){P[e.pointerId]={x:e.clientX,y:e.clientY};var a=P[k[0]],b=P[k[1]];moved=true;zoomAt((a.x+b.x)/2,(a.y+b.y)/2,s0*Math.hypot(a.x-b.x,a.y-b.y)/d0);}});
+function up(e){if(!P[e.pointerId])return;var wasOne=Object.keys(P).length===1;delete P[e.pointerId];if(wasOne&&!moved){var n=Date.now();if(n-last<300){zoomAt(e.clientX,e.clientY,s>mn*1.5?mn:mn*3);last=0;}else last=n;}}
+zb.addEventListener('pointerup',up);zb.addEventListener('pointercancel',function(e){delete P[e.pointerId];});
+})();
+</script>
+<script>
+(function(){var d=document.documentElement,b=document.getElementById('th');if(!b)return;
+var mq=window.matchMedia?matchMedia('(prefers-color-scheme: dark)'):null;
+function cur(){return d.getAttribute('data-theme')||(mq&&mq.matches?'dark':'light');}
+function lab(){b.textContent=cur()==='dark'?'Light':'Dark';}
+b.addEventListener('click',function(){var n=cur()==='dark'?'light':'dark';d.setAttribute('data-theme',n);try{localStorage.setItem('theme',n);}catch(e){}lab();});
+if(mq&&mq.addEventListener)mq.addEventListener('change',lab);lab();})();
+</script>
+<script>
+(function(){
+var h=document.documentElement;
+if(!/(^|\s)k(\s|$)/.test(h.className))return;
+try{
+var main=document.querySelector('main');if(!main)return;
+var G=32,W=0,PH=0,pg=0,np=1,fs=1.25,KEY='kpg:'+location.pathname,tm=null;
+function ls(k,v){try{if(v===undefined)return localStorage.getItem(k);localStorage.setItem(k,v);}catch(e){}return null;}
+var s0=parseFloat(ls('kfs'));if(s0>0.8&&s0<2.6)fs=s0;
+var kpn=main.querySelector('#kpn'),dP=kpn?kpn.getAttribute('data-prev'):'',dN=kpn?kpn.getAttribute('data-next'):'',lP=kpn?kpn.getAttribute('data-pl'):'',lN=kpn?kpn.getAttribute('data-nl'):'';
+var kp=document.createElement('div');kp.id='kp';
+while(main.firstChild)kp.appendChild(main.firstChild);
+main.appendChild(kp);
+var f=document.createElement('div');f.id='kf';
+// One bar at the top, so the whole screen below it is for reading: the site's own links (Index, Contents) first, then the page controls
+var nav='',tl=document.querySelectorAll('.top a.btn');
+for(var t=0;t<tl.length;t++){if(tl[t].id==='kt'||tl[t].getAttribute('aria-label'))continue;nav+='<a href="'+tl[t].getAttribute('href')+'">'+(tl[t].textContent||'').replace(/^\s*\u2630\s*/,'')+'</a>';}
+f.innerHTML=nav+'<button id="kfm" type="button">A&minus;</button><button id="kfp" type="button">A+</button><button id="kpv" type="button">&lsaquo; Back</button><span id="kn">1 / 1</span><button id="knx" type="button">Next &rsaquo;</button><a href="?kindle=0">Exit</a>';
+main.parentNode.insertBefore(f,main);
+h.className+=' kp';
+var kn=document.getElementById('kn'),bp=document.getElementById('kpv'),bn=document.getElementById('knx');
+function lay(keep){
+  var fr=np>1?pg/(np-1):0;
+  document.body.style.height=window.innerHeight+'px';
+  document.body.style.fontSize=fs+'em';
+  var cs=getComputedStyle(main);
+  W=Math.floor(main.clientWidth-parseFloat(cs.paddingLeft)-parseFloat(cs.paddingRight));
+  PH=Math.floor(main.clientHeight-parseFloat(cs.paddingTop)-parseFloat(cs.paddingBottom));
+  if(W<100||PH<100)return;
+  kp.style.width=W+'px';kp.style.height=PH+'px';
+  kp.style.webkitColumnWidth=W+'px';kp.style.columnWidth=W+'px';
+  kp.style.webkitColumnGap=G+'px';kp.style.columnGap=G+'px';
+  var im=kp.getElementsByTagName('img');
+  for(var i=0;i<im.length;i++)im[i].style.maxHeight=(PH-12)+'px';
+  var r0=kp.getBoundingClientRect().left,le=kp.lastElementChild,rt=le?le.getBoundingClientRect().right-r0:0;
+  var w=Math.max(kp.scrollWidth,rt);
+  np=Math.max(1,Math.ceil((w+G-4)/(W+G)));
+  pg=keep===false?pg:Math.round(fr*(np-1));
+  pg=Math.max(0,Math.min(np-1,pg));
+}
+function show(){
+  var tx='translateX('+(-pg*(W+G))+'px)';
+  kp.style.webkitTransform=tx;kp.style.transform=tx;
+  kn.textContent=(pg+1)+' / '+np;
+  bp.disabled=pg<=0&&!dP;bn.disabled=pg>=np-1&&!dN;
+  bp.innerHTML=(pg<=0&&dP)?'&lsaquo; Previous '+lP:'&lsaquo; Back';
+  bn.innerHTML=(pg>=np-1&&dN)?'Next '+lN+' &rsaquo;':'Next &rsaquo;';
+  main.scrollLeft=0;main.scrollTop=0;window.scrollTo(0,0);
+  ls(KEY,np>1?String(pg/(np-1)):'0');
+}
+function go(n){pg=Math.max(0,Math.min(np-1,n));show();}
+// At the last page Next goes on to the next chapter (or the next book); at the first page Back goes to the end of the previous one
+function leave(href,toEnd){try{var u=document.createElement('a');u.href=href;ls('kpg:'+u.pathname,toEnd?'1':'0');}catch(e){}location.href=href;}
+function nextP(){if(pg<np-1)go(pg+1);else if(dN)leave(dN,false);}
+function prevP(){if(pg>0)go(pg-1);else if(dP)leave(dP,true);}
+function sched(){clearTimeout(tm);tm=setTimeout(function(){lay(true);show();},60);}
+function toId(id){
+  var el=id&&document.getElementById(id);if(!el)return false;
+  var d=el.getBoundingClientRect().left-kp.getBoundingClientRect().left;
+  go(Math.floor((d+2)/(W+G)));return true;
+}
+function closest(n,sel){
+  var m=Element.prototype.matches||Element.prototype.webkitMatchesSelector||Element.prototype.msMatchesSelector;
+  while(n&&n.nodeType===1){if(m.call(n,sel))return n;n=n.parentNode;}
+  return null;
+}
+lay(false);
+var hid=location.hash?decodeURIComponent(location.hash.slice(1)):'';
+if(!(hid&&toId(hid))){
+  var sv=parseFloat(ls(KEY));
+  if(sv>=0&&sv<=1)pg=Math.round(sv*(np-1));
+  show();
+}
+document.addEventListener('click',function(e){
+  var n=e.target,a=closest(n,'a[href^="#"]');
+  if(a&&closest(a,'#kp')){e.preventDefault();toId(decodeURIComponent(a.getAttribute('href').slice(1)));return;}
+  if(closest(n,'a,button,summary,input,#kf,#zb,#zx,.top')||n.tagName==='IMG')return;
+  if(e.clientX/window.innerWidth<0.3)prevP();else nextP();
+});
+bp.addEventListener('click',prevP);
+bn.addEventListener('click',nextP);
+document.getElementById('kfm').addEventListener('click',function(){fs=Math.max(0.9,Math.round((fs-0.1)*10)/10);ls('kfs',String(fs));lay(true);show();});
+document.getElementById('kfp').addEventListener('click',function(){fs=Math.min(2.4,Math.round((fs+0.1)*10)/10);ls('kfs',String(fs));lay(true);show();});
+document.addEventListener('keydown',function(e){
+  var k=e.key;
+  if(k==='ArrowRight'||k==='PageDown'||k===' ')nextP();
+  else if(k==='ArrowLeft'||k==='PageUp')prevP();
+});
+main.addEventListener('scroll',function(){main.scrollLeft=0;main.scrollTop=0;});
+window.addEventListener('resize',sched);window.addEventListener('orientationchange',sched);window.addEventListener('load',sched);
+document.addEventListener('toggle',sched,true);
+kp.addEventListener('load',function(e){if(e.target&&e.target.tagName==='IMG')sched();},true);
+}catch(err){h.className=h.className.replace(/(^|\s)kp(\s|$)/,' ');}
+})();
+</script></body></html>

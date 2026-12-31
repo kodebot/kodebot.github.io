@@ -1,0 +1,659 @@
+<!doctype html>
+<html lang="en-GB"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex,nofollow,noarchive,nosnippet">
+<meta name="referrer" content="no-referrer">
+<title>Kubernetes Patterns 30: Image Builder</title>
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/book-digest/style.css">
+<script>
+(function(){var d=document.documentElement,q=location.search,m=null;
+try{var th=localStorage.getItem('theme');if(th=='dark'||th=='light')d.setAttribute('data-theme',th);}catch(e){}
+try{if(/[?&]kindle=1/.test(q)){localStorage.setItem('kmode','1');document.cookie='kmode=1;path=/book-digest;max-age=31536000';}
+else if(/[?&]kindle=0/.test(q)){localStorage.setItem('kmode','0');document.cookie='kmode=0;path=/book-digest;max-age=31536000';}}catch(e){}
+try{m=localStorage.getItem('kmode');}catch(e){}
+if(m===null){var c=document.cookie.match(/(?:^|; )kmode=(\d)/);if(c)m=c[1];}
+if(/[?&]kindle=1/.test(q))m='1';else if(/[?&]kindle=0/.test(q))m='0';
+if(m==='1'||(m!=='0'&&/Kindle|Silk|KF[A-Z]{2,}|Kobo/i.test(navigator.userAgent))){d.className+=' k';d.setAttribute('data-theme','light');}})();
+</script></head><body>
+<div class="top"><a class="btn" href="/book-digest/">&#9776; Index</a><a class="btn" href="/book-digest/kubernetes-patterns/">Contents</a><span class="ttl">Kubernetes Patterns</span><span class="sp"></span><a class="btn" href="/book-digest/kubernetes-patterns/kp-29-elastic-scale/" aria-label="Previous">&lsaquo; Prev</a><a class="btn" href="/book-digest/kubernetes-patterns/kp-31-afterword/" aria-label="Next">Next &rsaquo;</a><button class="btn" id="th" type="button" title="Switch between light and dark theme">Dark</button><a class="btn" id="kt" href="?kindle=1" title="Page-turning view for e-readers">Kindle</a></div>
+<main>
+<div id="kpn" hidden data-prev="/book-digest/kubernetes-patterns/kp-29-elastic-scale/" data-pl="chapter" data-next="/book-digest/kubernetes-patterns/kp-31-afterword/" data-nl="chapter"></div><h1 id="kubernetes-patterns-30-image-builder">Kubernetes Patterns 30: Image Builder</h1>
+<p>Source: Bilgin Ibryam and Roland Huß, <em>Kubernetes Patterns</em>, 2nd edition (O'Reilly, 2023), chapter 30 (Part VI, Advanced Patterns). Previous: <a href="/book-digest/kubernetes-patterns/kp-29-elastic-scale/">Kubernetes Patterns 29: Elastic Scale</a>. Next: <a href="/book-digest/kubernetes-patterns/kp-31-afterword/">Kubernetes Patterns 31: Afterword</a>.</p>
+<div class="callout c-abstract"><div class="callout-title">Takeaways</div><div class="callout-body">
+<ul>
+<li>Kubernetes can <strong>build</strong> images as well as run them: one cluster for both cuts maintenance, uses its scheduler for build jobs, and lets the platform <strong>redeploy when a base image changes</strong>.</li>
+<li>Tools split into <strong>image builders</strong> (create the image, ideally rootless) and <strong>build orchestrators</strong> (trigger builders and update deployments).</li>
+<li>Builders come in three kinds: <strong>Dockerfile-based</strong> (Buildah, Podman, Kaniko, BuildKit), <strong>multilanguage</strong> (Cloud Native Buildpacks, S2I) and <strong>specialised</strong> (Jib, ko, apko).</li>
+<li>A minimal <strong>build Pod</strong> shows the steps: fetch source, build, push, patch the Deployment. Real use needs Tekton or similar.</li>
+<li><strong>OpenShift Build</strong> links builds and deployments through ImageStreams and triggers; S2I plus a chained Docker build gives slim runtime images.</li>
+</ul>
+</div></div>
+<h2 id="problem">Problem</h2>
+<ul>
+<li>The classic flow builds images <strong>outside</strong> the cluster, pushes to a registry and references them in Deployments. Building <strong>inside</strong> has advantages:
+<ul>
+<li><strong>one cluster</strong> for everything (where policy allows) reduces maintenance, simplifies capacity planning and lowers resource overhead;</li>
+<li>CI (Jenkins and the like) is a <strong>scheduling problem</strong>: finding free compute for build jobs, which the Kubernetes scheduler is built for;</li>
+<li>with CD, build and run share infrastructure. When a vulnerability is found in a common <strong>base image</strong>, every dependent image must be rebuilt and redeployed
+<ul>
+<li>a cluster that knows both build and deployment can <strong>redeploy automatically</strong>.</li>
+</ul>
+</li>
+</ul>
+</li>
+</ul>
+<h2 id="solution">Solution</h2>
+<ul>
+<li>In 2023 there was a &quot;zoo&quot; of in-cluster build techniques, each with its own twist. The authors warn that some projects may not survive; check a project is alive before adopting it.</li>
+<li>Two high-level categories:
+<ul>
+<li><strong>container image builders</strong> create images, all able to run <strong>without privileged access</strong>, also usable as CLIs outside the cluster; they do not handle redeployment;</li>
+<li><strong>build orchestrators</strong> work at a higher level, trigger builders and do related tasks such as updating deployment descriptors (CI/CD systems are typical).</li>
+</ul>
+</li>
+</ul>
+<p><img src="/book-digest/kubernetes-patterns/img/kp-30-landscape.svg" alt="In-cluster build landscape" loading="lazy" /></p>
+<h3 id="container-image-builders">Container image builders</h3>
+<ul>
+<li>The key prerequisite is building <strong>without privileged access</strong> to the node.</li>
+</ul>
+<div class="callout c-tip"><div class="callout-title">Rootless builds</div><div class="callout-body">
+<p>Building in-cluster gives the build full control inside the cluster, so the bar for security is higher. Running builds <strong>without root</strong> (rootless builds) is one way to raise it.</p>
+</div></div>
+<ul>
+<li>Docker popularised containers with a client-server design:
+<ul>
+<li>a daemon takes REST instructions and needs <strong>root</strong>, mainly for networking and volumes</li>
+<li>An untrusted process escaping a container could take the host, and that applies to <strong>builds</strong> too, since <code>docker build</code> runs arbitrary commands in a container</li>
+<li>Most in-cluster techniques build unprivileged, shrinking the attack surface.</li>
+</ul>
+</li>
+</ul>
+<h4 id="dockerfile-based-builders">Dockerfile-based builders</h4>
+<ul>
+<li>All are Dockerfile-compatible, running without a daemon or talking remotely to an unprivileged build process:
+<ul>
+<li><strong>Buildah</strong> and <strong>Podman</strong>: build OCI images without a Docker daemon, locally in the container, then push. Buildah focuses on building; Podman can build by wrapping Buildah's API;</li>
+<li><strong>Kaniko</strong>:
+<ul>
+<li>a backbone of Google Cloud Build, designed to run as a build container in Kubernetes</li>
+<li>It runs as <strong>UID 0 inside</strong> the container though the Pod is unprivileged, which rules it out where root in containers is forbidden (such as OpenShift)</li>
+</ul>
+</li>
+<li><strong>BuildKit</strong>:
+<ul>
+<li>Docker's build engine as its own project, with a daemon that can run in the build container or in the cluster for distributed rootless builds</li>
+<li>Its <strong>Low-Level Build (LLB)</strong> format supports complex build graphs, features beyond Dockerfile, and other frontends.</li>
+</ul>
+</li>
+</ul>
+</li>
+</ul>
+<div class="callout c-warning"><div class="callout-title">Since the book: Kaniko archived</div><div class="callout-body">
+<p><code>GoogleContainerTools/kaniko</code> was <strong>archived on 3 June 2025</strong> and is read-only (checked 2026-12-31); a Chainguard-maintained fork exists at <code>chainguard-forks/kaniko</code>. For new pipelines, prefer Buildah or BuildKit (rootless), or a maintained fork, after checking it is active.</p>
+</div></div>
+<h4 id="multilanguage-builders">Multilanguage builders</h4>
+<ul>
+<li>For developers who want their app packaged without caring how: they <strong>detect</strong> the project type (Spring Boot, Python) and apply an opinionated flow.</li>
+<li><strong>Buildpacks</strong>:
+<ul>
+<li>introduced by <strong>Heroku in 2012</strong>; Cloud Foundry forked the idea, giving the <code>cf push</code> idiom many saw as the PaaS gold standard</li>
+<li>In <strong>2018</strong> the forks united under the CNCF as <strong>Cloud Native Buildpacks (CNB)</strong>, which define a lifecycle from source to image</li>
+<li>Roughly three phases (the full lifecycle has more):</li>
+</ul>
+<ol>
+<li><strong>detect</strong>: each configured buildpack decides if it fits; a Java buildpack &quot;raises its hand&quot; on a Maven <code>pom.xml</code>.</li>
+<li><strong>build</strong>: surviving buildpacks contribute to the artifact; a Node.js buildpack runs <code>npm install</code>.</li>
+<li><strong>export</strong>: produce the OCI image and push it.</li>
+</ol>
+</li>
+</ul>
+<p><img src="/book-digest/kubernetes-patterns/img/kp-30-cnb.svg" alt="CNB lifecycle" loading="lazy" /></p>
+<ul>
+<li>Two personas: <strong>developers</strong> deploying code, and <strong>buildpack authors</strong> who write buildpacks and group them into <strong>builders</strong>. Ways to run CNB:
+<ul>
+<li><strong>pack</strong>: a local CLI; needs an OCI runtime (Docker or Podman) to run builder images;</li>
+<li><strong>CI steps</strong>: Tekton tasks or GitHub Actions calling the lifecycle from a builder image;</li>
+<li><strong>kpack</strong>:
+<ul>
+<li>an operator with CNB concepts (Builder, Buildpack) as CRDs. In 2023 it was &quot;about to be absorbed&quot; into CNB</li>
+<li>its repository now lives under <code>buildpacks-community/kpack</code> (checked 2026-12-31).</li>
+</ul>
+</li>
+</ul>
+</li>
+<li>Knative Functions use CNB internally. OpenShift's <strong>Source-to-Image (S2I)</strong> is another opinionated builder-image approach, covered below.</li>
+</ul>
+<div class="callout c-note"><div class="callout-title">For your Spring Boot services</div><div class="callout-body">
+<p>Spring Boot's <code>spring-boot:build-image</code> (Maven) and <code>bootBuildImage</code> (Gradle) goals build images with Cloud Native Buildpacks out of the box, so CNB may already be in your toolchain.</p>
+</div></div>
+<h4 id="specialised-builders">Specialised builders</h4>
+<ul>
+<li>Narrow scope with strong opinions, giving optimised builds. All are rootless and run no arbitrary <code>RUN</code> commands: they assemble layers from artifacts and push straight to a registry.
+<ul>
+<li><strong>Jib</strong>: a pure Java library and Maven/Gradle plugin; separate layers for app classes, dependencies and resources speed up rebuilds;</li>
+<li><strong>ko</strong>: builds Go images, including from remote Git, and updates Pod specs to point to the pushed image;</li>
+<li><strong>apko</strong>: builds from Alpine <strong>APK packages</strong> instead of Dockerfile scripts, so building blocks are easy to reuse across similar images.</li>
+</ul>
+</li>
+<li>Knowing their domain lets them make strong assumptions and optimise build time and image size.</li>
+</ul>
+<h3 id="build-orchestrators">Build orchestrators</h3>
+<ul>
+<li>CI/CD platforms such as <strong>Tekton</strong>, <strong>Argo CD</strong> and <strong>Flux</strong> cover building, testing, releasing, deploying, scanning and more (other books cover them in depth).</li>
+<li>More specialised orchestrators:
+<ul>
+<li><strong>OpenShift builds</strong>: one of the oldest and most mature in-cluster methods (below);</li>
+<li><strong>kbld</strong> (part of <strong>Carvel</strong>): builds with any builder and rewrites <code>image</code> fields in YAML to the new image's coordinates, much like ko;</li>
+<li><strong>Kubernetes Jobs</strong> (chapter 7): wrap a build Pod that fetches source and runs an in-cluster builder.</li>
+</ul>
+</li>
+</ul>
+<div class="callout c-note"><div class="callout-title">What happened to Knative Build</div><div class="callout-body">
+<p>The first edition covered Knative Build. Knative was too small an umbrella, so Build was split out and became <strong>Tekton</strong>, a full CI solution built on CRDs (chapter 28) with a much larger scope. The authors take it as a lesson in how open source projects can transform unexpectedly.</p>
+</div></div>
+<h3 id="build-pod">Build Pod</h3>
+<ul>
+<li>A minimal Pod running a full build and deploy cycle. The tasks every orchestrator performs:
+<ol>
+<li>Check out source from a remote Git repository.</li>
+<li>For compiled languages, build locally in the container.</li>
+<li>Build the image with a builder.</li>
+<li>Push it to a registry.</li>
+<li>Optionally update a Deployment's image, triggering a rollout (chapter 3).</li>
+</ol>
+</li>
+<li>Steps run in order via <strong>init containers</strong> (chapter 15); in real life a CI system like Tekton sequences them.</li>
+</ul>
+<p><img src="/book-digest/kubernetes-patterns/img/kp-30-buildpod.svg" alt="Build Pod" loading="lazy" /></p>
+<ul>
+<li>Example 30-1 (args reformatted):</li>
+</ul>
+<pre class="hl"><code><span class="c1"># build-pod.yaml</span>
+<span class="nt">apiVersion</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">v1</span>
+<span class="nt">kind</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">Pod</span>
+<span class="nt">metadata</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">build</span>
+<span class="nt">spec</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">initContainers</span><span class="p">:</span>
+<span class="w">    </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">git-sync</span>
+<span class="w">      </span><span class="nt">image</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">k8s.gcr.io/git-sync/git-sync</span>
+<span class="w">      </span><span class="nt">args</span><span class="p">:</span>
+<span class="w">        </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="s">"--one-time"</span>
+<span class="w">        </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="s">"--depth"</span>
+<span class="w">        </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="s">"1"</span>
+<span class="w">        </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="s">"--root"</span>
+<span class="w">        </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="s">"/workspace"</span>
+<span class="w">        </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="s">"--repo"</span>
+<span class="w">        </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="s">"https://github.com/k8spatterns/random-generator.git"</span>
+<span class="w">        </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="s">"--dest"</span>
+<span class="w">        </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="s">"main"</span>
+<span class="w">        </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="s">"--branch"</span>
+<span class="w">        </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="s">"main"</span>
+<span class="w">      </span><span class="nt">volumeMounts</span><span class="p">:</span>
+<span class="w">        </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">source</span>
+<span class="w">          </span><span class="nt">mountPath</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">/workspace</span>
+<span class="w">    </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">build</span>
+<span class="w">      </span><span class="nt">image</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">gcr.io/kaniko-project/executor</span>
+<span class="w">      </span><span class="nt">args</span><span class="p">:</span>
+<span class="w">        </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="s">"--context=dir:///workspace/main/"</span>
+<span class="w">        </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="s">"--destination=index.docker.io/k8spatterns/random-generator-kaniko"</span>
+<span class="w">        </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="s">"--image-name-with-digest-file=/workspace/image-name"</span>
+<span class="w">      </span><span class="nt">securityContext</span><span class="p">:</span>
+<span class="w">        </span><span class="nt">privileged</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">false</span>
+<span class="w">      </span><span class="nt">volumeMounts</span><span class="p">:</span>
+<span class="w">        </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">kaniko-secret</span>
+<span class="w">          </span><span class="nt">mountPath</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">/kaniko/.docker</span>
+<span class="w">        </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">source</span>
+<span class="w">          </span><span class="nt">mountPath</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">/workspace</span>
+<span class="w">  </span><span class="nt">containers</span><span class="p">:</span>
+<span class="w">    </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">image-update</span>
+<span class="w">      </span><span class="nt">image</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">k8spatterns/image-updater</span>
+<span class="w">      </span><span class="nt">args</span><span class="p">:</span>
+<span class="w">        </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="s">"random"</span>
+<span class="w">        </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="s">"/opt/image-name"</span>
+<span class="w">      </span><span class="nt">volumeMounts</span><span class="p">:</span>
+<span class="w">        </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">source</span>
+<span class="w">          </span><span class="nt">mountPath</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">/opt</span>
+<span class="w">  </span><span class="nt">volumes</span><span class="p">:</span>
+<span class="w">    </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">kaniko-secret</span>
+<span class="w">      </span><span class="nt">secret</span><span class="p">:</span>
+<span class="w">        </span><span class="nt">secretName</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">registry-creds</span>
+<span class="w">        </span><span class="nt">items</span><span class="p">:</span>
+<span class="w">          </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">key</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">.dockerconfigjson</span>
+<span class="w">            </span><span class="nt">path</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">config.json</span>
+<span class="w">    </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">source</span>
+<span class="w">      </span><span class="nt">emptyDir</span><span class="p">:</span><span class="w"> </span><span class="p p-Indicator">{}</span>
+<span class="w">  </span><span class="nt">serviceAccountName</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">build-pod</span>
+<span class="w">  </span><span class="nt">restartPolicy</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">Never</span>
+</code></pre>
+<div class="callout c-warning"><div class="callout-title">Image and flag drift since 2023</div><div class="callout-body">
+<ul>
+<li><code>k8s.gcr.io</code> is frozen; Kubernetes images now come from <code>registry.k8s.io</code>.</li>
+<li>git-sync v4 deprecates <code>--branch</code> (use <code>--ref</code>) and <code>--dest</code> (use <code>--link</code>); <code>--dest</code> still works for backwards compatibility (git-sync v3-to-v4 guide).</li>
+<li>The Kaniko image is from the archived project (see above).</li>
+</ul>
+</div></div>
+<ul>
+<li>Three parts:
+<ol>
+<li><strong>Fetch source</strong>: an init container clones into the shared <code>emptyDir</code> volume <code>source</code>. Alternatives: upload local source (handy in development, avoiding trigger commits) or ship source inside an image through a registry.</li>
+<li><strong>Build</strong>: Kaniko, an init container so it starts only after the clone, builds from the Dockerfile <strong>unprivileged</strong> and pushes to the registry, writing the image name with digest to the shared volume. Push credentials come from a Secret (chapter 20), created with kubectl's dedicated command:</li>
+</ol>
+</li>
+</ul>
+<pre class="hl"><code><span class="gp">$ </span>kubectl<span class="w"> </span>create<span class="w"> </span>secret<span class="w"> </span>docker-registry<span class="w"> </span>registry-creds<span class="w"> </span><span class="se">\</span>
+<span class="w">    </span>--docker-username<span class="o">=</span>k8spatterns<span class="w"> </span><span class="se">\</span>
+<span class="w">    </span>--docker-password<span class="o">=</span>*********<span class="w"> </span><span class="se">\</span>
+<span class="w">    </span>--docker-server<span class="o">=</span>https://index.docker.io/
+</code></pre>
+<ol start="3">
+<li><strong>Update</strong>: the main container (it could equally be a third init container with a no-op main container, since all run in sequence) holds only <code>kubectl</code> and patches the Deployment. Its ServiceAccount <code>build-pod</code> may write that Deployment (chapter 26); the patch triggers a rollout (chapter 3). Chapter 25 covers storing the registry Secret securely.</li>
+</ol>
+<ul>
+<li>Example 30-2, corrected:</li>
+</ul>
+<pre class="hl"><code><span class="c1"># image-updater.sh</span>
+<span class="nv">IMAGE</span><span class="o">=</span><span class="k">$(</span>cat<span class="w"> </span><span class="s2">"</span><span class="nv">$1</span><span class="s2">"</span><span class="k">)</span>
+<span class="nv">PATCH</span><span class="o">=</span><span class="k">$(</span>cat<span class="w"> </span><span class="s">&lt;&lt;EOT</span>
+<span class="s">[{</span>
+<span class="s">  "op": "replace",</span>
+<span class="s">  "path": "/spec/template/spec/containers/0/image",</span>
+<span class="s">  "value": "$IMAGE"</span>
+<span class="s">}]</span>
+<span class="s">EOT</span>
+<span class="k">)</span>
+kubectl<span class="w"> </span>patch<span class="w"> </span>deployment<span class="w"> </span><span class="s2">"</span><span class="nv">$2</span><span class="s2">"</span><span class="w"> </span><span class="se">\</span>
+<span class="w">  </span>--type<span class="o">=</span><span class="s2">"json"</span><span class="w"> </span><span class="se">\</span>
+<span class="w">  </span>--patch<span class="o">=</span><span class="s2">"</span><span class="nv">$PATCH</span><span class="s2">"</span>
+</code></pre>
+<div class="callout c-warning"><div class="callout-title">Shell slip in example 30-2</div><div class="callout-body">
+<p>The book writes <code>PATCH=&lt;&lt;EOT ... EOT</code>, which does not assign the here-document to <code>PATCH</code> (the shell sets <code>PATCH</code> to an empty string and discards the input), and passes <code>$PATCH</code> unquoted. Wrapping it in <code>$(cat &lt;&lt;EOT ... EOT)</code> and quoting <code>&quot;$PATCH&quot;</code> makes the patch reach <code>kubectl</code>.</p>
+</div></div>
+<ul>
+<li>The build Pod is illustrative only; use Tekton or a platform like OpenShift Build for real work.</li>
+</ul>
+<h3 id="openshift-build">OpenShift Build</h3>
+<ul>
+<li><strong>Red Hat OpenShift</strong>
+<ul>
+<li>is an enterprise Kubernetes distribution adding an integrated registry, single sign-on, a new UI and <strong>native image building</strong></li>
+<li><strong>OKD</strong> is the upstream community edition with all OpenShift features.</li>
+</ul>
+</li>
+<li>OpenShift Build was the first cluster-integrated way to build images. Strategies:</li>
+</ul>
+<table>
+<thead>
+<tr>
+<th>Strategy</th>
+<th>What it does</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Source-to-Image (S2I)</td>
+<td>builds the artifact with a language-specific builder image, pushes to the integrated registry</td>
+</tr>
+<tr>
+<td>Docker</td>
+<td>Dockerfile plus context directory, as a Docker daemon would</td>
+</tr>
+<tr>
+<td>Pipeline</td>
+<td>maps builds onto an internally managed Tekton pipeline</td>
+</tr>
+<tr>
+<td>Custom</td>
+<td>you build and push the image yourself inside the build container</td>
+</tr>
+</tbody>
+</table>
+<ul>
+<li>Input sources:</li>
+</ul>
+<table>
+<thead>
+<tr>
+<th>Source</th>
+<th>Meaning</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Git</td>
+<td>remote repository URL</td>
+</tr>
+<tr>
+<td>Dockerfile</td>
+<td>stored inline in the build configuration</td>
+</tr>
+<tr>
+<td>Image</td>
+<td>files extracted from another image; enables <strong>chained builds</strong></td>
+</tr>
+<tr>
+<td>Secret</td>
+<td>confidential build input</td>
+</tr>
+<tr>
+<td>Binary</td>
+<td>all input supplied from outside when starting the build</td>
+</tr>
+</tbody>
+</table>
+<ul>
+<li>Git and Binary are mutually exclusive; others combine. Everything lives in a <strong>BuildConfig</strong>, applied directly or managed with <code>oc</code> (OpenShift's <code>kubectl</code>), which has build commands.</li>
+<li>Two OpenShift concepts:
+<ul>
+<li><strong>ImageStream</strong>:
+<ul>
+<li>references one or more images, like a repository</li>
+<li>each tagged image is an <strong>ImageStreamTag</strong>. The abstraction lets OpenShift <strong>emit events</strong> when a tag's image changes (from a build or a push to the internal registry), so build and deployment controllers can react</li>
+</ul>
+</li>
+<li><strong>trigger</strong>: a listener; <code>imageChange</code> reacts to ImageStreamTag changes by rebuilding another image or redeploying Pods.</li>
+</ul>
+</li>
+</ul>
+<div class="callout c-note"><div class="callout-title">DeploymentConfig</div><div class="callout-body">
+<p>The book says OpenShift uses <strong>DeploymentConfig</strong> to tie ImageStreams to deployments, with annotations letting plain Deployments use them too. Red Hat <strong>deprecated DeploymentConfig objects in OpenShift 4.14</strong> (release notes), so new work should use Deployments with the image trigger annotations.</p>
+</div></div>
+<h4 id="source-to-image">Source-to-Image</h4>
+<ul>
+<li>An S2I builder image is a normal image with S2I scripts, like CNB with a simpler lifecycle. Two mandatory scripts:
+<ul>
+<li><strong><code>assemble</code></strong>: runs at build start; takes the input, compiles if needed, copies artifacts into place;</li>
+<li><strong><code>run</code></strong>: the image's entry point at deployment, serving the app from the artifacts.</li>
+</ul>
+</li>
+<li>Optional scripts give a usage message, save artifacts for <strong>incremental builds</strong>, or add sanity checks.</li>
+<li>A build combines a builder image and a source input, started by a trigger or manually
+<ul>
+<li>When <code>assemble</code> finishes, the container is <strong>committed</strong> to an image (with <code>run</code> as the entry point) and pushed to the ImageStreamTag.</li>
+</ul>
+</li>
+<li>Example 30-3, a Java S2I build; start it with <code>oc start-build</code> or automatically:</li>
+</ul>
+<pre class="hl"><code><span class="c1"># buildconfig-s2i.yaml</span>
+<span class="nt">apiVersion</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">build.openshift.io/v1</span>
+<span class="nt">kind</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">BuildConfig</span>
+<span class="nt">metadata</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">random-generator-build</span>
+<span class="nt">spec</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">source</span><span class="p">:</span>
+<span class="w">    </span><span class="nt">git</span><span class="p">:</span>
+<span class="w">      </span><span class="nt">uri</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">https://github.com/k8spatterns/random-generator</span>
+<span class="w">  </span><span class="nt">strategy</span><span class="p">:</span>
+<span class="w">    </span><span class="nt">sourceStrategy</span><span class="p">:</span>
+<span class="w">      </span><span class="nt">from</span><span class="p">:</span>
+<span class="w">        </span><span class="nt">kind</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">DockerImage</span>
+<span class="w">        </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">fabric8/s2i-java</span>
+<span class="w">  </span><span class="nt">output</span><span class="p">:</span>
+<span class="w">    </span><span class="nt">to</span><span class="p">:</span>
+<span class="w">      </span><span class="nt">kind</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">ImageStreamTag</span>
+<span class="w">      </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">random-generator-build:latest</span>
+<span class="w">  </span><span class="nt">triggers</span><span class="p">:</span>
+<span class="w">    </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">type</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">GitHub</span>
+<span class="w">      </span><span class="nt">github</span><span class="p">:</span>
+<span class="w">        </span><span class="nt">secretReference</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">my-secret</span>
+</code></pre>
+<ul>
+<li>The <code>GitHub</code> trigger rebuilds when the repository changes (via webhook). S2I is more secure than plain Docker builds because <strong>trusted builder images</strong> control the build. Drawbacks:
+<ul>
+<li><strong>slow</strong>
+<ul>
+<li>for dependency-heavy builds: without optimisation it refetches every dependency, with no Maven cache as in local builds</li>
+<li>Run a <strong>cluster-internal Maven repository</strong> as a cache and point the builder at it</li>
+</ul>
+</li>
+<li><strong>incremental builds</strong> reuse previous artifacts but copy a lot of data, typically gaining little over a local dependency proxy;</li>
+<li>the image contains the <strong>whole build environment</strong>: bigger, with more attack surface (CNB instead uses a separate runtime image). <strong>Chained builds</strong> fix this.</li>
+</ul>
+</li>
+</ul>
+<h4 id="docker-builds">Docker builds</h4>
+<ul>
+<li>OpenShift runs Docker builds in-cluster by <strong>mounting the Docker daemon's socket</strong> into the build container
+<ul>
+<li>Input is a Dockerfile and a context directory, optionally plus an Image source to copy files from, which with triggers enables chained builds.</li>
+</ul>
+</li>
+<li>A standard <strong>multistage Dockerfile</strong> also separates build and runtime; the example repository has one producing the same image as the chained build.</li>
+</ul>
+<h4 id="chained-builds">Chained builds</h4>
+<ul>
+<li>An S2I build creates the artifact (here a JAR); a second build, usually Docker, copies it out into a slim image.</li>
+</ul>
+<p><img src="/book-digest/kubernetes-patterns/img/kp-30-chained.svg" alt="Chained build" loading="lazy" /></p>
+<ul>
+<li>Example 30-4; its <code>ImageChange</code> trigger rebuilds whenever the S2I output changes, keeping both ImageStreams in sync:</li>
+</ul>
+<pre class="hl"><code><span class="c1"># buildconfig-runtime.yaml</span>
+<span class="nt">apiVersion</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">build.openshift.io/v1</span>
+<span class="nt">kind</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">BuildConfig</span>
+<span class="nt">metadata</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">runtime</span>
+<span class="nt">spec</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">source</span><span class="p">:</span>
+<span class="w">    </span><span class="nt">images</span><span class="p">:</span>
+<span class="w">      </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">from</span><span class="p">:</span>
+<span class="w">          </span><span class="nt">kind</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">ImageStreamTag</span>
+<span class="w">          </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">random-generator-build:latest</span>
+<span class="w">        </span><span class="nt">paths</span><span class="p">:</span>
+<span class="w">          </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">sourcePath</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">/deployments/.</span>
+<span class="w">            </span><span class="nt">destinationDir</span><span class="p">:</span><span class="w"> </span><span class="s">"."</span>
+<span class="w">    </span><span class="nt">dockerfile</span><span class="p">:</span><span class="w"> </span><span class="p p-Indicator">|-</span>
+<span class="w">      </span><span class="no">FROM openjdk:17</span>
+<span class="w">      </span><span class="no">COPY *.jar /</span>
+<span class="w">      </span><span class="no">CMD java -jar /*.jar</span>
+<span class="w">  </span><span class="nt">strategy</span><span class="p">:</span>
+<span class="w">    </span><span class="nt">type</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">Docker</span>
+<span class="w">  </span><span class="nt">output</span><span class="p">:</span>
+<span class="w">    </span><span class="nt">to</span><span class="p">:</span>
+<span class="w">      </span><span class="nt">kind</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">ImageStreamTag</span>
+<span class="w">      </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">random-generator:latest</span>
+<span class="w">  </span><span class="nt">triggers</span><span class="p">:</span>
+<span class="w">    </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">imageChange</span><span class="p">:</span>
+<span class="w">        </span><span class="nt">automatic</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">true</span>
+<span class="w">        </span><span class="nt">from</span><span class="p">:</span>
+<span class="w">          </span><span class="nt">kind</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">ImageStreamTag</span>
+<span class="w">          </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">random-generator-build:latest</span>
+<span class="w">      </span><span class="nt">type</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">ImageChange</span>
+</code></pre>
+<ul>
+<li>The resulting <code>random-generator</code> image feeds a deployment that redeploys on change. The <code>openjdk</code> image is deprecated on Docker Hub (as noted in <a href="/book-digest/kubernetes-patterns/kp-19-envvar-configuration/">Kubernetes Patterns 19: EnvVar Configuration</a>)
+<ul>
+<li>use a maintained JDK or JRE image such as Eclipse Temurin.</li>
+</ul>
+</li>
+</ul>
+<h2 id="discussion">Discussion</h2>
+<ul>
+<li>The build Pod shows the tasks every build system runs: fetch source, build the artifact, build the image, push it, update deployments. It has too many manual steps for production.</li>
+<li>OpenShift Build shows the main benefit of building where you run: ImageStream triggers chain builds and redeploy on new images, a step towards the &quot;holy grail&quot; of CD
+<ul>
+<li>S2I is proven but <strong>OpenShift-only</strong>.</li>
+</ul>
+</li>
+<li>The 2023 landscape is rich and overlapping; expect consolidation and new tools.</li>
+</ul>
+<h2 id="summary-points">Summary points</h2>
+<ul>
+<li>Build in-cluster for shared infrastructure and automatic rebuild-and-redeploy on base-image changes; keep builds rootless.</li>
+<li>Choose a builder by input: Dockerfile (Buildah, BuildKit), source with conventions (CNB, S2I), or language-specific (Jib, ko).</li>
+<li>Orchestrate with a CI/CD system (Tekton) rather than hand-written build Pods.</li>
+<li>Separate build and runtime images (chained or multistage builds, CNB run images).</li>
+</ul>
+<details class="callout c-note"><summary>Terms to carry forward</summary><div class="callout-body">
+<ul>
+<li><strong>Rootless build</strong>: building images without root privileges.</li>
+<li><strong>OCI image</strong>: the standard container image format.</li>
+<li><strong>Cloud Native Buildpacks / builder</strong>: source-to-image lifecycle / bundle of buildpacks.</li>
+<li><strong>LLB</strong>: BuildKit's low-level build graph format.</li>
+<li><strong>BuildConfig, ImageStream, ImageStreamTag, trigger</strong>: OpenShift build and image-event resources.</li>
+<li><strong>S2I assemble / run</strong>: build-time and run-time scripts of a builder image.</li>
+<li><strong>Chained build</strong>: a second build that copies artifacts from the first into a slim image.</li>
+</ul>
+</div></details>
+<h2 id="q-a">Q&amp;A</h2>
+<h2 id="source">Source</h2>
+<ul>
+<li>Bilgin Ibryam and Roland Huß, <em>Kubernetes Patterns</em>, 2nd edition (O'Reilly Media, 2023, ISBN 9781098131678), chapter 30: <a href="https://learning.oreilly.com/library/view/kubernetes-patterns-2nd/9781098131678/ch30.html" target="_blank" rel="noopener noreferrer">https://learning.oreilly.com/library/view/kubernetes-patterns-2nd/9781098131678/ch30.html</a></li>
+<li>Example code (CC BY 4.0): <a href="https://github.com/k8spatterns/examples" target="_blank" rel="noopener noreferrer">https://github.com/k8spatterns/examples</a> (Image Builder example)</li>
+<li>Kaniko repository (archived 2025-06-03): <a href="https://github.com/GoogleContainerTools/kaniko" target="_blank" rel="noopener noreferrer">https://github.com/GoogleContainerTools/kaniko</a></li>
+<li>Buildah: <a href="https://buildah.io/" target="_blank" rel="noopener noreferrer">https://buildah.io/</a></li>
+<li>BuildKit: <a href="https://github.com/moby/buildkit" target="_blank" rel="noopener noreferrer">https://github.com/moby/buildkit</a></li>
+<li>Cloud Native Buildpacks: <a href="https://buildpacks.io/" target="_blank" rel="noopener noreferrer">https://buildpacks.io/</a></li>
+<li>kpack: <a href="https://github.com/buildpacks-community/kpack" target="_blank" rel="noopener noreferrer">https://github.com/buildpacks-community/kpack</a></li>
+<li>Jib: <a href="https://github.com/GoogleContainerTools/jib" target="_blank" rel="noopener noreferrer">https://github.com/GoogleContainerTools/jib</a></li>
+<li>ko: <a href="https://github.com/ko-build/ko" target="_blank" rel="noopener noreferrer">https://github.com/ko-build/ko</a></li>
+<li>apko: <a href="https://github.com/chainguard-dev/apko" target="_blank" rel="noopener noreferrer">https://github.com/chainguard-dev/apko</a></li>
+<li>Carvel kbld: <a href="https://carvel.dev/kbld/" target="_blank" rel="noopener noreferrer">https://carvel.dev/kbld/</a></li>
+<li>Tekton: <a href="https://tekton.dev/" target="_blank" rel="noopener noreferrer">https://tekton.dev/</a></li>
+<li>git-sync v3 to v4 migration: <a href="https://github.com/kubernetes/git-sync/blob/master/v3-to-v4.md" target="_blank" rel="noopener noreferrer">https://github.com/kubernetes/git-sync/blob/master/v3-to-v4.md</a></li>
+<li>OpenShift Container Platform 4.14 release notes (DeploymentConfig deprecated): <a href="https://docs.redhat.com/en/documentation/openshift_container_platform/4.14/html-single/release_notes/index" target="_blank" rel="noopener noreferrer">https://docs.redhat.com/en/documentation/openshift_container_platform/4.14/html-single/release_notes/index</a></li>
+<li>Own-words summary, read in O'Reilly online; manifests and script follow the book's CC BY 4.0 examples; diagrams drawn here.</li>
+</ul>
+<h2 id="related">Related</h2>
+<ul>
+<li><a href="/book-digest/kubernetes-patterns/kp-03-declarative-deployment/">Kubernetes Patterns 3: Declarative Deployment</a></li>
+<li><a href="/book-digest/kubernetes-patterns/kp-07-batch-job/">Kubernetes Patterns 7: Batch Job</a></li>
+<li><a href="/book-digest/kubernetes-patterns/kp-15-init-container/">Kubernetes Patterns 15: Init Container</a></li>
+<li><a href="/book-digest/kubernetes-patterns/kp-21-immutable-configuration/">Kubernetes Patterns 21: Immutable Configuration</a></li>
+<li><a href="/book-digest/kubernetes-patterns/kp-25-secure-configuration/">Kubernetes Patterns 25: Secure Configuration</a></li>
+<li><a href="/book-digest/kubernetes-patterns/kp-26-access-control/">Kubernetes Patterns 26: Access Control</a></li>
+<li><a href="/book-digest/kubernetes-patterns/kp-28-operator/">Kubernetes Patterns 28: Operator</a></li>
+<li><a href="/book-digest/cloud-native-spring-in-action/cnsa-15-continuous-delivery-and-gitops/">Cloud Native Spring in Action 15: Continuous Delivery and GitOps</a></li>
+</ul>
+<nav class="pager"><a href="/book-digest/kubernetes-patterns/kp-29-elastic-scale/">&larr; Kubernetes Patterns 29: Elastic Scale</a><a href="/book-digest/kubernetes-patterns/">Contents</a><a href="/book-digest/kubernetes-patterns/kp-31-afterword/">Kubernetes Patterns 31: Afterword &rarr;</a></nav></main>
+<style>
+main img{cursor:zoom-in}
+#zb{position:fixed;inset:0;background:rgba(0,0,0,.92);z-index:9999;display:none;touch-action:none;overflow:hidden}
+#zb img{position:absolute;left:0;top:0;transform-origin:0 0;max-width:none;background:#fff;border-radius:6px;user-select:none;-webkit-user-drag:none;cursor:grab}
+#zx{position:fixed;top:10px;right:12px;z-index:10000;display:none;font:600 15px system-ui;color:#fff;background:rgba(255,255,255,.18);border:0;border-radius:20px;padding:8px 14px}
+</style>
+<div id="zb"></div><button id="zx" aria-label="Close">Close</button>
+<script>
+(function(){
+var zb=document.getElementById('zb'),zx=document.getElementById('zx'),im=null,s=1,x=0,y=0,mn=1,P={},d0=0,s0=1,last=0,moved=false;
+function ap(){im.style.transform='translate('+x+'px,'+y+'px) scale('+s+')';}
+function fit(){var W=zb.clientWidth,H=zb.clientHeight,w=im.naturalWidth||W,h=im.naturalHeight||H;mn=Math.min(W/w,H/h,1);im.style.width=w+'px';im.style.height=h+'px';s=mn;x=(W-w*s)/2;y=(H-h*s)/2;ap();}
+function clamp(){var W=zb.clientWidth,H=zb.clientHeight,w=im.naturalWidth*s,h=im.naturalHeight*s;x=w<=W?(W-w)/2:Math.min(0,Math.max(W-w,x));y=h<=H?(H-h)/2:Math.min(0,Math.max(H-h,y));}
+function zoomAt(cx,cy,ns){ns=Math.max(mn,Math.min(ns,mn*8));x=cx-(cx-x)*ns/s;y=cy-(cy-y)*ns/s;s=ns;clamp();ap();}
+function open(src,alt){im=new Image();im.alt=alt||'';im.draggable=false;zb.innerHTML='';zb.appendChild(im);zb.style.display='block';zx.style.display='block';document.body.style.overflow='hidden';im.onload=fit;im.src=src;if(im.complete&&im.naturalWidth)fit();}
+function close(){zb.style.display='none';zx.style.display='none';zb.innerHTML='';document.body.style.overflow='';P={};}
+document.addEventListener('click',function(e){var t=e.target;if(t.tagName==='IMG'&&t.closest('main')&&zb.style.display!=='block'){e.preventDefault();open(t.currentSrc||t.src,t.alt);}});
+zx.addEventListener('click',close);
+document.addEventListener('keydown',function(e){if(e.key==='Escape')close();});
+zb.addEventListener('wheel',function(e){e.preventDefault();zoomAt(e.clientX,e.clientY,s*(e.deltaY<0?1.15:1/1.15));},{passive:false});
+zb.addEventListener('pointerdown',function(e){zb.setPointerCapture(e.pointerId);P[e.pointerId]={x:e.clientX,y:e.clientY};moved=false;var k=Object.keys(P);if(k.length===2){var a=P[k[0]],b=P[k[1]];d0=Math.hypot(a.x-b.x,a.y-b.y);s0=s;}});
+zb.addEventListener('pointermove',function(e){if(!P[e.pointerId])return;var k=Object.keys(P),o=P[e.pointerId];if(k.length===1){x+=e.clientX-o.x;y+=e.clientY-o.y;if(Math.abs(e.clientX-o.x)+Math.abs(e.clientY-o.y)>2)moved=true;P[e.pointerId]={x:e.clientX,y:e.clientY};clamp();ap();}else if(k.length===2){P[e.pointerId]={x:e.clientX,y:e.clientY};var a=P[k[0]],b=P[k[1]];moved=true;zoomAt((a.x+b.x)/2,(a.y+b.y)/2,s0*Math.hypot(a.x-b.x,a.y-b.y)/d0);}});
+function up(e){if(!P[e.pointerId])return;var wasOne=Object.keys(P).length===1;delete P[e.pointerId];if(wasOne&&!moved){var n=Date.now();if(n-last<300){zoomAt(e.clientX,e.clientY,s>mn*1.5?mn:mn*3);last=0;}else last=n;}}
+zb.addEventListener('pointerup',up);zb.addEventListener('pointercancel',function(e){delete P[e.pointerId];});
+})();
+</script>
+<script>
+(function(){var d=document.documentElement,b=document.getElementById('th');if(!b)return;
+var mq=window.matchMedia?matchMedia('(prefers-color-scheme: dark)'):null;
+function cur(){return d.getAttribute('data-theme')||(mq&&mq.matches?'dark':'light');}
+function lab(){b.textContent=cur()==='dark'?'Light':'Dark';}
+b.addEventListener('click',function(){var n=cur()==='dark'?'light':'dark';d.setAttribute('data-theme',n);try{localStorage.setItem('theme',n);}catch(e){}lab();});
+if(mq&&mq.addEventListener)mq.addEventListener('change',lab);lab();})();
+</script>
+<script>
+(function(){
+var h=document.documentElement;
+if(!/(^|\s)k(\s|$)/.test(h.className))return;
+try{
+var main=document.querySelector('main');if(!main)return;
+var G=32,W=0,PH=0,pg=0,np=1,fs=1.25,KEY='kpg:'+location.pathname,tm=null;
+function ls(k,v){try{if(v===undefined)return localStorage.getItem(k);localStorage.setItem(k,v);}catch(e){}return null;}
+var s0=parseFloat(ls('kfs'));if(s0>0.8&&s0<2.6)fs=s0;
+var kpn=main.querySelector('#kpn'),dP=kpn?kpn.getAttribute('data-prev'):'',dN=kpn?kpn.getAttribute('data-next'):'',lP=kpn?kpn.getAttribute('data-pl'):'',lN=kpn?kpn.getAttribute('data-nl'):'';
+var kp=document.createElement('div');kp.id='kp';
+while(main.firstChild)kp.appendChild(main.firstChild);
+main.appendChild(kp);
+var f=document.createElement('div');f.id='kf';
+// One bar at the top, so the whole screen below it is for reading: the site's own links (Index, Contents) first, then the page controls
+var nav='',tl=document.querySelectorAll('.top a.btn');
+for(var t=0;t<tl.length;t++){if(tl[t].id==='kt'||tl[t].getAttribute('aria-label'))continue;nav+='<a href="'+tl[t].getAttribute('href')+'">'+(tl[t].textContent||'').replace(/^\s*\u2630\s*/,'')+'</a>';}
+f.innerHTML=nav+'<button id="kfm" type="button">A&minus;</button><button id="kfp" type="button">A+</button><button id="kpv" type="button">&lsaquo; Back</button><span id="kn">1 / 1</span><button id="knx" type="button">Next &rsaquo;</button><a href="?kindle=0">Exit</a>';
+main.parentNode.insertBefore(f,main);
+h.className+=' kp';
+var kn=document.getElementById('kn'),bp=document.getElementById('kpv'),bn=document.getElementById('knx');
+function lay(keep){
+  var fr=np>1?pg/(np-1):0;
+  document.body.style.height=window.innerHeight+'px';
+  document.body.style.fontSize=fs+'em';
+  var cs=getComputedStyle(main);
+  W=Math.floor(main.clientWidth-parseFloat(cs.paddingLeft)-parseFloat(cs.paddingRight));
+  PH=Math.floor(main.clientHeight-parseFloat(cs.paddingTop)-parseFloat(cs.paddingBottom));
+  if(W<100||PH<100)return;
+  kp.style.width=W+'px';kp.style.height=PH+'px';
+  kp.style.webkitColumnWidth=W+'px';kp.style.columnWidth=W+'px';
+  kp.style.webkitColumnGap=G+'px';kp.style.columnGap=G+'px';
+  var im=kp.getElementsByTagName('img');
+  for(var i=0;i<im.length;i++)im[i].style.maxHeight=(PH-12)+'px';
+  var r0=kp.getBoundingClientRect().left,le=kp.lastElementChild,rt=le?le.getBoundingClientRect().right-r0:0;
+  var w=Math.max(kp.scrollWidth,rt);
+  np=Math.max(1,Math.ceil((w+G-4)/(W+G)));
+  pg=keep===false?pg:Math.round(fr*(np-1));
+  pg=Math.max(0,Math.min(np-1,pg));
+}
+function show(){
+  var tx='translateX('+(-pg*(W+G))+'px)';
+  kp.style.webkitTransform=tx;kp.style.transform=tx;
+  kn.textContent=(pg+1)+' / '+np;
+  bp.disabled=pg<=0&&!dP;bn.disabled=pg>=np-1&&!dN;
+  bp.innerHTML=(pg<=0&&dP)?'&lsaquo; Previous '+lP:'&lsaquo; Back';
+  bn.innerHTML=(pg>=np-1&&dN)?'Next '+lN+' &rsaquo;':'Next &rsaquo;';
+  main.scrollLeft=0;main.scrollTop=0;window.scrollTo(0,0);
+  ls(KEY,np>1?String(pg/(np-1)):'0');
+}
+function go(n){pg=Math.max(0,Math.min(np-1,n));show();}
+// At the last page Next goes on to the next chapter (or the next book); at the first page Back goes to the end of the previous one
+function leave(href,toEnd){try{var u=document.createElement('a');u.href=href;ls('kpg:'+u.pathname,toEnd?'1':'0');}catch(e){}location.href=href;}
+function nextP(){if(pg<np-1)go(pg+1);else if(dN)leave(dN,false);}
+function prevP(){if(pg>0)go(pg-1);else if(dP)leave(dP,true);}
+function sched(){clearTimeout(tm);tm=setTimeout(function(){lay(true);show();},60);}
+function toId(id){
+  var el=id&&document.getElementById(id);if(!el)return false;
+  var d=el.getBoundingClientRect().left-kp.getBoundingClientRect().left;
+  go(Math.floor((d+2)/(W+G)));return true;
+}
+function closest(n,sel){
+  var m=Element.prototype.matches||Element.prototype.webkitMatchesSelector||Element.prototype.msMatchesSelector;
+  while(n&&n.nodeType===1){if(m.call(n,sel))return n;n=n.parentNode;}
+  return null;
+}
+lay(false);
+var hid=location.hash?decodeURIComponent(location.hash.slice(1)):'';
+if(!(hid&&toId(hid))){
+  var sv=parseFloat(ls(KEY));
+  if(sv>=0&&sv<=1)pg=Math.round(sv*(np-1));
+  show();
+}
+document.addEventListener('click',function(e){
+  var n=e.target,a=closest(n,'a[href^="#"]');
+  if(a&&closest(a,'#kp')){e.preventDefault();toId(decodeURIComponent(a.getAttribute('href').slice(1)));return;}
+  if(closest(n,'a,button,summary,input,#kf,#zb,#zx,.top')||n.tagName==='IMG')return;
+  if(e.clientX/window.innerWidth<0.3)prevP();else nextP();
+});
+bp.addEventListener('click',prevP);
+bn.addEventListener('click',nextP);
+document.getElementById('kfm').addEventListener('click',function(){fs=Math.max(0.9,Math.round((fs-0.1)*10)/10);ls('kfs',String(fs));lay(true);show();});
+document.getElementById('kfp').addEventListener('click',function(){fs=Math.min(2.4,Math.round((fs+0.1)*10)/10);ls('kfs',String(fs));lay(true);show();});
+document.addEventListener('keydown',function(e){
+  var k=e.key;
+  if(k==='ArrowRight'||k==='PageDown'||k===' ')nextP();
+  else if(k==='ArrowLeft'||k==='PageUp')prevP();
+});
+main.addEventListener('scroll',function(){main.scrollLeft=0;main.scrollTop=0;});
+window.addEventListener('resize',sched);window.addEventListener('orientationchange',sched);window.addEventListener('load',sched);
+document.addEventListener('toggle',sched,true);
+kp.addEventListener('load',function(e){if(e.target&&e.target.tagName==='IMG')sched();},true);
+}catch(err){h.className=h.className.replace(/(^|\s)kp(\s|$)/,' ');}
+})();
+</script></body></html>

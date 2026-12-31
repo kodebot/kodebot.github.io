@@ -1,0 +1,390 @@
+<!doctype html>
+<html lang="en-GB"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex,nofollow,noarchive,nosnippet">
+<meta name="referrer" content="no-referrer">
+<title>Kubernetes Patterns 21: Immutable Configuration</title>
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/book-digest/style.css">
+<script>
+(function(){var d=document.documentElement,q=location.search,m=null;
+try{var th=localStorage.getItem('theme');if(th=='dark'||th=='light')d.setAttribute('data-theme',th);}catch(e){}
+try{if(/[?&]kindle=1/.test(q)){localStorage.setItem('kmode','1');document.cookie='kmode=1;path=/book-digest;max-age=31536000';}
+else if(/[?&]kindle=0/.test(q)){localStorage.setItem('kmode','0');document.cookie='kmode=0;path=/book-digest;max-age=31536000';}}catch(e){}
+try{m=localStorage.getItem('kmode');}catch(e){}
+if(m===null){var c=document.cookie.match(/(?:^|; )kmode=(\d)/);if(c)m=c[1];}
+if(/[?&]kindle=1/.test(q))m='1';else if(/[?&]kindle=0/.test(q))m='0';
+if(m==='1'||(m!=='0'&&/Kindle|Silk|KF[A-Z]{2,}|Kobo/i.test(navigator.userAgent))){d.className+=' k';d.setAttribute('data-theme','light');}})();
+</script></head><body>
+<div class="top"><a class="btn" href="/book-digest/">&#9776; Index</a><a class="btn" href="/book-digest/kubernetes-patterns/">Contents</a><span class="ttl">Kubernetes Patterns</span><span class="sp"></span><a class="btn" href="/book-digest/kubernetes-patterns/kp-20-configuration-resource/" aria-label="Previous">&lsaquo; Prev</a><a class="btn" href="/book-digest/kubernetes-patterns/kp-22-configuration-template/" aria-label="Next">Next &rsaquo;</a><button class="btn" id="th" type="button" title="Switch between light and dark theme">Dark</button><a class="btn" id="kt" href="?kindle=1" title="Page-turning view for e-readers">Kindle</a></div>
+<main>
+<div id="kpn" hidden data-prev="/book-digest/kubernetes-patterns/kp-20-configuration-resource/" data-pl="chapter" data-next="/book-digest/kubernetes-patterns/kp-22-configuration-template/" data-nl="chapter"></div><h1 id="kubernetes-patterns-21-immutable-configuration">Kubernetes Patterns 21: Immutable Configuration</h1>
+<p>Source: Bilgin Ibryam and Roland Huß, <em>Kubernetes Patterns</em>, 2nd edition (O'Reilly, 2023), chapter 21 (Part IV, Configuration Patterns). Previous: <a href="/book-digest/kubernetes-patterns/kp-20-configuration-resource/">Kubernetes Patterns 20: Configuration Resource</a>. Next: <a href="/book-digest/kubernetes-patterns/kp-22-configuration-template/">Kubernetes Patterns 22: Configuration Template</a>.</p>
+<div class="callout c-abstract"><div class="callout-title">Takeaways</div><div class="callout-body">
+<ul>
+<li>Immutable configuration cannot change after the app starts, so its state is always well defined, versioned and under change control.</li>
+<li>First choice: <strong>immutable ConfigMaps and Secrets</strong> (chapter 20), if the configuration fits and stays maintainable.</li>
+<li>For large or complex configuration (nested YAML in YAML, hundreds of files, ML models beyond 1 MB), package it as a <strong>data image</strong> per environment.</li>
+<li>Docker links it with <code>--volumes-from</code>; in the book's Kubernetes, an <strong>init container</strong> copies it into a shared <code>emptyDir</code>.</li>
+<li>Since the book, Kubernetes <strong>image volumes</strong> (stable 1.36) mount an image directly, removing the copy step.</li>
+</ul>
+</div></div>
+<h2 id="problem">Problem</h2>
+<ul>
+<li>Env vars become hard to manage past a certain number (chapter 19).</li>
+<li>ConfigMaps help, and can be immutable since 1.21, but have a <strong>size limit</strong>, so large data such as precomputed machine-learning models does not fit even when immutable.</li>
+<li>Immutability here means the configuration <strong>cannot change after start</strong>, always giving a well-defined state; it can also go under version control and a change control process.</li>
+</ul>
+<h2 id="solution">Solution</h2>
+<ul>
+<li>Simplest and preferred: <strong>ConfigMaps or Secrets marked immutable</strong>, as long as the configuration fits and is reasonably easy to maintain.</li>
+<li>Where that breaks down:
+<ul>
+<li>large configurations, such as a WildFly server's (which may still fit, but is huge);</li>
+<li><strong>YAML or XML nested inside YAML</strong>, where editors help little and indentation is easy to get wrong (&quot;believe us!&quot;, the authors write);</li>
+<li>tens or hundreds of entries for many config files;</li>
+<li>data beyond the backend's <strong>1 MB</strong> limit, such as pretrained ML models.</li>
+</ul>
+</li>
+<li>The alternative:
+<ul>
+<li>put each environment's configuration into a <strong>passive data image</strong>, distributed like any container image and <strong>linked</strong> with the app at run time. Building the data image is trivial</li>
+<li>the linking is the hard part and depends on the platform.</li>
+</ul>
+</li>
+</ul>
+<h3 id="docker-volumes">Docker volumes</h3>
+<ul>
+<li>A Dockerfile <code>VOLUME</code> directive declares a directory that other containers can share; at startup its content is copied into the shared volume.</li>
+</ul>
+<p><img src="/book-digest/kubernetes-patterns/img/kp-21-docker.svg" alt="Docker volume linking" loading="lazy" /></p>
+<ul>
+<li>Example 21-1, <code>Dockerfile-config</code> for the development configuration:</li>
+</ul>
+<pre class="hl"><code><span class="c"># Dockerfile-config</span>
+<span class="k">FROM</span><span class="w"> </span><span class="s">scratch</span>
+<span class="k">ADD</span><span class="w"> </span>app-dev.properties<span class="w"> </span>/config/app.properties
+<span class="k">VOLUME</span><span class="w"> </span><span class="s">/config</span>
+</code></pre>
+<ul>
+<li>Examples 21-2 and 21-3, building it, creating the container and linking the app:</li>
+</ul>
+<pre class="hl"><code><span class="gp">$ </span>docker<span class="w"> </span>build<span class="w"> </span>-t<span class="w"> </span>k8spatterns/config-dev-image:1.0.1<span class="w"> </span>-f<span class="w"> </span>Dockerfile-config<span class="w"> </span>.
+<span class="gp">$ </span>docker<span class="w"> </span>create<span class="w"> </span>--name<span class="w"> </span>config-dev<span class="w"> </span>k8spatterns/config-dev-image:1.0.1<span class="w"> </span>.
+<span class="gp">$ </span>docker<span class="w"> </span>run<span class="w"> </span>--volumes-from<span class="w"> </span>config-dev<span class="w"> </span>k8spatterns/welcome-servlet:1.0
+</code></pre>
+<ul>
+<li>The app expects its files in <code>/config</code>. Moving to production changes only the startup command, never the app image (Example 21-4):</li>
+</ul>
+<pre class="hl"><code><span class="gp">$ </span>docker<span class="w"> </span>build<span class="w"> </span>-t<span class="w"> </span>k8spatterns/config-prod-image:1.0.1<span class="w"> </span>-f<span class="w"> </span>Dockerfile-config<span class="w"> </span>.
+<span class="gp">$ </span>docker<span class="w"> </span>create<span class="w"> </span>--name<span class="w"> </span>config-prod<span class="w"> </span>k8spatterns/config-prod-image:1.0.1<span class="w"> </span>.
+<span class="gp">$ </span>docker<span class="w"> </span>run<span class="w"> </span>--volumes-from<span class="w"> </span>config-prod<span class="w"> </span>k8spatterns/welcome-servlet:1.0
+</code></pre>
+<h3 id="kubernetes-init-containers">Kubernetes init containers</h3>
+<ul>
+<li>Volume sharing inside a Pod suits this linking, but in 2023 Kubernetes had <strong>no container volumes</strong>: containers could share external volumes, not directories inside another container
+<ul>
+<li>The authors did not expect that soon.</li>
+</ul>
+</li>
+<li>Workaround: an <strong>init container</strong> (chapter 15) fills an empty shared volume at startup.</li>
+<li><code>scratch</code> is enough for Docker volumes, but the init container must copy files, so use a small base such as <strong>busybox</strong> for a plain <code>cp</code>. Example 21-5:</li>
+</ul>
+<pre class="hl"><code><span class="c"># Dockerfile (development configuration image)</span>
+<span class="k">FROM</span><span class="w"> </span><span class="s">busybox</span>
+<span class="k">ADD</span><span class="w"> </span>dev.properties<span class="w"> </span>/config-src/demo.properties
+<span class="k">ENTRYPOINT</span><span class="w"> </span><span class="p">[</span><span class="w"> </span><span class="s2">"sh"</span><span class="p">,</span><span class="w"> </span><span class="s2">"-c"</span><span class="p">,</span><span class="w"> </span><span class="s2">"cp /config-src/* $1"</span><span class="p">,</span><span class="w"> </span><span class="s2">"--"</span><span class="w"> </span><span class="p">]</span>
+</code></pre>
+<ul>
+<li>The shell resolves the wildcard; the destination directory is the container's argument.</li>
+<li>Example 21-6, the Deployment's Pod template spec (fragment):</li>
+</ul>
+<pre class="hl"><code><span class="c1"># deployment-init-config.yaml (fragment of .spec.template.spec)</span>
+<span class="nt">initContainers</span><span class="p">:</span>
+<span class="w">  </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">image</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">k8spatterns/config-dev:1</span>
+<span class="w">    </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">init</span>
+<span class="w">    </span><span class="nt">args</span><span class="p">:</span>
+<span class="w">      </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="s">"/config"</span>
+<span class="w">    </span><span class="nt">volumeMounts</span><span class="p">:</span>
+<span class="w">      </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">mountPath</span><span class="p">:</span><span class="w"> </span><span class="s">"/config"</span>
+<span class="w">        </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">config-directory</span>
+<span class="nt">containers</span><span class="p">:</span>
+<span class="w">  </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">image</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">k8spatterns/demo:1</span>
+<span class="w">    </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">demo</span>
+<span class="w">    </span><span class="nt">ports</span><span class="p">:</span>
+<span class="w">      </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">containerPort</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">8080</span>
+<span class="w">        </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">http</span>
+<span class="w">        </span><span class="nt">protocol</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">TCP</span>
+<span class="w">    </span><span class="nt">volumeMounts</span><span class="p">:</span>
+<span class="w">      </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">mountPath</span><span class="p">:</span><span class="w"> </span><span class="s">"/var/config"</span>
+<span class="w">        </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">config-directory</span>
+<span class="nt">volumes</span><span class="p">:</span>
+<span class="w">  </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">config-directory</span>
+<span class="w">    </span><span class="nt">emptyDir</span><span class="p">:</span><span class="w"> </span><span class="p p-Indicator">{}</span>
+</code></pre>
+<ul>
+<li>How it fits together:
+<ul>
+<li><code>config-directory</code> is an <code>emptyDir</code>, created empty on the node;</li>
+<li>the init container gets <code>/config</code> as its argument and copies its files there;</li>
+<li>the app container mounts the same volume at <code>/var/config</code>.</li>
+</ul>
+</li>
+</ul>
+<p><img src="/book-digest/kubernetes-patterns/img/kp-21-init.svg" alt="Init container copying configuration" loading="lazy" /></p>
+<ul>
+<li>To switch environments, swap the init container's image, by editing the YAML or with <code>kubectl</code>. Editing descriptors per environment is not ideal
+<ul>
+<li>on Red Hat OpenShift, <strong>OpenShift Templates</strong> can produce per-environment descriptors from one template.</li>
+</ul>
+</li>
+</ul>
+<h3 id="openshift-templates">OpenShift Templates</h3>
+<ul>
+<li>Parameterized resource descriptors. Example 21-7 (fragment; the book's <code>// ....</code> lines stand for omitted parts):</li>
+</ul>
+<pre class="hl"><code><span class="c1"># template.yaml (fragment)</span>
+<span class="nt">apiVersion</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">v1</span>
+<span class="nt">kind</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">Template</span>
+<span class="nt">metadata</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">demo</span>
+<span class="nt">parameters</span><span class="p">:</span>
+<span class="w">  </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">CONFIG_IMAGE</span>
+<span class="w">    </span><span class="nt">description</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">Name of configuration image</span>
+<span class="w">    </span><span class="nt">value</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">k8spatterns/config-dev:1</span>
+<span class="nt">objects</span><span class="p">:</span>
+<span class="w">  </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">apiVersion</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">apps/v1</span>
+<span class="w">    </span><span class="nt">kind</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">Deployment</span>
+<span class="w">    </span><span class="c1"># ...</span>
+<span class="w">    </span><span class="nt">spec</span><span class="p">:</span>
+<span class="w">      </span><span class="nt">template</span><span class="p">:</span>
+<span class="w">        </span><span class="c1"># ...</span>
+<span class="w">        </span><span class="nt">spec</span><span class="p">:</span>
+<span class="w">          </span><span class="nt">initContainers</span><span class="p">:</span>
+<span class="w">            </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">init</span>
+<span class="w">              </span><span class="nt">image</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">${CONFIG_IMAGE}</span>
+<span class="w">              </span><span class="nt">args</span><span class="p">:</span>
+<span class="w">                </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="s">"/config"</span>
+<span class="w">              </span><span class="nt">volumeMounts</span><span class="p">:</span>
+<span class="w">                </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">mountPath</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">/config</span>
+<span class="w">                  </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">config-directory</span>
+<span class="w">          </span><span class="nt">containers</span><span class="p">:</span>
+<span class="w">            </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">image</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">k8spatterns/demo:1</span>
+<span class="w">              </span><span class="c1"># ...</span>
+<span class="w">              </span><span class="nt">volumeMounts</span><span class="p">:</span>
+<span class="w">                </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">mountPath</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">/var/config</span>
+<span class="w">                  </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">config-directory</span>
+<span class="w">          </span><span class="nt">volumes</span><span class="p">:</span>
+<span class="w">            </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">config-directory</span>
+<span class="w">              </span><span class="nt">emptyDir</span><span class="p">:</span><span class="w"> </span><span class="p p-Indicator">{}</span>
+</code></pre>
+<ul>
+<li>Example 21-8, instantiating it for production:</li>
+</ul>
+<pre class="hl"><code><span class="gp">$ </span>oc<span class="w"> </span>new-app<span class="w"> </span>demo<span class="w"> </span>-p<span class="w"> </span><span class="nv">CONFIG_IMAGE</span><span class="o">=</span>k8spatterns/config-prod:1
+</code></pre>
+<div class="callout c-note"><div class="callout-title">Since the book: image volumes</div><div class="callout-body">
+<p>Kubernetes now supports a volume of type <strong><code>image</code></strong>: <code>volumes[*].image.reference</code> names an OCI image or artifact, which the kubelet pulls and mounts into containers. Per the Kubernetes task page it was first available in 1.31 and is <strong>stable since 1.36</strong>, enabled by default; the container runtime must support it. That is the &quot;mount container images directly as volumes&quot; the authors hoped for, and it removes the init container and the copy.</p>
+</div></div>
+<pre class="hl"><code><span class="c1"># pod-image-volume.yaml (illustrative, after the Kubernetes docs example)</span>
+<span class="nt">apiVersion</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">v1</span>
+<span class="nt">kind</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">Pod</span>
+<span class="nt">metadata</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">demo</span>
+<span class="nt">spec</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">containers</span><span class="p">:</span>
+<span class="w">    </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">demo</span>
+<span class="w">      </span><span class="nt">image</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">k8spatterns/demo:1</span>
+<span class="w">      </span><span class="nt">volumeMounts</span><span class="p">:</span>
+<span class="w">        </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">config</span>
+<span class="w">          </span><span class="nt">mountPath</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">/var/config</span>
+<span class="w">  </span><span class="nt">volumes</span><span class="p">:</span>
+<span class="w">    </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">config</span>
+<span class="w">      </span><span class="nt">image</span><span class="p">:</span>
+<span class="w">        </span><span class="nt">reference</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">k8spatterns/config-prod:1</span>
+<span class="w">        </span><span class="nt">pullPolicy</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">IfNotPresent</span>
+</code></pre>
+<p><img src="/book-digest/kubernetes-patterns/img/kp-21-image-volume.svg" alt="Image volume" loading="lazy" /></p>
+<h2 id="discussion">Discussion</h2>
+<ul>
+<li>Data containers are &quot;a bit involved&quot;; use them only when immutable ConfigMaps and Secrets do not fit.</li>
+<li>Advantages:
+<ul>
+<li>environment configuration is <strong>sealed in an image</strong> and versioned like any other image;</li>
+<li>it travels through a <strong>registry</strong> and can be examined without cluster access;</li>
+<li>it is <strong>immutable</strong>: changing it means a new image version;</li>
+<li>it holds <strong>arbitrarily large</strong> configuration.</li>
+</ul>
+</li>
+<li>Drawbacks:
+<ul>
+<li>more complexity: extra images to build and distribute;</li>
+<li><strong>no help with sensitive data</strong>;</li>
+<li>without image volumes, the copy from init container to a local volume must be acceptable overhead (the book notes only experimental CSI support for image mounts in 2023; image volumes have since changed that);</li>
+<li>in Kubernetes, extra init container processing and separate Deployment objects per environment.</li>
+</ul>
+</li>
+<li>Evaluate carefully whether such an involved approach is needed. For large files that differ only slightly per environment, see Configuration Template (chapter 22).</li>
+</ul>
+<h2 id="summary-points">Summary points</h2>
+<ul>
+<li>Default to immutable ConfigMaps and Secrets.</li>
+<li>For big or complex configuration, version it as an image per environment.</li>
+<li>On Kubernetes 1.36 or later, mount it as an image volume; on older clusters, copy it with an init container.</li>
+</ul>
+<details class="callout c-note"><summary>Terms to carry forward</summary><div class="callout-body">
+<ul>
+<li><strong>Immutable configuration</strong>: configuration fixed for the life of the running app, changed only by redeploying.</li>
+<li><strong>Data image</strong>: container image holding only data or configuration.</li>
+<li><strong>--volumes-from</strong>: Docker option to mount another container's volumes.</li>
+<li><strong>Image volume</strong>: Kubernetes volume populated from an OCI image or artifact.</li>
+<li><strong>OpenShift Template</strong>: parameterized set of resource descriptors.</li>
+</ul>
+</div></details>
+<h2 id="q-a">Q&amp;A</h2>
+<h2 id="source">Source</h2>
+<ul>
+<li>Bilgin Ibryam and Roland Huß, <em>Kubernetes Patterns</em>, 2nd edition (O'Reilly Media, 2023, ISBN 9781098131678), chapter 21: <a href="https://learning.oreilly.com/library/view/kubernetes-patterns-2nd/9781098131678/ch21.html" target="_blank" rel="noopener noreferrer">https://learning.oreilly.com/library/view/kubernetes-patterns-2nd/9781098131678/ch21.html</a></li>
+<li>Example code (CC BY 4.0): <a href="https://github.com/k8spatterns/examples" target="_blank" rel="noopener noreferrer">https://github.com/k8spatterns/examples</a> (Immutable Configuration example)</li>
+<li>Kubernetes documentation, Use an Image Volume With a Pod (first in 1.31, stable 1.36; read 2026-12-31): <a href="https://kubernetes.io/docs/tasks/configure-pod-container/image-volumes/" target="_blank" rel="noopener noreferrer">https://kubernetes.io/docs/tasks/configure-pod-container/image-volumes/</a></li>
+<li>Kubernetes documentation, ConfigMaps (immutable): <a href="https://kubernetes.io/docs/concepts/configuration/configmap/" target="_blank" rel="noopener noreferrer">https://kubernetes.io/docs/concepts/configuration/configmap/</a></li>
+<li>Red Hat OpenShift Container Platform documentation, Images (includes Using templates): <a href="https://docs.redhat.com/en/documentation/openshift_container_platform/4.18/html/images/index" target="_blank" rel="noopener noreferrer">https://docs.redhat.com/en/documentation/openshift_container_platform/4.18/html/images/index</a></li>
+<li>Own-words summary, read in O'Reilly online; manifests follow the book's CC BY 4.0 examples; diagrams drawn here.</li>
+</ul>
+<h2 id="related">Related</h2>
+<ul>
+<li><a href="/book-digest/kubernetes-patterns/kp-15-init-container/">Kubernetes Patterns 15: Init Container</a></li>
+<li><a href="/book-digest/kubernetes-patterns/kp-20-configuration-resource/">Kubernetes Patterns 20: Configuration Resource</a></li>
+<li><a href="/book-digest/kubernetes-patterns/kp-22-configuration-template/">Kubernetes Patterns 22: Configuration Template</a></li>
+<li><a href="/book-digest/kubernetes-patterns/kp-30-image-builder/">Kubernetes Patterns 30: Image Builder</a></li>
+</ul>
+<nav class="pager"><a href="/book-digest/kubernetes-patterns/kp-20-configuration-resource/">&larr; Kubernetes Patterns 20: Configuration Resource</a><a href="/book-digest/kubernetes-patterns/">Contents</a><a href="/book-digest/kubernetes-patterns/kp-22-configuration-template/">Kubernetes Patterns 22: Configuration Template &rarr;</a></nav></main>
+<style>
+main img{cursor:zoom-in}
+#zb{position:fixed;inset:0;background:rgba(0,0,0,.92);z-index:9999;display:none;touch-action:none;overflow:hidden}
+#zb img{position:absolute;left:0;top:0;transform-origin:0 0;max-width:none;background:#fff;border-radius:6px;user-select:none;-webkit-user-drag:none;cursor:grab}
+#zx{position:fixed;top:10px;right:12px;z-index:10000;display:none;font:600 15px system-ui;color:#fff;background:rgba(255,255,255,.18);border:0;border-radius:20px;padding:8px 14px}
+</style>
+<div id="zb"></div><button id="zx" aria-label="Close">Close</button>
+<script>
+(function(){
+var zb=document.getElementById('zb'),zx=document.getElementById('zx'),im=null,s=1,x=0,y=0,mn=1,P={},d0=0,s0=1,last=0,moved=false;
+function ap(){im.style.transform='translate('+x+'px,'+y+'px) scale('+s+')';}
+function fit(){var W=zb.clientWidth,H=zb.clientHeight,w=im.naturalWidth||W,h=im.naturalHeight||H;mn=Math.min(W/w,H/h,1);im.style.width=w+'px';im.style.height=h+'px';s=mn;x=(W-w*s)/2;y=(H-h*s)/2;ap();}
+function clamp(){var W=zb.clientWidth,H=zb.clientHeight,w=im.naturalWidth*s,h=im.naturalHeight*s;x=w<=W?(W-w)/2:Math.min(0,Math.max(W-w,x));y=h<=H?(H-h)/2:Math.min(0,Math.max(H-h,y));}
+function zoomAt(cx,cy,ns){ns=Math.max(mn,Math.min(ns,mn*8));x=cx-(cx-x)*ns/s;y=cy-(cy-y)*ns/s;s=ns;clamp();ap();}
+function open(src,alt){im=new Image();im.alt=alt||'';im.draggable=false;zb.innerHTML='';zb.appendChild(im);zb.style.display='block';zx.style.display='block';document.body.style.overflow='hidden';im.onload=fit;im.src=src;if(im.complete&&im.naturalWidth)fit();}
+function close(){zb.style.display='none';zx.style.display='none';zb.innerHTML='';document.body.style.overflow='';P={};}
+document.addEventListener('click',function(e){var t=e.target;if(t.tagName==='IMG'&&t.closest('main')&&zb.style.display!=='block'){e.preventDefault();open(t.currentSrc||t.src,t.alt);}});
+zx.addEventListener('click',close);
+document.addEventListener('keydown',function(e){if(e.key==='Escape')close();});
+zb.addEventListener('wheel',function(e){e.preventDefault();zoomAt(e.clientX,e.clientY,s*(e.deltaY<0?1.15:1/1.15));},{passive:false});
+zb.addEventListener('pointerdown',function(e){zb.setPointerCapture(e.pointerId);P[e.pointerId]={x:e.clientX,y:e.clientY};moved=false;var k=Object.keys(P);if(k.length===2){var a=P[k[0]],b=P[k[1]];d0=Math.hypot(a.x-b.x,a.y-b.y);s0=s;}});
+zb.addEventListener('pointermove',function(e){if(!P[e.pointerId])return;var k=Object.keys(P),o=P[e.pointerId];if(k.length===1){x+=e.clientX-o.x;y+=e.clientY-o.y;if(Math.abs(e.clientX-o.x)+Math.abs(e.clientY-o.y)>2)moved=true;P[e.pointerId]={x:e.clientX,y:e.clientY};clamp();ap();}else if(k.length===2){P[e.pointerId]={x:e.clientX,y:e.clientY};var a=P[k[0]],b=P[k[1]];moved=true;zoomAt((a.x+b.x)/2,(a.y+b.y)/2,s0*Math.hypot(a.x-b.x,a.y-b.y)/d0);}});
+function up(e){if(!P[e.pointerId])return;var wasOne=Object.keys(P).length===1;delete P[e.pointerId];if(wasOne&&!moved){var n=Date.now();if(n-last<300){zoomAt(e.clientX,e.clientY,s>mn*1.5?mn:mn*3);last=0;}else last=n;}}
+zb.addEventListener('pointerup',up);zb.addEventListener('pointercancel',function(e){delete P[e.pointerId];});
+})();
+</script>
+<script>
+(function(){var d=document.documentElement,b=document.getElementById('th');if(!b)return;
+var mq=window.matchMedia?matchMedia('(prefers-color-scheme: dark)'):null;
+function cur(){return d.getAttribute('data-theme')||(mq&&mq.matches?'dark':'light');}
+function lab(){b.textContent=cur()==='dark'?'Light':'Dark';}
+b.addEventListener('click',function(){var n=cur()==='dark'?'light':'dark';d.setAttribute('data-theme',n);try{localStorage.setItem('theme',n);}catch(e){}lab();});
+if(mq&&mq.addEventListener)mq.addEventListener('change',lab);lab();})();
+</script>
+<script>
+(function(){
+var h=document.documentElement;
+if(!/(^|\s)k(\s|$)/.test(h.className))return;
+try{
+var main=document.querySelector('main');if(!main)return;
+var G=32,W=0,PH=0,pg=0,np=1,fs=1.25,KEY='kpg:'+location.pathname,tm=null;
+function ls(k,v){try{if(v===undefined)return localStorage.getItem(k);localStorage.setItem(k,v);}catch(e){}return null;}
+var s0=parseFloat(ls('kfs'));if(s0>0.8&&s0<2.6)fs=s0;
+var kpn=main.querySelector('#kpn'),dP=kpn?kpn.getAttribute('data-prev'):'',dN=kpn?kpn.getAttribute('data-next'):'',lP=kpn?kpn.getAttribute('data-pl'):'',lN=kpn?kpn.getAttribute('data-nl'):'';
+var kp=document.createElement('div');kp.id='kp';
+while(main.firstChild)kp.appendChild(main.firstChild);
+main.appendChild(kp);
+var f=document.createElement('div');f.id='kf';
+// One bar at the top, so the whole screen below it is for reading: the site's own links (Index, Contents) first, then the page controls
+var nav='',tl=document.querySelectorAll('.top a.btn');
+for(var t=0;t<tl.length;t++){if(tl[t].id==='kt'||tl[t].getAttribute('aria-label'))continue;nav+='<a href="'+tl[t].getAttribute('href')+'">'+(tl[t].textContent||'').replace(/^\s*\u2630\s*/,'')+'</a>';}
+f.innerHTML=nav+'<button id="kfm" type="button">A&minus;</button><button id="kfp" type="button">A+</button><button id="kpv" type="button">&lsaquo; Back</button><span id="kn">1 / 1</span><button id="knx" type="button">Next &rsaquo;</button><a href="?kindle=0">Exit</a>';
+main.parentNode.insertBefore(f,main);
+h.className+=' kp';
+var kn=document.getElementById('kn'),bp=document.getElementById('kpv'),bn=document.getElementById('knx');
+function lay(keep){
+  var fr=np>1?pg/(np-1):0;
+  document.body.style.height=window.innerHeight+'px';
+  document.body.style.fontSize=fs+'em';
+  var cs=getComputedStyle(main);
+  W=Math.floor(main.clientWidth-parseFloat(cs.paddingLeft)-parseFloat(cs.paddingRight));
+  PH=Math.floor(main.clientHeight-parseFloat(cs.paddingTop)-parseFloat(cs.paddingBottom));
+  if(W<100||PH<100)return;
+  kp.style.width=W+'px';kp.style.height=PH+'px';
+  kp.style.webkitColumnWidth=W+'px';kp.style.columnWidth=W+'px';
+  kp.style.webkitColumnGap=G+'px';kp.style.columnGap=G+'px';
+  var im=kp.getElementsByTagName('img');
+  for(var i=0;i<im.length;i++)im[i].style.maxHeight=(PH-12)+'px';
+  var r0=kp.getBoundingClientRect().left,le=kp.lastElementChild,rt=le?le.getBoundingClientRect().right-r0:0;
+  var w=Math.max(kp.scrollWidth,rt);
+  np=Math.max(1,Math.ceil((w+G-4)/(W+G)));
+  pg=keep===false?pg:Math.round(fr*(np-1));
+  pg=Math.max(0,Math.min(np-1,pg));
+}
+function show(){
+  var tx='translateX('+(-pg*(W+G))+'px)';
+  kp.style.webkitTransform=tx;kp.style.transform=tx;
+  kn.textContent=(pg+1)+' / '+np;
+  bp.disabled=pg<=0&&!dP;bn.disabled=pg>=np-1&&!dN;
+  bp.innerHTML=(pg<=0&&dP)?'&lsaquo; Previous '+lP:'&lsaquo; Back';
+  bn.innerHTML=(pg>=np-1&&dN)?'Next '+lN+' &rsaquo;':'Next &rsaquo;';
+  main.scrollLeft=0;main.scrollTop=0;window.scrollTo(0,0);
+  ls(KEY,np>1?String(pg/(np-1)):'0');
+}
+function go(n){pg=Math.max(0,Math.min(np-1,n));show();}
+// At the last page Next goes on to the next chapter (or the next book); at the first page Back goes to the end of the previous one
+function leave(href,toEnd){try{var u=document.createElement('a');u.href=href;ls('kpg:'+u.pathname,toEnd?'1':'0');}catch(e){}location.href=href;}
+function nextP(){if(pg<np-1)go(pg+1);else if(dN)leave(dN,false);}
+function prevP(){if(pg>0)go(pg-1);else if(dP)leave(dP,true);}
+function sched(){clearTimeout(tm);tm=setTimeout(function(){lay(true);show();},60);}
+function toId(id){
+  var el=id&&document.getElementById(id);if(!el)return false;
+  var d=el.getBoundingClientRect().left-kp.getBoundingClientRect().left;
+  go(Math.floor((d+2)/(W+G)));return true;
+}
+function closest(n,sel){
+  var m=Element.prototype.matches||Element.prototype.webkitMatchesSelector||Element.prototype.msMatchesSelector;
+  while(n&&n.nodeType===1){if(m.call(n,sel))return n;n=n.parentNode;}
+  return null;
+}
+lay(false);
+var hid=location.hash?decodeURIComponent(location.hash.slice(1)):'';
+if(!(hid&&toId(hid))){
+  var sv=parseFloat(ls(KEY));
+  if(sv>=0&&sv<=1)pg=Math.round(sv*(np-1));
+  show();
+}
+document.addEventListener('click',function(e){
+  var n=e.target,a=closest(n,'a[href^="#"]');
+  if(a&&closest(a,'#kp')){e.preventDefault();toId(decodeURIComponent(a.getAttribute('href').slice(1)));return;}
+  if(closest(n,'a,button,summary,input,#kf,#zb,#zx,.top')||n.tagName==='IMG')return;
+  if(e.clientX/window.innerWidth<0.3)prevP();else nextP();
+});
+bp.addEventListener('click',prevP);
+bn.addEventListener('click',nextP);
+document.getElementById('kfm').addEventListener('click',function(){fs=Math.max(0.9,Math.round((fs-0.1)*10)/10);ls('kfs',String(fs));lay(true);show();});
+document.getElementById('kfp').addEventListener('click',function(){fs=Math.min(2.4,Math.round((fs+0.1)*10)/10);ls('kfs',String(fs));lay(true);show();});
+document.addEventListener('keydown',function(e){
+  var k=e.key;
+  if(k==='ArrowRight'||k==='PageDown'||k===' ')nextP();
+  else if(k==='ArrowLeft'||k==='PageUp')prevP();
+});
+main.addEventListener('scroll',function(){main.scrollLeft=0;main.scrollTop=0;});
+window.addEventListener('resize',sched);window.addEventListener('orientationchange',sched);window.addEventListener('load',sched);
+document.addEventListener('toggle',sched,true);
+kp.addEventListener('load',function(e){if(e.target&&e.target.tagName==='IMG')sched();},true);
+}catch(err){h.className=h.className.replace(/(^|\s)kp(\s|$)/,' ');}
+})();
+</script></body></html>

@@ -1,0 +1,30 @@
+import os
+os.environ.setdefault("STYLE", "excalidraw")
+from dlib import *
+
+s = Svg(1000, 420)
+T(s, 500, 26, "One ConfigMap, two ways in (examples 20-1, 20-4, 20-5)", 12, bold=True)
+s.box(20, 120, 260, 170, ["ConfigMap", "random-generator-config", "PATTERN, EXTRA_OPTIONS,", "SEED,", "application.properties"], "core")
+s.box(380, 60, 280, 130, ["env / envFrom", "valid names only", "CONFIG_PATTERN, ...", "fixed at start"], "info")
+s.box(380, 230, 280, 130, ["volume /config", "one file per key", "updated after a delay", "(not with subPath)"], "good")
+s.box(760, 60, 220, 130, ["process env"], "plain")
+s.box(760, 230, 220, 130, ["app watches files", "for hot reload"], "plain")
+s.line(280, 170, 380, 125)
+s.line(280, 240, 380, 295)
+s.line(660, 125, 760, 125)
+s.line(660, 295, 760, 295)
+s.save("kp-20-two-ways.svg")
+
+s = Svg(1000, 380)
+T(s, 500, 26, "What protects a Secret, and what does not", 12, bold=True)
+s.box(20, 70, 300, 200, ["Base64 encoding", "", "not encryption;", "same as plain text;", "allows binary data"], "bad")
+s.box(350, 70, 300, 200, ["platform measures", "", "sent only to nodes", "that need it; tmpfs", "on node; optional", "encryption in etcd"], "good")
+s.box(680, 70, 300, 200, ["remaining gaps", "", "root on the node; anyone", "who can create Pods in", "the namespace can mount", "or read its Secrets"], "warn")
+T(s, 500, 320, "hence RBAC (chapter 26) and stronger options (chapter 25)", 10)
+s.save("kp-20-secret-security.svg")
+
+s = Svg(1000, 300)
+T(s, 500, 26, "Mutable vs immutable ConfigMaps and Secrets (since 1.21)", 12, bold=True)
+s.box(40, 70, 420, 160, ["mutable (default)", "edit in place; mounted files", "change live; edits untracked,", "risk of configuration drift"], "warn")
+s.box(540, 70, 420, 160, ["immutable: true", "no updates; delete and", "recreate, then restart Pods;", "fewer watches on the API server"], "good")
+s.save("kp-20-immutable.svg")

@@ -1,0 +1,464 @@
+<!doctype html>
+<html lang="en-GB"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex,nofollow,noarchive,nosnippet">
+<meta name="referrer" content="no-referrer">
+<title>Kubernetes Patterns 27: Controller</title>
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/book-digest/style.css">
+<script>
+(function(){var d=document.documentElement,q=location.search,m=null;
+try{var th=localStorage.getItem('theme');if(th=='dark'||th=='light')d.setAttribute('data-theme',th);}catch(e){}
+try{if(/[?&]kindle=1/.test(q)){localStorage.setItem('kmode','1');document.cookie='kmode=1;path=/book-digest;max-age=31536000';}
+else if(/[?&]kindle=0/.test(q)){localStorage.setItem('kmode','0');document.cookie='kmode=0;path=/book-digest;max-age=31536000';}}catch(e){}
+try{m=localStorage.getItem('kmode');}catch(e){}
+if(m===null){var c=document.cookie.match(/(?:^|; )kmode=(\d)/);if(c)m=c[1];}
+if(/[?&]kindle=1/.test(q))m='1';else if(/[?&]kindle=0/.test(q))m='0';
+if(m==='1'||(m!=='0'&&/Kindle|Silk|KF[A-Z]{2,}|Kobo/i.test(navigator.userAgent))){d.className+=' k';d.setAttribute('data-theme','light');}})();
+</script></head><body>
+<div class="top"><a class="btn" href="/book-digest/">&#9776; Index</a><a class="btn" href="/book-digest/kubernetes-patterns/">Contents</a><span class="ttl">Kubernetes Patterns</span><span class="sp"></span><a class="btn" href="/book-digest/kubernetes-patterns/kp-26-access-control/" aria-label="Previous">&lsaquo; Prev</a><a class="btn" href="/book-digest/kubernetes-patterns/kp-28-operator/" aria-label="Next">Next &rsaquo;</a><button class="btn" id="th" type="button" title="Switch between light and dark theme">Dark</button><a class="btn" id="kt" href="?kindle=1" title="Page-turning view for e-readers">Kindle</a></div>
+<main>
+<div id="kpn" hidden data-prev="/book-digest/kubernetes-patterns/kp-26-access-control/" data-pl="chapter" data-next="/book-digest/kubernetes-patterns/kp-28-operator/" data-nl="chapter"></div><h1 id="kubernetes-patterns-27-controller">Kubernetes Patterns 27: Controller</h1>
+<p>Source: Bilgin Ibryam and Roland Huß, <em>Kubernetes Patterns</em>, 2nd edition (O'Reilly, 2023), chapter 27 (Part VI, Advanced Patterns). Previous: <a href="/book-digest/kubernetes-patterns/kp-26-access-control/">Kubernetes Patterns 26: Access Control</a>. Next: <a href="/book-digest/kubernetes-patterns/kp-28-operator/">Kubernetes Patterns 28: Operator</a>.</p>
+<div class="callout c-abstract"><div class="callout-title">Takeaways</div><div class="callout-body">
+<ul>
+<li>Kubernetes is a <strong>distributed state manager</strong>: you declare the target state, and controllers <strong>reconcile</strong> the actual state towards it.</li>
+<li>Each controller runs an endless <strong>observe, analyze, act</strong> loop driven by API events; built-in ones live in the controller manager, and custom ones plug in the same way.</li>
+<li>Simple <strong>controllers</strong> act on standard resources; <strong>operators</strong> (chapter 28) add CRDs and domain logic.</li>
+<li>Store controller input in <strong>labels</strong> (indexed, selectable), <strong>annotations</strong> (free-form) or <strong>ConfigMaps</strong>; CRDs are better when you may create them.</li>
+<li>The book's example is a shell script plus an API-proxy ambassador that restarts Pods when an annotated ConfigMap changes. Real controllers use a client library with list-watch, resync and leader election.</li>
+</ul>
+</div></div>
+<h2 id="problem">Problem</h2>
+<ul>
+<li>Kubernetes is general-purpose and does not cover every use case, but it has natural extension points. How do you extend it without changing or breaking it?</li>
+<li>Its API is <strong>declarative and resource-centric</strong>: you describe the target state, not the steps. To scale a Deployment you change <code>replicas</code>; you never say &quot;create a Pod&quot;.</li>
+<li>Who creates the Pods? <strong>Controllers</strong>. Every change produces an event broadcast to listeners
+<ul>
+<li>they modify, delete or create resources, which emit further events (such as Pod-created) for other controllers.</li>
+</ul>
+</li>
+<li>This is <strong>state reconciliation</strong>: when desired (replicas wanted) differs from actual (instances running), a controller acts to close the gap.</li>
+<li>How do you hook your own logic into that loop without modifying Kubernetes?</li>
+</ul>
+<h2 id="solution">Solution</h2>
+<ul>
+<li>Built-in controllers manage ReplicaSets, DaemonSets, StatefulSets, Deployments, Services and more
+<ul>
+<li>They run in the <strong>controller manager</strong> on the control plane (as a process or Pod), are unaware of one another, and loop endlessly comparing actual and desired state.</li>
+</ul>
+</li>
+<li>The event-driven architecture lets <strong>custom controllers</strong> plug in the same way. All controllers are reactive. The loop:
+<ol>
+<li><strong>Observe</strong>: watch events for changes to observed resources.</li>
+<li><strong>Analyze</strong>: find differences from the desired state.</li>
+<li><strong>Act</strong>: operate to move the actual state towards the desired state.</li>
+</ol>
+</li>
+<li>The ReplicaSet controller, for example, watches ReplicaSets, works out how many Pods should run, and submits Pod definitions to the API server; Kubernetes then starts them on nodes.</li>
+</ul>
+<p><img src="/book-digest/kubernetes-patterns/img/kp-27-loop.svg" alt="Observe, analyze, act" loading="lazy" /></p>
+<ul>
+<li>Controllers became the standard way to extend the platform, leading to more sophisticated <strong>operators</strong>:</li>
+</ul>
+<p><img src="/book-digest/kubernetes-patterns/img/kp-27-kinds.svg" alt="Controllers and operators" loading="lazy" /></p>
+<ul>
+<li>To avoid two instances acting on the same resources, controllers follow the <strong>Singleton Service</strong> pattern (chapter 10); most run as a one-replica Deployment
+<ul>
+<li>Kubernetes's resource-level <strong>optimistic locking</strong> guards against concurrent writes</li>
+<li>A controller is simply an application running permanently in the background.</li>
+</ul>
+</li>
+<li>Many controllers are written in <strong>Go</strong> (Kubernetes and its full client library are Go), but any language that can call the API server works; this chapter uses a shell script.</li>
+</ul>
+<div class="callout c-note"><div class="callout-title">For your Java services</div><div class="callout-body">
+<p>The official <strong>Kubernetes Java client</strong> provides informers (cached list-watch) and controller helpers, and the <strong>Java Operator SDK</strong> builds on the Fabric8 client (chapter 28). Controller frameworks such as Go's controller-runtime also implement <strong>leader election</strong> with a Lease object, so you can run several replicas with one active, as chapter 10 describes.</p>
+</div></div>
+<h3 id="where-controllers-keep-their-data">Where controllers keep their data</h3>
+<table>
+<thead>
+<tr>
+<th>Store</th>
+<th>Use when</th>
+<th>Notes</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Labels</td>
+<td>you need selector-like matching, such as Pods of a Service</td>
+<td>indexed in the backend and efficient to query; restricted syntax and character set</td>
+</tr>
+<tr>
+<td>Annotations</td>
+<td>values do not fit label syntax, or the data is non-identifying</td>
+<td>not indexed; not used as query keys; no impact on internal performance</td>
+</tr>
+<tr>
+<td>ConfigMaps</td>
+<td>the target state does not fit labels or annotations</td>
+<td>watched and read by the controller; CRDs are better but need cluster-level rights to register</td>
+</tr>
+</tbody>
+</table>
+<ul>
+<li>Simple controllers worth studying:
+<ul>
+<li><strong>jenkins-x/exposecontroller</strong>: watches Services; with an <code>expose</code> annotation it creates an Ingress, and removes it with the Service (archived, still a clear example);</li>
+<li><strong>stakater/Reloader</strong>:
+<ul>
+<li>watches ConfigMaps and Secrets and rolls the workloads using them (Deployments, DaemonSets, StatefulSets and more)</li>
+<li>useful when apps read config from env vars or cannot reload safely</li>
+</ul>
+</li>
+<li><strong>Flatcar Linux Update Operator</strong>: reboots a Flatcar Container Linux node when it sees a particular annotation on the Node.</li>
+</ul>
+</li>
+</ul>
+<h3 id="example-a-controller-in-a-shell-script">Example: a controller in a shell script</h3>
+<ul>
+<li>Goal: when a ConfigMap annotated <code>k8spatterns.io/podDeleteSelector</code> changes, delete the Pods matching that selector; their Deployment recreates them with the new configuration.</li>
+<li>Example 27-1, the web app's ConfigMap:</li>
+</ul>
+<pre class="hl"><code><span class="c1"># webapp-config.yaml</span>
+<span class="nt">apiVersion</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">v1</span>
+<span class="nt">kind</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">ConfigMap</span>
+<span class="nt">metadata</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">webapp-config</span>
+<span class="w">  </span><span class="nt">annotations</span><span class="p">:</span>
+<span class="w">    </span><span class="nt">k8spatterns.io/podDeleteSelector</span><span class="p">:</span><span class="w"> </span><span class="s">"app=webapp"</span>
+<span class="nt">data</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">message</span><span class="p">:</span><span class="w"> </span><span class="s">"Welcome</span><span class="nv"> </span><span class="s">to</span><span class="nv"> </span><span class="s">Kubernetes</span><span class="nv"> </span><span class="s">Patterns</span><span class="nv"> </span><span class="s">!"</span>
+</code></pre>
+<ul>
+<li>The script opens a <strong>hanging GET</strong> with <code>watch=true</code>: the API server keeps the HTTP response open and streams each event as a JSON object (also called Comet). Example 27-2, the skeleton:</li>
+</ul>
+<pre class="hl"><code><span class="c1"># config-watcher-controller.sh (skeleton)</span>
+<span class="nv">namespace</span><span class="o">=</span><span class="si">${</span><span class="nv">WATCH_NAMESPACE</span><span class="k">:-</span><span class="nv">default</span><span class="si">}</span>
+
+<span class="nv">base</span><span class="o">=</span>http://localhost:8001
+<span class="nv">ns</span><span class="o">=</span>namespaces/<span class="nv">$namespace</span>
+
+curl<span class="w"> </span>-N<span class="w"> </span>-s<span class="w"> </span><span class="nv">$base</span>/api/v1/<span class="si">${</span><span class="nv">ns</span><span class="si">}</span>/configmaps?watch<span class="o">=</span><span class="nb">true</span><span class="w"> </span><span class="p">|</span><span class="w"> </span><span class="se">\</span>
+<span class="k">while</span><span class="w"> </span><span class="nb">read</span><span class="w"> </span>-r<span class="w"> </span>event
+<span class="k">do</span>
+<span class="w">  </span><span class="c1"># ...</span>
+<span class="k">done</span>
+</code></pre>
+<ul>
+<li><code>WATCH_NAMESPACE</code> comes from the downward API (chapter 14) in the controller's Deployment (Example 27-3):</li>
+</ul>
+<pre class="hl"><code><span class="c1"># deployment fragment (container env)</span>
+<span class="nt">env</span><span class="p">:</span>
+<span class="w">  </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">WATCH_NAMESPACE</span>
+<span class="w">    </span><span class="nt">valueFrom</span><span class="p">:</span>
+<span class="w">      </span><span class="nt">fieldRef</span><span class="p">:</span>
+<span class="w">        </span><span class="nt">fieldPath</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">metadata.namespace</span>
+</code></pre>
+<ul>
+<li><code>localhost:8001</code> is an <strong>ambassador</strong> container (chapter 18) in the same Pod, proxying to the real API server.</li>
+<li>Watching like this is fragile: the connection can drop and events can be missed. Production controllers restart the watch and periodically <strong>re-list the full state</strong> as a new baseline.</li>
+<li>Example 27-4, the loop body:</li>
+</ul>
+<pre class="hl"><code><span class="c1"># config-watcher-controller.sh (reconciliation loop)</span>
+curl<span class="w"> </span>-N<span class="w"> </span>-s<span class="w"> </span><span class="nv">$base</span>/api/v1/<span class="si">${</span><span class="nv">ns</span><span class="si">}</span>/configmaps?watch<span class="o">=</span><span class="nb">true</span><span class="w"> </span><span class="p">|</span><span class="w"> </span><span class="se">\</span>
+<span class="k">while</span><span class="w"> </span><span class="nb">read</span><span class="w"> </span>-r<span class="w"> </span>event
+<span class="k">do</span>
+<span class="w">  </span><span class="nv">type</span><span class="o">=</span><span class="k">$(</span><span class="nb">echo</span><span class="w"> </span><span class="s2">"</span><span class="nv">$event</span><span class="s2">"</span><span class="w"> </span><span class="p">|</span><span class="w"> </span>jq<span class="w"> </span>-r<span class="w"> </span><span class="s1">'.type'</span><span class="k">)</span>
+<span class="w">  </span><span class="nv">config_map</span><span class="o">=</span><span class="k">$(</span><span class="nb">echo</span><span class="w"> </span><span class="s2">"</span><span class="nv">$event</span><span class="s2">"</span><span class="w"> </span><span class="p">|</span><span class="w"> </span>jq<span class="w"> </span>-r<span class="w"> </span><span class="s1">'.object.metadata.name'</span><span class="k">)</span>
+<span class="w">  </span><span class="nv">annotations</span><span class="o">=</span><span class="k">$(</span><span class="nb">echo</span><span class="w"> </span><span class="s2">"</span><span class="nv">$event</span><span class="s2">"</span><span class="w"> </span><span class="p">|</span><span class="w"> </span>jq<span class="w"> </span>-r<span class="w"> </span><span class="s1">'.object.metadata.annotations'</span><span class="k">)</span>
+
+<span class="w">  </span><span class="k">if</span><span class="w"> </span><span class="o">[</span><span class="w"> </span><span class="s2">"</span><span class="nv">$annotations</span><span class="s2">"</span><span class="w"> </span>!<span class="o">=</span><span class="w"> </span><span class="s2">"null"</span><span class="w"> </span><span class="o">]</span><span class="p">;</span><span class="w"> </span><span class="k">then</span>
+<span class="w">    </span><span class="nv">selector</span><span class="o">=</span><span class="k">$(</span><span class="nb">echo</span><span class="w"> </span><span class="nv">$annotations</span><span class="w"> </span><span class="p">|</span><span class="w"> </span><span class="se">\</span>
+<span class="w">      </span>jq<span class="w"> </span>-r<span class="w"> </span><span class="s2">"\</span>
+<span class="s2">        to_entries |\</span>
+<span class="s2">        .[] |\</span>
+<span class="s2">        select(.key == \"k8spatterns.io/podDeleteSelector\") |\</span>
+<span class="s2">        .value |\</span>
+<span class="s2">        @uri \</span>
+<span class="s2">      "</span><span class="k">)</span>
+<span class="w">  </span><span class="k">fi</span>
+
+<span class="w">  </span><span class="k">if</span><span class="w"> </span><span class="o">[</span><span class="w"> </span><span class="nv">$type</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">"MODIFIED"</span><span class="w"> </span><span class="o">]</span><span class="w"> </span><span class="o">&amp;&amp;</span><span class="w"> </span><span class="o">[</span><span class="w"> </span>-n<span class="w"> </span><span class="s2">"</span><span class="nv">$selector</span><span class="s2">"</span><span class="w"> </span><span class="o">]</span><span class="p">;</span><span class="w"> </span><span class="k">then</span>
+<span class="w">    </span><span class="nv">pods</span><span class="o">=</span><span class="k">$(</span>curl<span class="w"> </span>-s<span class="w"> </span><span class="nv">$base</span>/api/v1/<span class="si">${</span><span class="nv">ns</span><span class="si">}</span>/pods?labelSelector<span class="o">=</span><span class="nv">$selector</span><span class="w"> </span><span class="p">|</span><span class="se">\</span>
+<span class="w">           </span>jq<span class="w"> </span>-r<span class="w"> </span>.items<span class="o">[]</span>.metadata.name<span class="k">)</span>
+
+<span class="w">    </span><span class="k">for</span><span class="w"> </span>pod<span class="w"> </span><span class="k">in</span><span class="w"> </span><span class="nv">$pods</span><span class="p">;</span><span class="w"> </span><span class="k">do</span>
+<span class="w">      </span>curl<span class="w"> </span>-s<span class="w"> </span>-X<span class="w"> </span>DELETE<span class="w"> </span><span class="nv">$base</span>/api/v1/<span class="si">${</span><span class="nv">ns</span><span class="si">}</span>/pods/<span class="nv">$pod</span>
+<span class="w">    </span><span class="k">done</span>
+<span class="w">  </span><span class="k">fi</span>
+<span class="k">done</span>
+</code></pre>
+<ul>
+<li>Step by step:
+<ol>
+<li>Extract the event <code>type</code> and ConfigMap name.</li>
+<li>If there are annotations, pull out <code>k8spatterns.io/podDeleteSelector</code> and URI-encode it: <code>app=webapp</code> becomes <code>app%3Dwebapp</code>.</li>
+<li>On a <code>MODIFIED</code> event with a selector, list matching Pods and delete each one through the API.</li>
+</ol>
+</li>
+</ul>
+<div class="callout c-warning"><div class="callout-title">A stale-selector bug</div><div class="callout-body">
+<p><code>selector</code> is never cleared between events. After one annotated ConfigMap has been seen, a later <code>MODIFIED</code> event for a ConfigMap <strong>without</strong> annotations skips the <code>if</code> and reuses the old selector, deleting Pods it should not. Adding <code>selector=&quot;&quot;</code> at the top of the loop body fixes it. (The book already warns the script is not production-grade.)</p>
+</div></div>
+<div class="callout c-tip"><div class="callout-title">The jq expression</div><div class="callout-body">
+<ul>
+<li><code>$annotations</code> is a JSON object keyed by annotation name.</li>
+<li><code>to_entries</code> turns <code>{ &quot;a&quot;: &quot;b&quot; }</code> into <code>[ { &quot;key&quot;: &quot;a&quot;, &quot;value&quot;: &quot;b&quot; } ]</code>.</li>
+<li><code>.[]</code> iterates the entries; <code>select(.key == &quot;...&quot;)</code> keeps zero or one match.</li>
+<li><code>.value | @uri</code> extracts and URI-encodes the value, so <code>{&quot;k8spatterns.io/podDeleteSelector&quot;: &quot;app=webapp&quot;}</code> yields <code>app%3Dwebapp</code>.</li>
+</ul>
+</div></div>
+<ul>
+<li>Packaging: the script lives in ConfigMap <code>config-watcher-controller</code> (easy to edit). A Deployment runs one Pod with two containers:
+<ul>
+<li><strong>kubeapi-proxy</strong>: Alpine with <code>kubectl proxy</code> on port 8001, using the mounted CA and token. Based on Marko Lukša's <code>kubectl-proxy</code> from <em>Kubernetes in Action</em>;</li>
+<li><strong>config-watcher</strong>: Alpine with <code>curl</code> and <code>jq</code>, running the mounted script.</li>
+</ul>
+</li>
+<li>Example 27-5 (main parts):</li>
+</ul>
+<pre class="hl"><code><span class="c1"># controller-deployment.yaml (fragment)</span>
+<span class="nt">apiVersion</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">apps/v1</span>
+<span class="nt">kind</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">Deployment</span>
+<span class="c1"># ...</span>
+<span class="nt">spec</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">template</span><span class="p">:</span>
+<span class="w">    </span><span class="c1"># ...</span>
+<span class="w">    </span><span class="nt">spec</span><span class="p">:</span>
+<span class="w">      </span><span class="nt">serviceAccountName</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">config-watcher-controller</span>
+<span class="w">      </span><span class="nt">containers</span><span class="p">:</span>
+<span class="w">        </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">kubeapi-proxy</span>
+<span class="w">          </span><span class="nt">image</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">k8spatterns/kubeapi-proxy</span>
+<span class="w">        </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">config-watcher</span>
+<span class="w">          </span><span class="nt">image</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">k8spatterns/curl-jq</span>
+<span class="w">          </span><span class="c1"># ...</span>
+<span class="w">          </span><span class="nt">command</span><span class="p">:</span>
+<span class="w">            </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="s">"sh"</span>
+<span class="w">            </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="s">"/watcher/config-watcher-controller.sh"</span>
+<span class="w">          </span><span class="nt">volumeMounts</span><span class="p">:</span>
+<span class="w">            </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">mountPath</span><span class="p">:</span><span class="w"> </span><span class="s">"/watcher"</span>
+<span class="w">              </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">config-watcher-controller</span>
+<span class="w">      </span><span class="nt">volumes</span><span class="p">:</span>
+<span class="w">        </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">config-watcher-controller</span>
+<span class="w">          </span><span class="nt">configMap</span><span class="p">:</span>
+<span class="w">            </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">config-watcher-controller</span>
+</code></pre>
+<ul>
+<li>The ServiceAccount needs permission to watch ConfigMaps and delete Pods (chapter 26). Probes and resource limits are left out for brevity.</li>
+</ul>
+<p><img src="/book-digest/kubernetes-patterns/img/kp-27-shell.svg" alt="Shell controller in action" loading="lazy" /></p>
+<ul>
+<li>Example 27-6, the web app: a netcat-based HTTP server returning the <code>MESSAGE</code> env var, taken from the watched ConfigMap:</li>
+</ul>
+<pre class="hl"><code><span class="c1"># webapp.yaml (two documents, fragments)</span>
+<span class="nt">apiVersion</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">v1</span>
+<span class="nt">kind</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">ConfigMap</span>
+<span class="nt">metadata</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">webapp-config</span>
+<span class="w">  </span><span class="nt">annotations</span><span class="p">:</span>
+<span class="w">    </span><span class="nt">k8spatterns.io/podDeleteSelector</span><span class="p">:</span><span class="w"> </span><span class="s">"app=webapp"</span>
+<span class="nt">data</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">message</span><span class="p">:</span><span class="w"> </span><span class="s">"Welcome</span><span class="nv"> </span><span class="s">to</span><span class="nv"> </span><span class="s">Kubernetes</span><span class="nv"> </span><span class="s">Patterns</span><span class="nv"> </span><span class="s">!"</span>
+<span class="nn">---</span>
+<span class="nt">apiVersion</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">apps/v1</span>
+<span class="nt">kind</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">Deployment</span>
+<span class="c1"># ...</span>
+<span class="nt">spec</span><span class="p">:</span>
+<span class="w">  </span><span class="c1"># ...</span>
+<span class="w">  </span><span class="nt">template</span><span class="p">:</span>
+<span class="w">    </span><span class="nt">spec</span><span class="p">:</span>
+<span class="w">      </span><span class="nt">containers</span><span class="p">:</span>
+<span class="w">        </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">app</span>
+<span class="w">          </span><span class="nt">image</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">k8spatterns/mini-http-server</span>
+<span class="w">          </span><span class="nt">ports</span><span class="p">:</span>
+<span class="w">            </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">containerPort</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">8080</span>
+<span class="w">          </span><span class="nt">env</span><span class="p">:</span>
+<span class="w">            </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">MESSAGE</span>
+<span class="w">              </span><span class="nt">valueFrom</span><span class="p">:</span>
+<span class="w">                </span><span class="nt">configMapKeyRef</span><span class="p">:</span>
+<span class="w">                  </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">webapp-config</span>
+<span class="w">                  </span><span class="nt">key</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">message</span>
+</code></pre>
+<ul>
+<li>The book calls this &quot;probably the most complex example in this book&quot;, yet it shows a basic controller takes little code. For real use, pick a proper language with error handling.</li>
+</ul>
+<h2 id="discussion">Discussion</h2>
+<ul>
+<li>A controller is an active reconciliation process:
+<ul>
+<li>it watches desired and actual state and instructs changes to bring them together. Kubernetes uses it internally</li>
+<li>you can reuse the mechanism.</li>
+</ul>
+</li>
+<li>Benefits: Kubernetes's modular, event-driven design gives <strong>decoupled, asynchronous</strong> extensions with a precise boundary between Kubernetes and your code.</li>
+<li>Cost: asynchronous event flows are <strong>hard to debug</strong>; you cannot simply set a breakpoint and freeze everything.</li>
+<li>Chapter 28's Operator pattern builds on this.</li>
+</ul>
+<h2 id="summary-points">Summary points</h2>
+<ul>
+<li>Think in desired versus actual state; make the act step <strong>idempotent</strong>, since events repeat and can be missed.</li>
+<li>Use labels for selection, annotations for free-form hints, ConfigMaps or CRDs for richer input.</li>
+<li>Run one active instance (Singleton Service, leader election).</li>
+<li>Use a client library's informers rather than raw watches; give the controller a narrow ServiceAccount.</li>
+</ul>
+<details class="callout c-note"><summary>Terms to carry forward</summary><div class="callout-body">
+<ul>
+<li><strong>Reconciliation</strong>: driving actual state towards declared state.</li>
+<li><strong>Controller manager</strong>: control-plane process hosting the built-in controllers.</li>
+<li><strong>Watch / hanging GET</strong>: long-lived API request streaming change events.</li>
+<li><strong>Informer</strong>: client-library cache built on list-watch with periodic resync.</li>
+<li><strong>Optimistic locking</strong>: updates rejected when the object changed since it was read (resourceVersion).</li>
+</ul>
+</div></details>
+<h2 id="q-a">Q&amp;A</h2>
+<h2 id="source">Source</h2>
+<ul>
+<li>Bilgin Ibryam and Roland Huß, <em>Kubernetes Patterns</em>, 2nd edition (O'Reilly Media, 2023, ISBN 9781098131678), chapter 27: <a href="https://learning.oreilly.com/library/view/kubernetes-patterns-2nd/9781098131678/ch27.html" target="_blank" rel="noopener noreferrer">https://learning.oreilly.com/library/view/kubernetes-patterns-2nd/9781098131678/ch27.html</a></li>
+<li>Example code (CC BY 4.0): <a href="https://github.com/k8spatterns/examples" target="_blank" rel="noopener noreferrer">https://github.com/k8spatterns/examples</a> (Controller example)</li>
+<li>Kubernetes documentation, Controllers: <a href="https://kubernetes.io/docs/concepts/architecture/controller/" target="_blank" rel="noopener noreferrer">https://kubernetes.io/docs/concepts/architecture/controller/</a></li>
+<li>Kubernetes community, Writing Controllers: <a href="https://github.com/kubernetes/community/blob/master/contributors/devel/sig-api-machinery/controllers.md" target="_blank" rel="noopener noreferrer">https://github.com/kubernetes/community/blob/master/contributors/devel/sig-api-machinery/controllers.md</a></li>
+<li>stakater/Reloader: <a href="https://github.com/stakater/Reloader" target="_blank" rel="noopener noreferrer">https://github.com/stakater/Reloader</a></li>
+<li>Kubernetes Java client: <a href="https://github.com/kubernetes-client/java" target="_blank" rel="noopener noreferrer">https://github.com/kubernetes-client/java</a></li>
+<li>jq manual: <a href="https://jqlang.org/manual/" target="_blank" rel="noopener noreferrer">https://jqlang.org/manual/</a></li>
+<li>Own-words summary, read in O'Reilly online; manifests and script follow the book's CC BY 4.0 examples; diagrams drawn here.</li>
+</ul>
+<h2 id="related">Related</h2>
+<ul>
+<li><a href="/book-digest/kubernetes-patterns/kp-01-introduction/">Kubernetes Patterns 1: Introduction</a></li>
+<li><a href="/book-digest/kubernetes-patterns/kp-10-singleton-service/">Kubernetes Patterns 10: Singleton Service</a></li>
+<li><a href="/book-digest/kubernetes-patterns/kp-14-self-awareness/">Kubernetes Patterns 14: Self Awareness</a></li>
+<li><a href="/book-digest/kubernetes-patterns/kp-18-ambassador/">Kubernetes Patterns 18: Ambassador</a></li>
+<li><a href="/book-digest/kubernetes-patterns/kp-26-access-control/">Kubernetes Patterns 26: Access Control</a></li>
+<li><a href="/book-digest/kubernetes-patterns/kp-28-operator/">Kubernetes Patterns 28: Operator</a></li>
+</ul>
+<nav class="pager"><a href="/book-digest/kubernetes-patterns/kp-26-access-control/">&larr; Kubernetes Patterns 26: Access Control</a><a href="/book-digest/kubernetes-patterns/">Contents</a><a href="/book-digest/kubernetes-patterns/kp-28-operator/">Kubernetes Patterns 28: Operator &rarr;</a></nav></main>
+<style>
+main img{cursor:zoom-in}
+#zb{position:fixed;inset:0;background:rgba(0,0,0,.92);z-index:9999;display:none;touch-action:none;overflow:hidden}
+#zb img{position:absolute;left:0;top:0;transform-origin:0 0;max-width:none;background:#fff;border-radius:6px;user-select:none;-webkit-user-drag:none;cursor:grab}
+#zx{position:fixed;top:10px;right:12px;z-index:10000;display:none;font:600 15px system-ui;color:#fff;background:rgba(255,255,255,.18);border:0;border-radius:20px;padding:8px 14px}
+</style>
+<div id="zb"></div><button id="zx" aria-label="Close">Close</button>
+<script>
+(function(){
+var zb=document.getElementById('zb'),zx=document.getElementById('zx'),im=null,s=1,x=0,y=0,mn=1,P={},d0=0,s0=1,last=0,moved=false;
+function ap(){im.style.transform='translate('+x+'px,'+y+'px) scale('+s+')';}
+function fit(){var W=zb.clientWidth,H=zb.clientHeight,w=im.naturalWidth||W,h=im.naturalHeight||H;mn=Math.min(W/w,H/h,1);im.style.width=w+'px';im.style.height=h+'px';s=mn;x=(W-w*s)/2;y=(H-h*s)/2;ap();}
+function clamp(){var W=zb.clientWidth,H=zb.clientHeight,w=im.naturalWidth*s,h=im.naturalHeight*s;x=w<=W?(W-w)/2:Math.min(0,Math.max(W-w,x));y=h<=H?(H-h)/2:Math.min(0,Math.max(H-h,y));}
+function zoomAt(cx,cy,ns){ns=Math.max(mn,Math.min(ns,mn*8));x=cx-(cx-x)*ns/s;y=cy-(cy-y)*ns/s;s=ns;clamp();ap();}
+function open(src,alt){im=new Image();im.alt=alt||'';im.draggable=false;zb.innerHTML='';zb.appendChild(im);zb.style.display='block';zx.style.display='block';document.body.style.overflow='hidden';im.onload=fit;im.src=src;if(im.complete&&im.naturalWidth)fit();}
+function close(){zb.style.display='none';zx.style.display='none';zb.innerHTML='';document.body.style.overflow='';P={};}
+document.addEventListener('click',function(e){var t=e.target;if(t.tagName==='IMG'&&t.closest('main')&&zb.style.display!=='block'){e.preventDefault();open(t.currentSrc||t.src,t.alt);}});
+zx.addEventListener('click',close);
+document.addEventListener('keydown',function(e){if(e.key==='Escape')close();});
+zb.addEventListener('wheel',function(e){e.preventDefault();zoomAt(e.clientX,e.clientY,s*(e.deltaY<0?1.15:1/1.15));},{passive:false});
+zb.addEventListener('pointerdown',function(e){zb.setPointerCapture(e.pointerId);P[e.pointerId]={x:e.clientX,y:e.clientY};moved=false;var k=Object.keys(P);if(k.length===2){var a=P[k[0]],b=P[k[1]];d0=Math.hypot(a.x-b.x,a.y-b.y);s0=s;}});
+zb.addEventListener('pointermove',function(e){if(!P[e.pointerId])return;var k=Object.keys(P),o=P[e.pointerId];if(k.length===1){x+=e.clientX-o.x;y+=e.clientY-o.y;if(Math.abs(e.clientX-o.x)+Math.abs(e.clientY-o.y)>2)moved=true;P[e.pointerId]={x:e.clientX,y:e.clientY};clamp();ap();}else if(k.length===2){P[e.pointerId]={x:e.clientX,y:e.clientY};var a=P[k[0]],b=P[k[1]];moved=true;zoomAt((a.x+b.x)/2,(a.y+b.y)/2,s0*Math.hypot(a.x-b.x,a.y-b.y)/d0);}});
+function up(e){if(!P[e.pointerId])return;var wasOne=Object.keys(P).length===1;delete P[e.pointerId];if(wasOne&&!moved){var n=Date.now();if(n-last<300){zoomAt(e.clientX,e.clientY,s>mn*1.5?mn:mn*3);last=0;}else last=n;}}
+zb.addEventListener('pointerup',up);zb.addEventListener('pointercancel',function(e){delete P[e.pointerId];});
+})();
+</script>
+<script>
+(function(){var d=document.documentElement,b=document.getElementById('th');if(!b)return;
+var mq=window.matchMedia?matchMedia('(prefers-color-scheme: dark)'):null;
+function cur(){return d.getAttribute('data-theme')||(mq&&mq.matches?'dark':'light');}
+function lab(){b.textContent=cur()==='dark'?'Light':'Dark';}
+b.addEventListener('click',function(){var n=cur()==='dark'?'light':'dark';d.setAttribute('data-theme',n);try{localStorage.setItem('theme',n);}catch(e){}lab();});
+if(mq&&mq.addEventListener)mq.addEventListener('change',lab);lab();})();
+</script>
+<script>
+(function(){
+var h=document.documentElement;
+if(!/(^|\s)k(\s|$)/.test(h.className))return;
+try{
+var main=document.querySelector('main');if(!main)return;
+var G=32,W=0,PH=0,pg=0,np=1,fs=1.25,KEY='kpg:'+location.pathname,tm=null;
+function ls(k,v){try{if(v===undefined)return localStorage.getItem(k);localStorage.setItem(k,v);}catch(e){}return null;}
+var s0=parseFloat(ls('kfs'));if(s0>0.8&&s0<2.6)fs=s0;
+var kpn=main.querySelector('#kpn'),dP=kpn?kpn.getAttribute('data-prev'):'',dN=kpn?kpn.getAttribute('data-next'):'',lP=kpn?kpn.getAttribute('data-pl'):'',lN=kpn?kpn.getAttribute('data-nl'):'';
+var kp=document.createElement('div');kp.id='kp';
+while(main.firstChild)kp.appendChild(main.firstChild);
+main.appendChild(kp);
+var f=document.createElement('div');f.id='kf';
+// One bar at the top, so the whole screen below it is for reading: the site's own links (Index, Contents) first, then the page controls
+var nav='',tl=document.querySelectorAll('.top a.btn');
+for(var t=0;t<tl.length;t++){if(tl[t].id==='kt'||tl[t].getAttribute('aria-label'))continue;nav+='<a href="'+tl[t].getAttribute('href')+'">'+(tl[t].textContent||'').replace(/^\s*\u2630\s*/,'')+'</a>';}
+f.innerHTML=nav+'<button id="kfm" type="button">A&minus;</button><button id="kfp" type="button">A+</button><button id="kpv" type="button">&lsaquo; Back</button><span id="kn">1 / 1</span><button id="knx" type="button">Next &rsaquo;</button><a href="?kindle=0">Exit</a>';
+main.parentNode.insertBefore(f,main);
+h.className+=' kp';
+var kn=document.getElementById('kn'),bp=document.getElementById('kpv'),bn=document.getElementById('knx');
+function lay(keep){
+  var fr=np>1?pg/(np-1):0;
+  document.body.style.height=window.innerHeight+'px';
+  document.body.style.fontSize=fs+'em';
+  var cs=getComputedStyle(main);
+  W=Math.floor(main.clientWidth-parseFloat(cs.paddingLeft)-parseFloat(cs.paddingRight));
+  PH=Math.floor(main.clientHeight-parseFloat(cs.paddingTop)-parseFloat(cs.paddingBottom));
+  if(W<100||PH<100)return;
+  kp.style.width=W+'px';kp.style.height=PH+'px';
+  kp.style.webkitColumnWidth=W+'px';kp.style.columnWidth=W+'px';
+  kp.style.webkitColumnGap=G+'px';kp.style.columnGap=G+'px';
+  var im=kp.getElementsByTagName('img');
+  for(var i=0;i<im.length;i++)im[i].style.maxHeight=(PH-12)+'px';
+  var r0=kp.getBoundingClientRect().left,le=kp.lastElementChild,rt=le?le.getBoundingClientRect().right-r0:0;
+  var w=Math.max(kp.scrollWidth,rt);
+  np=Math.max(1,Math.ceil((w+G-4)/(W+G)));
+  pg=keep===false?pg:Math.round(fr*(np-1));
+  pg=Math.max(0,Math.min(np-1,pg));
+}
+function show(){
+  var tx='translateX('+(-pg*(W+G))+'px)';
+  kp.style.webkitTransform=tx;kp.style.transform=tx;
+  kn.textContent=(pg+1)+' / '+np;
+  bp.disabled=pg<=0&&!dP;bn.disabled=pg>=np-1&&!dN;
+  bp.innerHTML=(pg<=0&&dP)?'&lsaquo; Previous '+lP:'&lsaquo; Back';
+  bn.innerHTML=(pg>=np-1&&dN)?'Next '+lN+' &rsaquo;':'Next &rsaquo;';
+  main.scrollLeft=0;main.scrollTop=0;window.scrollTo(0,0);
+  ls(KEY,np>1?String(pg/(np-1)):'0');
+}
+function go(n){pg=Math.max(0,Math.min(np-1,n));show();}
+// At the last page Next goes on to the next chapter (or the next book); at the first page Back goes to the end of the previous one
+function leave(href,toEnd){try{var u=document.createElement('a');u.href=href;ls('kpg:'+u.pathname,toEnd?'1':'0');}catch(e){}location.href=href;}
+function nextP(){if(pg<np-1)go(pg+1);else if(dN)leave(dN,false);}
+function prevP(){if(pg>0)go(pg-1);else if(dP)leave(dP,true);}
+function sched(){clearTimeout(tm);tm=setTimeout(function(){lay(true);show();},60);}
+function toId(id){
+  var el=id&&document.getElementById(id);if(!el)return false;
+  var d=el.getBoundingClientRect().left-kp.getBoundingClientRect().left;
+  go(Math.floor((d+2)/(W+G)));return true;
+}
+function closest(n,sel){
+  var m=Element.prototype.matches||Element.prototype.webkitMatchesSelector||Element.prototype.msMatchesSelector;
+  while(n&&n.nodeType===1){if(m.call(n,sel))return n;n=n.parentNode;}
+  return null;
+}
+lay(false);
+var hid=location.hash?decodeURIComponent(location.hash.slice(1)):'';
+if(!(hid&&toId(hid))){
+  var sv=parseFloat(ls(KEY));
+  if(sv>=0&&sv<=1)pg=Math.round(sv*(np-1));
+  show();
+}
+document.addEventListener('click',function(e){
+  var n=e.target,a=closest(n,'a[href^="#"]');
+  if(a&&closest(a,'#kp')){e.preventDefault();toId(decodeURIComponent(a.getAttribute('href').slice(1)));return;}
+  if(closest(n,'a,button,summary,input,#kf,#zb,#zx,.top')||n.tagName==='IMG')return;
+  if(e.clientX/window.innerWidth<0.3)prevP();else nextP();
+});
+bp.addEventListener('click',prevP);
+bn.addEventListener('click',nextP);
+document.getElementById('kfm').addEventListener('click',function(){fs=Math.max(0.9,Math.round((fs-0.1)*10)/10);ls('kfs',String(fs));lay(true);show();});
+document.getElementById('kfp').addEventListener('click',function(){fs=Math.min(2.4,Math.round((fs+0.1)*10)/10);ls('kfs',String(fs));lay(true);show();});
+document.addEventListener('keydown',function(e){
+  var k=e.key;
+  if(k==='ArrowRight'||k==='PageDown'||k===' ')nextP();
+  else if(k==='ArrowLeft'||k==='PageUp')prevP();
+});
+main.addEventListener('scroll',function(){main.scrollLeft=0;main.scrollTop=0;});
+window.addEventListener('resize',sched);window.addEventListener('orientationchange',sched);window.addEventListener('load',sched);
+document.addEventListener('toggle',sched,true);
+kp.addEventListener('load',function(e){if(e.target&&e.target.tagName==='IMG')sched();},true);
+}catch(err){h.className=h.className.replace(/(^|\s)kp(\s|$)/,' ');}
+})();
+</script></body></html>

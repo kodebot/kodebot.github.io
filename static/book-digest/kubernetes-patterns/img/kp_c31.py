@@ -1,0 +1,25 @@
+import os
+os.environ.setdefault("STYLE", "excalidraw")
+from dlib import *
+
+s = Svg(1000, 470)
+T(s, 500, 26, "The six pattern groups of the book", 12, bold=True)
+s.box(20, 60, 310, 180, ["Foundational", "predictable demands, declarative", "deployment, health probe, managed", "lifecycle, automated placement"], "core")
+s.box(345, 60, 310, 180, ["Behavioral", "batch and periodic jobs, daemon,", "singleton, stateless, stateful,", "service discovery, self awareness"], "info")
+s.box(670, 60, 310, 180, ["Structural", "init container, sidecar,", "adapter, ambassador"], "good")
+s.box(20, 260, 310, 180, ["Configuration", "env vars, config resources,", "immutable configuration,", "configuration template"], "warn")
+s.box(345, 260, 310, 180, ["Security", "process containment, network", "segmentation, secure configuration,", "access control"], "bad")
+s.box(670, 260, 310, 180, ["Advanced", "controller, operator,", "elastic scale, image builder"], "plain")
+s.save("kp-31-groups.svg")
+
+s = Svg(1000, 360)
+T(s, 500, 26, "Kubernetes API as one control plane (afterword)", 12, bold=True)
+s.box(350, 60, 300, 90, ["Kubernetes API", "desired state, reconciliation"], "core")
+s.box(20, 230, 280, 90, ["on-cluster", "containers, Pods"], "good")
+s.box(360, 230, 280, 90, ["off-cluster", "databases, queues, cloud services"], "warn")
+s.box(700, 230, 280, 90, ["multicluster", "clusters as data planes"], "info")
+s.line(420, 150, 160, 230)
+s.line(500, 150, 500, 230)
+T(s, 560, 195, "cloud service operators", 10)
+s.line(580, 150, 840, 230)
+s.save("kp-31-reach.svg")

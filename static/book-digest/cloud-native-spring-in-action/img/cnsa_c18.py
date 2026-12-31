@@ -1,0 +1,26 @@
+import os
+os.environ.setdefault("STYLE", "excalidraw")
+from dlib import *
+
+s = Svg(1000, 470)
+T(s, 500, 26, "Polar Bookshop in production on DigitalOcean (appendix B)", 12, bold=True)
+s.nest(20, 60, 640, 390, "DOKS cluster: 3 nodes, 2 vCPU / 4 GB", role="core")
+s.box(45, 110, 280, 70, ["ingress-nginx", "public load balancer"], "info")
+s.box(355, 110, 280, 70, ["Polar UI", "+ Spring Boot apps"], "good")
+s.box(45, 210, 280, 90, ["RabbitMQ", "via its Operator", "ns rabbitmq-system"], "warn")
+s.box(355, 210, 280, 90, ["Keycloak", "via Bitnami Helm chart", "ns keycloak-system"], "warn")
+s.box(45, 330, 590, 90, ["Secrets: postgres, redis, rabbitmq,", "keycloak client and issuer credentials"], "plain")
+s.box(720, 110, 260, 90, ["Managed PostgreSQL 14", "polardb_catalog, _order"], "info")
+s.box(720, 250, 260, 90, ["Managed Redis 7", "(TLS)"], "info")
+s.line(635, 140, 720, 150)
+s.line(635, 165, 720, 290)
+T(s, 850, 380, "firewalls: cluster only", 10)
+s.save("cnsa-18-production.svg")
+
+s = Svg(1000, 330)
+T(s, 500, 26, "Operator versus Helm chart (sections B.4 and B.5)", 12, bold=True)
+s.box(20, 60, 460, 180, ["Operator", "an app running in the cluster", "that watches custom resources", "and does the ops work:", "HA, scaling, upgrades"], "good")
+s.box(520, 60, 460, 180, ["Helm chart", "a package of templated", "manifests, installed once,", "like apt or Homebrew", "for Kubernetes"], "info")
+T(s, 250, 285, "used for RabbitMQ", 10)
+T(s, 750, 285, "used for Keycloak (its Operator was beta)", 10)
+s.save("cnsa-18-operator-helm.svg")

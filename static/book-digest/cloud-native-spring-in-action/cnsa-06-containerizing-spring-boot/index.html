@@ -1,0 +1,564 @@
+<!doctype html>
+<html lang="en-GB"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex,nofollow,noarchive,nosnippet">
+<meta name="referrer" content="no-referrer">
+<title>Cloud Native Spring in Action 6: Containerizing Spring Boot</title>
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/book-digest/style.css">
+<script>
+(function(){var d=document.documentElement,q=location.search,m=null;
+try{var th=localStorage.getItem('theme');if(th=='dark'||th=='light')d.setAttribute('data-theme',th);}catch(e){}
+try{if(/[?&]kindle=1/.test(q)){localStorage.setItem('kmode','1');document.cookie='kmode=1;path=/book-digest;max-age=31536000';}
+else if(/[?&]kindle=0/.test(q)){localStorage.setItem('kmode','0');document.cookie='kmode=0;path=/book-digest;max-age=31536000';}}catch(e){}
+try{m=localStorage.getItem('kmode');}catch(e){}
+if(m===null){var c=document.cookie.match(/(?:^|; )kmode=(\d)/);if(c)m=c[1];}
+if(/[?&]kindle=1/.test(q))m='1';else if(/[?&]kindle=0/.test(q))m='0';
+if(m==='1'||(m!=='0'&&/Kindle|Silk|KF[A-Z]{2,}|Kobo/i.test(navigator.userAgent))){d.className+=' k';d.setAttribute('data-theme','light');}})();
+</script></head><body>
+<div class="top"><a class="btn" href="/book-digest/">&#9776; Index</a><a class="btn" href="/book-digest/cloud-native-spring-in-action/">Contents</a><span class="ttl">Cloud Native Spring In Action</span><span class="sp"></span><a class="btn" href="/book-digest/cloud-native-spring-in-action/cnsa-05-persisting-and-managing-data-in-the-cloud/" aria-label="Previous">&lsaquo; Prev</a><a class="btn" href="/book-digest/cloud-native-spring-in-action/cnsa-07-kubernetes-fundamentals-for-spring-boot/" aria-label="Next">Next &rsaquo;</a><button class="btn" id="th" type="button" title="Switch between light and dark theme">Dark</button><a class="btn" id="kt" href="?kindle=1" title="Page-turning view for e-readers">Kindle</a></div>
+<main>
+<div id="kpn" hidden data-prev="/book-digest/cloud-native-spring-in-action/cnsa-05-persisting-and-managing-data-in-the-cloud/" data-pl="chapter" data-next="/book-digest/cloud-native-spring-in-action/cnsa-07-kubernetes-fundamentals-for-spring-boot/" data-nl="chapter"></div><h1 id="cloud-native-spring-in-action-6-containerizing-spring-boot">Cloud Native Spring in Action 6: Containerizing Spring Boot</h1>
+<p>Source: Thomas Vitale, <em>Cloud Native Spring in Action</em> (Manning, 2023), chapter 6. Previous: <a href="/book-digest/cloud-native-spring-in-action/cnsa-05-persisting-and-managing-data-in-the-cloud/">Cloud Native Spring in Action 5: Persisting and Managing Data in the Cloud</a>. Next: <a href="/book-digest/cloud-native-spring-in-action/cnsa-07-kubernetes-fundamentals-for-spring-boot/">Cloud Native Spring in Action 7: Kubernetes Fundamentals for Spring Boot</a>.</p>
+<div class="callout c-abstract"><div class="callout-title">Takeaways</div><div class="callout-body">
+<ul>
+<li>An image is an ordered stack of <strong>read-only layers</strong>, one per instruction. A running container adds one <strong>writable, volatile</strong> layer on top. Secrets in any layer stay readable forever, even if a later layer deletes them.</li>
+<li>Order Dockerfile instructions from least to most likely to change, because a rebuild or pull touches only the changed layer and those above it.</li>
+<li>A production Dockerfile for Spring Boot uses the <strong>layered JAR</strong>, a <strong>multi-stage build</strong> and a <strong>non-root user</strong>, and its image is scanned with grype. <strong>Cloud Native Buildpacks</strong> (<code>./gradlew bootBuildImage</code>) produce such images without a Dockerfile; the author recommends them by default.</li>
+<li>Containers reach each other <strong>by name</strong> through Docker's built-in DNS on a shared network; the outside world reaches them through <strong>port mapping</strong>. <strong>Docker Compose</strong> describes all of this in one YAML file.</li>
+<li>The commit stage now ends with a <strong>release candidate</strong>: GitHub Actions builds the image once, scans it and pushes it to GitHub Container Registry.</li>
+</ul>
+</div></div>
+<h2 id="6-1-working-with-container-images-on-docker">6.1 Working with container images on Docker</h2>
+<ul>
+<li>The book uses Docker, but any runtime that follows the Open Container Initiative (OCI) standards works; &quot;image&quot; means an OCI-compliant image.</li>
+<li>Docker Engine is client/server:
+<ul>
+<li>the CLI talks to the server, whose daemon manages images, containers and networks and exchanges images with registries</li>
+<li>Check it runs with <code>docker version</code>.</li>
+</ul>
+</li>
+</ul>
+<p><img src="/book-digest/cloud-native-spring-in-action/img/cnsa-06-build-run.svg" alt="Dockerfile to image to container" loading="lazy" /></p>
+<h3 id="6-1-1-understanding-container-images">6.1.1 Understanding container images</h3>
+<ul>
+<li>An image results from running an ordered sequence of instructions
+<ul>
+<li>each produces a layer recording one change. Most images start from a <strong>base image</strong>, for example Ubuntu, then install a JRE, then set <code>java --version</code> as the command.</li>
+</ul>
+</li>
+<li>Layers are read-only. To change something you add a layer above it (<strong>copy-on-write</strong>: the item is copied up and the copy changed).</li>
+<li>A running container gets a final <strong>container layer</strong>, the only writable one, for files the app creates at runtime. It is lost when the container is deleted.</li>
+</ul>
+<p><img src="/book-digest/cloud-native-spring-in-action/img/cnsa-06-layers.svg" alt="Image layers and the container layer" loading="lazy" /></p>
+<div class="callout c-warning"><div class="callout-title">Never bake secrets into an image</div><div class="callout-body">
+<p>Lower layers remain accessible even if an upper layer deletes the file, so passwords or encryption keys packaged in an image can be recovered.</p>
+</div></div>
+<h3 id="6-1-2-creating-images-with-dockerfiles">6.1.2 Creating images with Dockerfiles</h3>
+<ul>
+<li>A <strong>Dockerfile</strong> is the recipe:
+<ul>
+<li>lines of the form <code>INSTRUCTION arguments</code>, where arguments are often shell commands for the base image's Linux distribution</li>
+<li>Docker supports Linux containers on AMD64 and ARM64 (and Windows containers on Windows; the book uses Linux only).</li>
+</ul>
+</li>
+<li>The base image comes from <strong>Docker Hub</strong> by default (free within rate limits).</li>
+<li>Containers run <strong>tasks</strong>, not operating systems: <code>docker run ubuntu</code> exits at once because no entry point task is defined.</li>
+</ul>
+<p>Table 6.1 common instructions:</p>
+<table>
+<thead>
+<tr>
+<th>Instruction</th>
+<th>What it does</th>
+<th>Example</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>FROM</code></td>
+<td>base image; must come first</td>
+<td><code>FROM ubuntu:22.04</code></td>
+</tr>
+<tr>
+<td><code>LABEL</code></td>
+<td>key/value metadata; repeatable</td>
+<td><code>LABEL version=&quot;1.2.1&quot;</code></td>
+</tr>
+<tr>
+<td><code>ARG</code></td>
+<td>variable passed at build time; repeatable</td>
+<td><code>ARG JAR_FILE</code></td>
+</tr>
+<tr>
+<td><code>RUN</code></td>
+<td>runs commands in a new layer; repeatable</td>
+<td><code>RUN apt-get update &amp;&amp; apt-get install -y default-jre</code></td>
+</tr>
+<tr>
+<td><code>COPY</code></td>
+<td>copies host files into the image</td>
+<td><code>COPY app-0.0.1-SNAPSHOT.jar app.jar</code></td>
+</tr>
+<tr>
+<td><code>USER</code></td>
+<td>user for later instructions and for the running container</td>
+<td><code>USER sheldon</code></td>
+</tr>
+<tr>
+<td><code>ENTRYPOINT</code></td>
+<td>program run when the container starts; only the last counts</td>
+<td><code>ENTRYPOINT [&quot;/bin/bash&quot;]</code></td>
+</tr>
+<tr>
+<td><code>CMD</code></td>
+<td>defaults: arguments to <code>ENTRYPOINT</code>, or the executable itself if there is none; only the last counts</td>
+<td><code>CMD [&quot;sleep&quot;, &quot;10&quot;]</code></td>
+</tr>
+</tbody>
+</table>
+<pre class="hl"><code><span class="c"># Dockerfile (illustrative)</span>
+<span class="k">FROM</span><span class="w"> </span><span class="s">ubuntu:22.04</span>
+<span class="k">RUN</span><span class="w"> </span>apt-get<span class="w"> </span>update<span class="w"> </span><span class="o">&amp;&amp;</span><span class="w"> </span>apt-get<span class="w"> </span>install<span class="w"> </span>-y<span class="w"> </span>default-jre
+<span class="k">ENTRYPOINT</span><span class="w"> </span><span class="p">[</span><span class="s2">"java"</span><span class="p">,</span><span class="w"> </span><span class="s2">"--version"</span><span class="p">]</span>
+</code></pre>
+<ul>
+<li><code>docker build -t my-java-image:1.0.0 .</code> builds it (the final dot is the build context); the first instruction becomes the lowest layer. The book's image was 549 MB.</li>
+<li>Docker caches every layer, so put instructions that change often near the end.</li>
+<li><code>docker run --rm</code> runs and then removes the container. Ubuntu 22.04's default JRE is Java 11, not the book's 17.</li>
+</ul>
+<h3 id="6-1-3-publishing-images-on-github-container-registry">6.1.3 Publishing images on GitHub Container Registry</h3>
+<ul>
+<li>A container registry is to images what a Maven repository is to Java libraries. Docker Hub hosts popular open source images (PostgreSQL, RabbitMQ, Redis)
+<ul>
+<li>cloud providers offer registries with extras such as vulnerability scanning.</li>
+</ul>
+</li>
+<li>The author picks <strong>GitHub Container Registry</strong> (<a href="http://ghcr.io" target="_blank" rel="noopener noreferrer">ghcr.io</a>) because it:
+<ul>
+<li>is free for public repositories with any personal account (private ones with limits);</li>
+<li>serves public images anonymously without rate limits;</li>
+<li>links images to their source code;</li>
+<li>allows any number of personal access tokens (PATs), one per use case, and gives GitHub Actions a token automatically.</li>
+</ul>
+</li>
+<li>To push from your machine: create a PAT with the <code>write:packages</code> scope (shown only once), then <code>docker login ghcr.io</code> with your username and the PAT.</li>
+<li>Image names follow <code>&lt;registry&gt;/&lt;namespace&gt;/&lt;name&gt;[:&lt;tag&gt;]</code>:
+<ul>
+<li><strong>registry</strong>: <code>docker.io</code> (implicit when omitted) or <code>ghcr.io</code> (must be explicit);</li>
+<li><strong>namespace</strong>: your Docker or GitHub username in lowercase;</li>
+<li><strong>name and tag</strong>: the repository of versions, and an optional tag (default <code>latest</code>). Official images such as <code>ubuntu</code> expand to <code>docker.io/library/ubuntu</code>.</li>
+</ul>
+</li>
+<li><code>docker tag</code> gives the local image its full name, and <code>docker push</code> uploads it. It appears under Packages on your GitHub profile, <strong>private</strong> by default; Package Settings can delete it.</li>
+</ul>
+<h2 id="6-2-packaging-spring-boot-applications-as-container-images">6.2 Packaging Spring Boot applications as container images</h2>
+<h3 id="6-2-1-preparing-spring-boot-for-containerization">6.2.1 Preparing Spring Boot for containerization</h3>
+<ul>
+<li>A container has its own isolated network, which raises two questions: how outsiders reach the app, and how containers reach each other.</li>
+<li><strong>Port forwarding</strong> (port mapping or publishing): <code>-p 9001:9001</code> maps an external port (first) to the container port (second).</li>
+<li><strong>Docker's built-in DNS</strong>:
+<ul>
+<li>containers on the same user-defined network find each other by container name</li>
+<li>Inside a container <code>localhost</code> is the container itself, so Catalog Service must use <code>jdbc:postgresql://polar-postgres:5432/...</code> rather than <code>localhost</code>.</li>
+</ul>
+</li>
+<li>The book creates the network with <code>docker network create catalog-network</code> (a <code>bridge</code> network) and starts PostgreSQL with <code>--net catalog-network</code>.</li>
+</ul>
+<p><img src="/book-digest/cloud-native-spring-in-action/img/cnsa-06-network.svg" alt="Port mapping and Docker DNS" loading="lazy" /></p>
+<h3 id="6-2-2-containerizing-spring-boot-with-dockerfiles">6.2.2 Containerizing Spring Boot with Dockerfiles</h3>
+<ul>
+<li>A Spring Boot JAR holds everything except the runtime, so the image needs only an OS, a JRE and the JAR
+<ul>
+<li>The book bases it on <strong>Eclipse Temurin 17</strong>, sets a working directory, copies the JAR named by an <code>ARG JAR_FILE</code> (default <code>build/libs/*.jar</code> for Gradle; Maven passes <code>--build-arg JAR_FILE=target/*.jar</code>) and runs <code>java -jar</code>.</li>
+</ul>
+</li>
+<li>Build the JAR with <code>./gradlew clean bootJar</code>, then <code>docker build -t catalog-service .</code> (tag defaults to <code>latest</code>).</li>
+<li>Run it with <code>--net catalog-network</code>, <code>-p 9001:9001</code> and two environment variables that override configuration without a rebuild:
+<ul>
+<li><code>SPRING_DATASOURCE_URL</code> pointing at <code>polar-postgres</code>;</li>
+<li><code>SPRING_PROFILES_ACTIVE=testdata</code> to load sample books.</li>
+</ul>
+</li>
+</ul>
+<h3 id="6-2-3-building-container-images-for-production">6.2.3 Building container images for production</h3>
+<p><strong>Performance</strong></p>
+<ul>
+<li>Copying the whole JAR into one layer means any code change rebuilds and reships that layer, dependencies included.</li>
+<li>Spring Boot 2.3 introduced the <strong>layered JAR</strong> and 2.4 made it the default. Its layers, lowest first:
+<ol>
+<li><code>dependencies</code>;</li>
+<li><code>spring-boot-loader</code>;</li>
+<li><code>snapshot-dependencies</code>;</li>
+<li><code>application</code> (your classes and resources, which change most).</li>
+</ol>
+</li>
+<li>A <strong>multi-stage build</strong> extracts the layers in a throwaway first stage (<code>java -Djarmode=layertools -jar app.jar extract</code>), then copies each into its own image layer in the second stage and starts the app with Spring Boot's <code>JarLauncher</code>
+<ul>
+<li>The original JAR is discarded, so a new endpoint ships only the <code>application</code> layer: faster upgrades, less bandwidth.</li>
+</ul>
+</li>
+<li>Layers can be customised (for example a layer for internal shared libraries) through the Gradle or Maven plugin.</li>
+</ul>
+<p><img src="/book-digest/cloud-native-spring-in-action/img/cnsa-06-layered-jar.svg" alt="Layered JAR in a multi-stage build" loading="lazy" /></p>
+<div class="callout c-note"><div class="callout-title">Version note: newer extraction and launcher names</div><div class="callout-body">
+<ul>
+<li>Spring Boot 3.2 moved the loader classes to <code>org.springframework.boot.loader.launch</code>, so the launcher is now <code>org.springframework.boot.loader.launch.JarLauncher</code>.</li>
+<li>Spring Boot 3.3 introduced the <code>tools</code> jar mode: <code>-Djarmode=tools extract --layers</code> replaces <code>-Djarmode=layertools extract</code>, and its layout suits Class Data Sharing (CDS).</li>
+<li>Check the current &quot;Dockerfiles&quot; page of the Spring Boot reference before copying the book's version.</li>
+</ul>
+</div></div>
+<p><strong>Security</strong></p>
+<ul>
+<li>Containers run as <strong>root</strong> by default, which can expose the host. Create an unprivileged user (<code>RUN useradd spring</code>, <code>USER spring</code>) to follow least privilege.</li>
+<li>Never put secrets in an image; use up-to-date base images and libraries.</li>
+<li>Scan the image, not only the code: <code>grype catalog-service</code>. Handling the findings belongs to your organisation's supply chain security strategy, which the book leaves out of scope.</li>
+</ul>
+<p><strong>Dockerfiles or Buildpacks</strong></p>
+<table>
+<thead>
+<tr>
+<th></th>
+<th>Dockerfile</th>
+<th>Cloud Native Buildpacks</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Control</td>
+<td>complete, fine-grained</td>
+<td>conventions, customisable via buildpacks</td>
+</tr>
+<tr>
+<td>Developer cost</td>
+<td>you own performance and security details</td>
+<td>image built from source, no Dockerfile</td>
+</tr>
+<tr>
+<td>Operator cost</td>
+<td>copied Dockerfiles drift across repos; hard to govern</td>
+<td>one place to define and secure artifacts across the organisation</td>
+</tr>
+</tbody>
+</table>
+<ul>
+<li>The author recommends Buildpacks unless there is a reason not to, but teaches Dockerfiles first because they explain layers and help when debugging generated images.</li>
+<li>Google's <strong>Jib</strong> (Gradle and Maven plugin) is another Dockerfile-free option.</li>
+</ul>
+<h3 id="6-2-4-containerizing-spring-boot-with-cloud-native-buildpacks">6.2.4 Containerizing Spring Boot with Cloud Native Buildpacks</h3>
+<ul>
+<li>Cloud Native Buildpacks is a CNCF project that turns source code into images
+<ul>
+<li>it grew from Heroku's and Pivotal's PaaS experience. Since Spring Boot 2.3 it is built into the Gradle and Maven plugins, so the <code>pack</code> CLI is not needed.</li>
+</ul>
+</li>
+<li>Features the chapter lists:
+<ul>
+<li>detects the app type, no Dockerfile;</li>
+<li>many languages and platforms;</li>
+<li>caching and layering for speed;</li>
+<li>reproducible builds;</li>
+<li>security best practices;</li>
+<li>production-grade images;</li>
+<li>GraalVM native images.</li>
+</ul>
+</li>
+<li>A <strong>builder image</strong> holds an ordered sequence of buildpacks (OS, OpenJDK, JVM configuration and so on)
+<ul>
+<li>Spring Boot uses the <strong>Paketo</strong> builder; you can add buildpacks (a monitoring agent), replace them (Microsoft OpenJDK instead of the default BellSoft Liberica) or swap the builder</li>
+<li>Buildpacks are listed at <a href="http://registry.buildpacks.io" target="_blank" rel="noopener noreferrer">registry.buildpacks.io</a>.</li>
+</ul>
+</li>
+<li>In <code>build.gradle</code>, the <code>bootBuildImage</code> task sets <code>imageName</code> to the project name and <code>BP_JVM_VERSION</code> to <code>17.*</code>. The first <code>./gradlew bootBuildImage</code> downloads packages
+<ul>
+<li>later runs take seconds.</li>
+</ul>
+</li>
+<li><strong>Publishing from the plugin</strong>
+<ul>
+<li>(Spring Boot 2.4+): a <code>docker { publishRegistry { ... } }</code> block reads URL, username and token from Gradle properties, so no token enters version control</li>
+<li>Then run <code>bootBuildImage --imageName ghcr.io/&lt;user&gt;/catalog-service --publishImage -PregistryUrl=... -PregistryUsername=... -PregistryToken=...</code>.</li>
+</ul>
+</li>
+<li>The author's credential rule: never hand out your password; delegate with an access token.</li>
+<li>The book then deletes the manually pushed package so the GitHub Actions workflow can publish it later linked to the repository. It also notes that <code>latest</code> is not for production
+<ul>
+<li>chapter 15 covers versions.</li>
+</ul>
+</li>
+</ul>
+<div class="callout c-note"><div class="callout-title">Apple Silicon at the time of writing</div><div class="callout-body">
+<p>Paketo lacked ARM64 images when the book was written. The author offered an experimental builder (<code>ghcr.io/thomasvitale/java-builder-arm64</code>) and <code>--platform linux/amd64</code> as workarounds. Whether Paketo's current builders support ARM64 was not checked here (unverified).</p>
+</div></div>
+<h2 id="6-3-managing-spring-boot-containers-with-docker-compose">6.3 Managing Spring Boot containers with Docker Compose</h2>
+<ul>
+<li>Long <code>docker run</code> commands are error-prone and hard to version. <strong>Docker Compose</strong> describes containers in YAML and manages their life cycles together.</li>
+<li>The two root sections are <code>version</code> and <code>services</code>, optionally <code>volumes</code> and <code>networks</code>
+<ul>
+<li>Without a network section Compose creates one and joins every service, so names resolve through Docker DNS.</li>
+</ul>
+</li>
+<li>Deployment scripts belong in a separate repository: the book creates <code>polar-deployment</code> with a <code>docker</code> folder.</li>
+</ul>
+<h3 id="6-3-1-using-docker-compose-to-manage-the-container-life-cycle">6.3.1 Using Docker Compose to manage the container life cycle</h3>
+<pre class="hl"><code><span class="c1"># docker-compose.yml (illustrative)</span>
+<span class="nt">services</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">shop-app</span><span class="p">:</span>
+<span class="w">    </span><span class="nt">image</span><span class="p">:</span><span class="w"> </span><span class="s">"shop-app"</span>
+<span class="w">    </span><span class="nt">depends_on</span><span class="p">:</span>
+<span class="w">      </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">shop-db</span>
+<span class="w">    </span><span class="nt">ports</span><span class="p">:</span>
+<span class="w">      </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">9001:9001</span>
+<span class="w">    </span><span class="nt">environment</span><span class="p">:</span>
+<span class="w">      </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">SPRING_DATASOURCE_URL=jdbc:postgresql://shop-db:5432/shopdb</span>
+<span class="w">  </span><span class="nt">shop-db</span><span class="p">:</span>
+<span class="w">    </span><span class="nt">image</span><span class="p">:</span><span class="w"> </span><span class="s">"postgres:14.4"</span>
+<span class="w">    </span><span class="nt">ports</span><span class="p">:</span>
+<span class="w">      </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">5432:5432</span>
+</code></pre>
+<ul>
+<li>The book's file also sets <code>container_name</code>, <code>SPRING_PROFILES_ACTIVE=testdata</code>, the PostgreSQL environment variables, and <code>BPL_JVM_THREAD_COUNT=50</code>.</li>
+<li><code>BPL_JVM_THREAD_COUNT</code> is a Paketo setting for the number of threads the memory calculator reserves stack for. The default for servlet apps is 250
+<ul>
+<li>a low value keeps local memory use down when many containers run (chapter 15 explains the calculator).</li>
+</ul>
+</li>
+<li><code>docker-compose up -d</code> starts everything in detached mode; <code>docker-compose down</code> stops and removes it.</li>
+</ul>
+<div class="callout c-note"><div class="callout-title">Version note: Compose today</div><div class="callout-body">
+<p>The book uses the standalone <code>docker-compose</code> (v1) command and a <code>version: &quot;3.8&quot;</code> key. Current Docker ships Compose v2 as <code>docker compose</code>, and the Compose Specification treats the top-level <code>version</code> key as obsolete (see the Docker Compose docs). Spring Boot 3.1 also added <code>spring-boot-docker-compose</code>, which can start a project's Compose services during development (not covered in the book).</p>
+</div></div>
+<h3 id="6-3-2-debugging-spring-boot-containers">6.3.2 Debugging Spring Boot containers</h3>
+<ul>
+<li>An IDE cannot attach to a JVM inside a container directly. Paketo images accept <code>BPL_DEBUG_ENABLED=true</code> and <code>BPL_DEBUG_PORT=8001</code> to make the JVM listen for debug connections
+<ul>
+<li>then publish that port as well (<code>8001:8001</code>) and point the IDE's remote debugger at it.</li>
+</ul>
+</li>
+<li>Rerunning <code>docker-compose up -d</code> recreates only the changed container; PostgreSQL is left alone.</li>
+<li>For more Docker the author suggests Stoneman's <em>Learn Docker in a Month of Lunches</em> and Miell and Hobson Sayers's <em>Docker in Practice</em>.</li>
+</ul>
+<h2 id="6-4-deployment-pipeline-package-and-publish">6.4 Deployment pipeline: package and publish</h2>
+<ul>
+<li>The deployment pipeline (chapter 3) has commit, acceptance and production stages
+<ul>
+<li>The commit stage runs build, unit and integration tests, static analysis and packaging, and ends by publishing a <strong>release candidate</strong> to an artifact repository.</li>
+</ul>
+</li>
+</ul>
+<h3 id="6-4-1-building-release-candidates-in-the-commit-stage">6.4.1 Building release candidates in the commit stage</h3>
+<ul>
+<li><strong>Build once</strong> (continuous delivery and 15-Factor): the same image travels through every later stage. A failure anywhere rejects it; passing every stage proves it releasable.</li>
+<li>Scan the image as well as the code, because the image adds system libraries the code scan never saw.</li>
+<li>To prove an image is the project's own and not tampered with, a signing step could follow publishing, for example with <strong>Sigstore</strong>, a non-profit with open source signing and verification tools.</li>
+</ul>
+<p><img src="/book-digest/cloud-native-spring-in-action/img/cnsa-06-commit-stage.svg" alt="Commit stage ending in a release candidate" loading="lazy" /></p>
+<h3 id="6-4-2-publishing-container-images-with-github-actions">6.4.2 Publishing container images with GitHub Actions</h3>
+<ul>
+<li>Workflows live in <code>.github/workflows</code>
+<ul>
+<li>The commit-stage workflow gains environment variables <code>REGISTRY: ghcr.io</code>, <code>IMAGE_NAME: &lt;user&gt;/catalog-service</code> and <code>VERSION: latest</code>, plus a <strong>package</strong> job that:</li>
+</ul>
+<ol>
+<li>runs only on <code>main</code> and only after the build job succeeds (<code>needs: [ build ]</code>), on <code>ubuntu-22.04</code>;</li>
+<li>has permissions <code>contents: read</code>, <code>packages: write</code>, <code>security-events: write</code>;</li>
+<li>checks out the code and sets up Temurin 17 with the Gradle cache;</li>
+<li>runs <code>./gradlew bootBuildImage --imageName</code> with the full name, without pushing yet;</li>
+<li>scans the image with <code>anchore/scan-action</code> (grype) and uploads the SARIF report with <code>github/codeql-action/upload-sarif</code>;</li>
+<li>logs in with <code>docker/login-action</code>, using <code>github.actor</code> and the automatic <code>secrets.GITHUB_TOKEN</code>;</li>
+<li>pushes with <code>docker push</code>.</li>
+</ol>
+</li>
+<li>The book sets <code>fail-build: false</code> so findings do not fail the run, but recommends tuning grype to company policy and failing the build when results are not compliant.</li>
+<li>Uploading SARIF needs a public repository (private only with an enterprise subscription); the book assumes public repos.</li>
+<li>Images pushed from Actions and named after the repository are linked to it and take its visibility; an unlinked image is private until you change its visibility in Package Settings.</li>
+</ul>
+<div class="callout c-note"><div class="callout-title">Polar Labs</div><div class="callout-body">
+<p>Apply the chapter to Config Service: containerise it with Buildpacks, add it to the Compose file, point Catalog Service at it with <code>SPRING_CLOUD_CONFIG_URI</code> using the container name, and give it a commit-stage workflow.</p>
+</div></div>
+<h2 id="summary-points">Summary points</h2>
+<ul>
+<li>Images are layered, read-only packages; containers add a writable, volatile layer.</li>
+<li>A Dockerfile is the recipe; mind performance (layer order, layered JAR) and security (no secrets, no root).</li>
+<li>Registries (Docker Hub, GitHub Container Registry) store images as Maven repositories store libraries.</li>
+<li>Dockerfiles give maximum control and maximum responsibility; Buildpacks build optimised OCI images from source.</li>
+<li>Publish ports for outside access; use Docker DNS and container names between containers; expose a debug port to debug.</li>
+<li>Docker Compose manages all containers from one YAML file.</li>
+<li>GitHub Actions packages, scans and publishes the image; the commit stage's output is a release candidate.</li>
+</ul>
+<details class="callout c-note"><summary>Terms to carry forward</summary><div class="callout-body">
+<ul>
+<li><strong>OCI image, layer, base image, copy-on-write, container layer</strong>.</li>
+<li><strong>Dockerfile, build context, multi-stage build</strong>.</li>
+<li><strong>Registry, namespace, tag, <code>latest</code></strong>, personal access token.</li>
+<li><strong>Port forwarding</strong>, Docker <strong>built-in DNS</strong>, bridge network.</li>
+<li><strong>Layered JAR</strong>, <code>JarLauncher</code>.</li>
+<li><strong>Cloud Native Buildpacks, builder, Paketo</strong>, <code>bootBuildImage</code>.</li>
+<li><strong>Docker Compose</strong>.</li>
+<li><strong>Release candidate, build once</strong>, image scanning, image signing (Sigstore).</li>
+</ul>
+</div></details>
+<h2 id="q-a">Q&amp;A</h2>
+<h2 id="source">Source</h2>
+<ul>
+<li>Thomas Vitale, <em>Cloud Native Spring in Action</em> (Manning Publications, 2023, ISBN 9781617298424), chapter 6: <a href="https://learning.oreilly.com/library/view/cloud-native-spring/9781617298424/OEBPS/Text/06.htm" target="_blank" rel="noopener noreferrer">https://learning.oreilly.com/library/view/cloud-native-spring/9781617298424/OEBPS/Text/06.htm</a></li>
+<li>Open Container Initiative: <a href="https://opencontainers.org" target="_blank" rel="noopener noreferrer">https://opencontainers.org</a></li>
+<li>GitHub Packages documentation: <a href="https://docs.github.com/en/packages" target="_blank" rel="noopener noreferrer">https://docs.github.com/en/packages</a></li>
+<li>Cloud Native Buildpacks: <a href="https://buildpacks.io" target="_blank" rel="noopener noreferrer">https://buildpacks.io</a> ; Paketo: <a href="https://paketo.io" target="_blank" rel="noopener noreferrer">https://paketo.io</a> ; buildpack registry: <a href="https://registry.buildpacks.io" target="_blank" rel="noopener noreferrer">https://registry.buildpacks.io</a></li>
+<li>Jib: <a href="https://github.com/GoogleContainerTools/jib" target="_blank" rel="noopener noreferrer">https://github.com/GoogleContainerTools/jib</a></li>
+<li>Sigstore: <a href="https://www.sigstore.dev" target="_blank" rel="noopener noreferrer">https://www.sigstore.dev</a></li>
+<li>grype: <a href="https://github.com/anchore/grype" target="_blank" rel="noopener noreferrer">https://github.com/anchore/grype</a></li>
+<li>Docker documentation: <a href="https://docs.docker.com" target="_blank" rel="noopener noreferrer">https://docs.docker.com</a></li>
+<li>Spring Boot 3.2 executable JAR docs (launcher in <code>org.springframework.boot.loader.launch</code>): <a href="https://docs.spring.io/spring-boot/docs/3.2.x/reference/html/executable-jar.html" target="_blank" rel="noopener noreferrer">https://docs.spring.io/spring-boot/docs/3.2.x/reference/html/executable-jar.html</a></li>
+<li>Spring Boot 3.3.0 M3 release notes (<code>tools</code> jar mode replaces <code>layertools</code>): <a href="https://github.com/spring-projects/spring-boot/wiki/Spring-Boot-3.3.0-M3-Release-Notes" target="_blank" rel="noopener noreferrer">https://github.com/spring-projects/spring-boot/wiki/Spring-Boot-3.3.0-M3-Release-Notes</a>
+<ul>
+<li>Spring Boot 3.3 Dockerfiles page: <a href="https://docs.spring.io/spring-boot/3.3/reference/packaging/container-images/dockerfiles.html" target="_blank" rel="noopener noreferrer">https://docs.spring.io/spring-boot/3.3/reference/packaging/container-images/dockerfiles.html</a></li>
+</ul>
+</li>
+<li>Own-words summary, read in O'Reilly online
+<ul>
+<li>Dockerfile and Compose snippets are short generic illustrations, not the book's listings. Figures 6.1 to 6.4, 6.8 to 6.10 and 6.15 redrawn</li>
+<li>figures 6.5 to 6.7, 6.11 to 6.14 and 6.16 (CLI syntax and GitHub or IntelliJ screenshots) described in text
+<ul>
+<li>Compose v2 and <code>spring-boot-docker-compose</code> notes are from general knowledge and not re-checked here (unverified).</li>
+</ul>
+</li>
+</ul>
+</li>
+</ul>
+<h2 id="related">Related</h2>
+<ul>
+<li><a href="/book-digest/cloud-native-spring-in-action/cnsa-05-persisting-and-managing-data-in-the-cloud/">Cloud Native Spring in Action 5: Persisting and Managing Data in the Cloud</a></li>
+<li><a href="/book-digest/cloud-native-spring-in-action/cnsa-07-kubernetes-fundamentals-for-spring-boot/">Cloud Native Spring in Action 7: Kubernetes Fundamentals for Spring Boot</a></li>
+<li><a href="/book-digest/cloud-native-spring-in-action/cnsa-03-getting-started-with-cloud-native-development/">Cloud Native Spring in Action 3: Getting Started with Cloud Native Development</a></li>
+</ul>
+<nav class="pager"><a href="/book-digest/cloud-native-spring-in-action/cnsa-05-persisting-and-managing-data-in-the-cloud/">&larr; Cloud Native Spring in Action 5: Persisting and Managing Data in the Cloud</a><a href="/book-digest/cloud-native-spring-in-action/">Contents</a><a href="/book-digest/cloud-native-spring-in-action/cnsa-07-kubernetes-fundamentals-for-spring-boot/">Cloud Native Spring in Action 7: Kubernetes Fundamentals for Spring Boot &rarr;</a></nav></main>
+<style>
+main img{cursor:zoom-in}
+#zb{position:fixed;inset:0;background:rgba(0,0,0,.92);z-index:9999;display:none;touch-action:none;overflow:hidden}
+#zb img{position:absolute;left:0;top:0;transform-origin:0 0;max-width:none;background:#fff;border-radius:6px;user-select:none;-webkit-user-drag:none;cursor:grab}
+#zx{position:fixed;top:10px;right:12px;z-index:10000;display:none;font:600 15px system-ui;color:#fff;background:rgba(255,255,255,.18);border:0;border-radius:20px;padding:8px 14px}
+</style>
+<div id="zb"></div><button id="zx" aria-label="Close">Close</button>
+<script>
+(function(){
+var zb=document.getElementById('zb'),zx=document.getElementById('zx'),im=null,s=1,x=0,y=0,mn=1,P={},d0=0,s0=1,last=0,moved=false;
+function ap(){im.style.transform='translate('+x+'px,'+y+'px) scale('+s+')';}
+function fit(){var W=zb.clientWidth,H=zb.clientHeight,w=im.naturalWidth||W,h=im.naturalHeight||H;mn=Math.min(W/w,H/h,1);im.style.width=w+'px';im.style.height=h+'px';s=mn;x=(W-w*s)/2;y=(H-h*s)/2;ap();}
+function clamp(){var W=zb.clientWidth,H=zb.clientHeight,w=im.naturalWidth*s,h=im.naturalHeight*s;x=w<=W?(W-w)/2:Math.min(0,Math.max(W-w,x));y=h<=H?(H-h)/2:Math.min(0,Math.max(H-h,y));}
+function zoomAt(cx,cy,ns){ns=Math.max(mn,Math.min(ns,mn*8));x=cx-(cx-x)*ns/s;y=cy-(cy-y)*ns/s;s=ns;clamp();ap();}
+function open(src,alt){im=new Image();im.alt=alt||'';im.draggable=false;zb.innerHTML='';zb.appendChild(im);zb.style.display='block';zx.style.display='block';document.body.style.overflow='hidden';im.onload=fit;im.src=src;if(im.complete&&im.naturalWidth)fit();}
+function close(){zb.style.display='none';zx.style.display='none';zb.innerHTML='';document.body.style.overflow='';P={};}
+document.addEventListener('click',function(e){var t=e.target;if(t.tagName==='IMG'&&t.closest('main')&&zb.style.display!=='block'){e.preventDefault();open(t.currentSrc||t.src,t.alt);}});
+zx.addEventListener('click',close);
+document.addEventListener('keydown',function(e){if(e.key==='Escape')close();});
+zb.addEventListener('wheel',function(e){e.preventDefault();zoomAt(e.clientX,e.clientY,s*(e.deltaY<0?1.15:1/1.15));},{passive:false});
+zb.addEventListener('pointerdown',function(e){zb.setPointerCapture(e.pointerId);P[e.pointerId]={x:e.clientX,y:e.clientY};moved=false;var k=Object.keys(P);if(k.length===2){var a=P[k[0]],b=P[k[1]];d0=Math.hypot(a.x-b.x,a.y-b.y);s0=s;}});
+zb.addEventListener('pointermove',function(e){if(!P[e.pointerId])return;var k=Object.keys(P),o=P[e.pointerId];if(k.length===1){x+=e.clientX-o.x;y+=e.clientY-o.y;if(Math.abs(e.clientX-o.x)+Math.abs(e.clientY-o.y)>2)moved=true;P[e.pointerId]={x:e.clientX,y:e.clientY};clamp();ap();}else if(k.length===2){P[e.pointerId]={x:e.clientX,y:e.clientY};var a=P[k[0]],b=P[k[1]];moved=true;zoomAt((a.x+b.x)/2,(a.y+b.y)/2,s0*Math.hypot(a.x-b.x,a.y-b.y)/d0);}});
+function up(e){if(!P[e.pointerId])return;var wasOne=Object.keys(P).length===1;delete P[e.pointerId];if(wasOne&&!moved){var n=Date.now();if(n-last<300){zoomAt(e.clientX,e.clientY,s>mn*1.5?mn:mn*3);last=0;}else last=n;}}
+zb.addEventListener('pointerup',up);zb.addEventListener('pointercancel',function(e){delete P[e.pointerId];});
+})();
+</script>
+<script>
+(function(){var d=document.documentElement,b=document.getElementById('th');if(!b)return;
+var mq=window.matchMedia?matchMedia('(prefers-color-scheme: dark)'):null;
+function cur(){return d.getAttribute('data-theme')||(mq&&mq.matches?'dark':'light');}
+function lab(){b.textContent=cur()==='dark'?'Light':'Dark';}
+b.addEventListener('click',function(){var n=cur()==='dark'?'light':'dark';d.setAttribute('data-theme',n);try{localStorage.setItem('theme',n);}catch(e){}lab();});
+if(mq&&mq.addEventListener)mq.addEventListener('change',lab);lab();})();
+</script>
+<script>
+(function(){
+var h=document.documentElement;
+if(!/(^|\s)k(\s|$)/.test(h.className))return;
+try{
+var main=document.querySelector('main');if(!main)return;
+var G=32,W=0,PH=0,pg=0,np=1,fs=1.25,KEY='kpg:'+location.pathname,tm=null;
+function ls(k,v){try{if(v===undefined)return localStorage.getItem(k);localStorage.setItem(k,v);}catch(e){}return null;}
+var s0=parseFloat(ls('kfs'));if(s0>0.8&&s0<2.6)fs=s0;
+var kpn=main.querySelector('#kpn'),dP=kpn?kpn.getAttribute('data-prev'):'',dN=kpn?kpn.getAttribute('data-next'):'',lP=kpn?kpn.getAttribute('data-pl'):'',lN=kpn?kpn.getAttribute('data-nl'):'';
+var kp=document.createElement('div');kp.id='kp';
+while(main.firstChild)kp.appendChild(main.firstChild);
+main.appendChild(kp);
+var f=document.createElement('div');f.id='kf';
+// One bar at the top, so the whole screen below it is for reading: the site's own links (Index, Contents) first, then the page controls
+var nav='',tl=document.querySelectorAll('.top a.btn');
+for(var t=0;t<tl.length;t++){if(tl[t].id==='kt'||tl[t].getAttribute('aria-label'))continue;nav+='<a href="'+tl[t].getAttribute('href')+'">'+(tl[t].textContent||'').replace(/^\s*\u2630\s*/,'')+'</a>';}
+f.innerHTML=nav+'<button id="kfm" type="button">A&minus;</button><button id="kfp" type="button">A+</button><button id="kpv" type="button">&lsaquo; Back</button><span id="kn">1 / 1</span><button id="knx" type="button">Next &rsaquo;</button><a href="?kindle=0">Exit</a>';
+main.parentNode.insertBefore(f,main);
+h.className+=' kp';
+var kn=document.getElementById('kn'),bp=document.getElementById('kpv'),bn=document.getElementById('knx');
+function lay(keep){
+  var fr=np>1?pg/(np-1):0;
+  document.body.style.height=window.innerHeight+'px';
+  document.body.style.fontSize=fs+'em';
+  var cs=getComputedStyle(main);
+  W=Math.floor(main.clientWidth-parseFloat(cs.paddingLeft)-parseFloat(cs.paddingRight));
+  PH=Math.floor(main.clientHeight-parseFloat(cs.paddingTop)-parseFloat(cs.paddingBottom));
+  if(W<100||PH<100)return;
+  kp.style.width=W+'px';kp.style.height=PH+'px';
+  kp.style.webkitColumnWidth=W+'px';kp.style.columnWidth=W+'px';
+  kp.style.webkitColumnGap=G+'px';kp.style.columnGap=G+'px';
+  var im=kp.getElementsByTagName('img');
+  for(var i=0;i<im.length;i++)im[i].style.maxHeight=(PH-12)+'px';
+  var r0=kp.getBoundingClientRect().left,le=kp.lastElementChild,rt=le?le.getBoundingClientRect().right-r0:0;
+  var w=Math.max(kp.scrollWidth,rt);
+  np=Math.max(1,Math.ceil((w+G-4)/(W+G)));
+  pg=keep===false?pg:Math.round(fr*(np-1));
+  pg=Math.max(0,Math.min(np-1,pg));
+}
+function show(){
+  var tx='translateX('+(-pg*(W+G))+'px)';
+  kp.style.webkitTransform=tx;kp.style.transform=tx;
+  kn.textContent=(pg+1)+' / '+np;
+  bp.disabled=pg<=0&&!dP;bn.disabled=pg>=np-1&&!dN;
+  bp.innerHTML=(pg<=0&&dP)?'&lsaquo; Previous '+lP:'&lsaquo; Back';
+  bn.innerHTML=(pg>=np-1&&dN)?'Next '+lN+' &rsaquo;':'Next &rsaquo;';
+  main.scrollLeft=0;main.scrollTop=0;window.scrollTo(0,0);
+  ls(KEY,np>1?String(pg/(np-1)):'0');
+}
+function go(n){pg=Math.max(0,Math.min(np-1,n));show();}
+// At the last page Next goes on to the next chapter (or the next book); at the first page Back goes to the end of the previous one
+function leave(href,toEnd){try{var u=document.createElement('a');u.href=href;ls('kpg:'+u.pathname,toEnd?'1':'0');}catch(e){}location.href=href;}
+function nextP(){if(pg<np-1)go(pg+1);else if(dN)leave(dN,false);}
+function prevP(){if(pg>0)go(pg-1);else if(dP)leave(dP,true);}
+function sched(){clearTimeout(tm);tm=setTimeout(function(){lay(true);show();},60);}
+function toId(id){
+  var el=id&&document.getElementById(id);if(!el)return false;
+  var d=el.getBoundingClientRect().left-kp.getBoundingClientRect().left;
+  go(Math.floor((d+2)/(W+G)));return true;
+}
+function closest(n,sel){
+  var m=Element.prototype.matches||Element.prototype.webkitMatchesSelector||Element.prototype.msMatchesSelector;
+  while(n&&n.nodeType===1){if(m.call(n,sel))return n;n=n.parentNode;}
+  return null;
+}
+lay(false);
+var hid=location.hash?decodeURIComponent(location.hash.slice(1)):'';
+if(!(hid&&toId(hid))){
+  var sv=parseFloat(ls(KEY));
+  if(sv>=0&&sv<=1)pg=Math.round(sv*(np-1));
+  show();
+}
+document.addEventListener('click',function(e){
+  var n=e.target,a=closest(n,'a[href^="#"]');
+  if(a&&closest(a,'#kp')){e.preventDefault();toId(decodeURIComponent(a.getAttribute('href').slice(1)));return;}
+  if(closest(n,'a,button,summary,input,#kf,#zb,#zx,.top')||n.tagName==='IMG')return;
+  if(e.clientX/window.innerWidth<0.3)prevP();else nextP();
+});
+bp.addEventListener('click',prevP);
+bn.addEventListener('click',nextP);
+document.getElementById('kfm').addEventListener('click',function(){fs=Math.max(0.9,Math.round((fs-0.1)*10)/10);ls('kfs',String(fs));lay(true);show();});
+document.getElementById('kfp').addEventListener('click',function(){fs=Math.min(2.4,Math.round((fs+0.1)*10)/10);ls('kfs',String(fs));lay(true);show();});
+document.addEventListener('keydown',function(e){
+  var k=e.key;
+  if(k==='ArrowRight'||k==='PageDown'||k===' ')nextP();
+  else if(k==='ArrowLeft'||k==='PageUp')prevP();
+});
+main.addEventListener('scroll',function(){main.scrollLeft=0;main.scrollTop=0;});
+window.addEventListener('resize',sched);window.addEventListener('orientationchange',sched);window.addEventListener('load',sched);
+document.addEventListener('toggle',sched,true);
+kp.addEventListener('load',function(e){if(e.target&&e.target.tagName==='IMG')sched();},true);
+}catch(err){h.className=h.className.replace(/(^|\s)kp(\s|$)/,' ');}
+})();
+</script></body></html>

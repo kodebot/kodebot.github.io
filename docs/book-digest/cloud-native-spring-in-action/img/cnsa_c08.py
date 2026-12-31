@@ -1,0 +1,82 @@
+import os
+os.environ.setdefault("STYLE", "excalidraw")
+from dlib import *
+
+s = Svg(1000, 400)
+T(s, 500, 26, "Thread-per-request versus event loop (after figures 8.1 and 8.2)", 12, bold=True)
+s.nest(20, 55, 470, 290, "thread-per-request (Spring MVC, Tomcat)", role="warn")
+for i, y in enumerate([105, 175, 245]):
+    s.box(40, y, 120, 50, [f"request {i + 1}"], "plain")
+    s.box(200, y, 260, 50, [f"thread {i + 1}: waits idle on DB"], "bad")
+    s.line(160, y + 25, 200, y + 25)
+T(s, 255, 330, "more users need more threads", 10)
+s.nest(510, 55, 470, 290, "event loop (Spring WebFlux, Netty)", role="good")
+for i, y in enumerate([105, 175, 245]):
+    s.box(530, y, 120, 50, [f"request {i + 1}"], "plain")
+    s.line(650, y + 25, 720, 200)
+s.box(720, 160, 240, 80, ["one thread per core", "registers a callback,", "moves on"], "core")
+T(s, 745, 330, "concurrency no longer tied to thread count", 10)
+T(s, 500, 385, "reactive improves scalability and resilience, not speed", 10)
+s.save("cnsa-08-thread-models.svg")
+
+s = Svg(1000, 330)
+T(s, 500, 26, "Servlet stack versus reactive stack (after figure 8.3)", 12, bold=True)
+s.nest(30, 55, 440, 240, "servlet stack: synchronous, blocking", role="warn")
+s.box(60, 100, 380, 50, ["Spring MVC"], "plain")
+s.box(60, 165, 380, 50, ["Servlet API"], "plain")
+s.box(60, 230, 380, 50, ["Servlet container (Tomcat)"], "plain")
+s.nest(530, 55, 440, 240, "reactive stack: asynchronous, non-blocking", role="good")
+s.box(560, 100, 380, 50, ["Spring WebFlux"], "plain")
+s.box(560, 165, 380, 50, ["Reactive Streams (Project Reactor)"], "plain")
+s.box(560, 230, 380, 50, ["Netty, or Servlet 3.1+ container"], "plain")
+T(s, 500, 318, "both: @RestController or router functions; Spring Security, Data and Cloud offer both flavours", 10)
+s.save("cnsa-08-stacks.svg")
+
+s = Svg(1000, 330)
+T(s, 500, 26, "Submitting an order (after figures 8.4 and 8.6)", 12, bold=True)
+s.box(20, 120, 140, 70, ["user"], "plain")
+s.box(220, 110, 210, 90, ["Order Service", "WebFlux, R2DBC"], "core")
+s.box(520, 110, 210, 90, ["Catalog Service", "GET /books/{isbn}"], "info")
+s.box(220, 240, 210, 60, ["polardb_order"], "warn")
+s.box(760, 230, 220, 80, ["ACCEPTED: name, price", "REJECTED: book missing"], "good")
+s.line(160, 155, 220, 155)
+T(s, 190, 140, "POST", 9)
+T(s, 190, 172, "/orders", 9)
+s.line(430, 140, 520, 140)
+T(s, 475, 128, "WebClient", 9)
+s.line(520, 175, 430, 175, dashed=True)
+T(s, 475, 192, "Mono<Book>", 9)
+s.line(325, 200, 325, 240)
+T(s, 370, 225, "save()", 9)
+s.line(430, 270, 760, 270, dashed=True)
+T(s, 590, 258, "stored status", 9)
+s.save("cnsa-08-order-flow.svg")
+
+s = Svg(1000, 300)
+T(s, 500, 26, "The BookClient pipeline (listing 8.26, order matters)", 12, bold=True)
+xs = [20, 215, 410, 605, 800]
+labels = [["GET /books/{isbn}", "bodyToMono"], ["timeout 3 s", "else Mono.empty()"], ["404?", "Mono.empty(), no retry"],
+          ["retryWhen backoff", "3 tries from 100 ms"], ["any other error", "Mono.empty()"]]
+roles = ["plain", "warn", "info", "core", "bad"]
+for x, l, r in zip(xs, labels, roles):
+    s.box(x, 100, 180, 80, l, r)
+for a, b in zip(xs, xs[1:]):
+    s.line(a + 180, 140, b, 140)
+T(s, 500, 230, "retry after timeout: each attempt gets its own 3 s; before it, one budget for all", 10)
+T(s, 500, 255, "an empty result rejects the order (graceful degradation)", 10)
+s.save("cnsa-08-pipeline.svg")
+
+s = Svg(1000, 300)
+T(s, 500, 26, "Retry with exponential backoff (after figure 8.8, with Reactor's formula)", 12, bold=True)
+s.box(20, 110, 150, 70, ["call fails"], "bad")
+s.box(250, 110, 150, 70, ["retry 1", "after ~100 ms"], "warn")
+s.box(480, 110, 150, 70, ["retry 2", "after ~200 ms"], "warn")
+s.box(710, 110, 150, 70, ["retry 3", "after ~400 ms"], "warn")
+s.line(170, 145, 250, 145)
+s.line(400, 145, 480, 145)
+s.line(630, 145, 710, 145)
+s.line(860, 145, 940, 145)
+T(s, 955, 150, "give up", 10)
+T(s, 500, 230, "Reactor doubles the delay each time and adds up to 50% jitter so replicas do not retry in step", 10)
+T(s, 500, 255, "retry only idempotent requests; never retry a 404", 10)
+s.save("cnsa-08-backoff.svg")

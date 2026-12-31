@@ -1,0 +1,639 @@
+<!doctype html>
+<html lang="en-GB"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex,nofollow,noarchive,nosnippet">
+<meta name="referrer" content="no-referrer">
+<title>Cloud Native Spring in Action 9: API Gateway and Circuit Breakers</title>
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/book-digest/style.css">
+<script>
+(function(){var d=document.documentElement,q=location.search,m=null;
+try{var th=localStorage.getItem('theme');if(th=='dark'||th=='light')d.setAttribute('data-theme',th);}catch(e){}
+try{if(/[?&]kindle=1/.test(q)){localStorage.setItem('kmode','1');document.cookie='kmode=1;path=/book-digest;max-age=31536000';}
+else if(/[?&]kindle=0/.test(q)){localStorage.setItem('kmode','0');document.cookie='kmode=0;path=/book-digest;max-age=31536000';}}catch(e){}
+try{m=localStorage.getItem('kmode');}catch(e){}
+if(m===null){var c=document.cookie.match(/(?:^|; )kmode=(\d)/);if(c)m=c[1];}
+if(/[?&]kindle=1/.test(q))m='1';else if(/[?&]kindle=0/.test(q))m='0';
+if(m==='1'||(m!=='0'&&/Kindle|Silk|KF[A-Z]{2,}|Kobo/i.test(navigator.userAgent))){d.className+=' k';d.setAttribute('data-theme','light');}})();
+</script></head><body>
+<div class="top"><a class="btn" href="/book-digest/">&#9776; Index</a><a class="btn" href="/book-digest/cloud-native-spring-in-action/">Contents</a><span class="ttl">Cloud Native Spring In Action</span><span class="sp"></span><a class="btn" href="/book-digest/cloud-native-spring-in-action/cnsa-08-reactive-spring-resilience-and-scalability/" aria-label="Previous">&lsaquo; Prev</a><a class="btn" href="/book-digest/cloud-native-spring-in-action/cnsa-10-event-driven-applications-and-functions/" aria-label="Next">Next &rsaquo;</a><button class="btn" id="th" type="button" title="Switch between light and dark theme">Dark</button><a class="btn" id="kt" href="?kindle=1" title="Page-turning view for e-readers">Kindle</a></div>
+<main>
+<div id="kpn" hidden data-prev="/book-digest/cloud-native-spring-in-action/cnsa-08-reactive-spring-resilience-and-scalability/" data-pl="chapter" data-next="/book-digest/cloud-native-spring-in-action/cnsa-10-event-driven-applications-and-functions/" data-nl="chapter"></div><h1 id="cloud-native-spring-in-action-9-api-gateway-and-circuit-breakers">Cloud Native Spring in Action 9: API Gateway and Circuit Breakers</h1>
+<p>Source: Thomas Vitale, <em>Cloud Native Spring in Action</em> (Manning, 2023), chapter 9. Previous: <a href="/book-digest/cloud-native-spring-in-action/cnsa-08-reactive-spring-resilience-and-scalability/">Cloud Native Spring in Action 8: Reactive Spring, Resilience and Scalability</a>. Next: <a href="/book-digest/cloud-native-spring-in-action/cnsa-10-event-driven-applications-and-functions/">Cloud Native Spring in Action 10: Event-Driven Applications and Functions</a>.</p>
+<div class="callout c-abstract"><div class="callout-title">Takeaways</div><div class="callout-body">
+<ul>
+<li>An <strong>API gateway</strong> is one entry point that hides internal APIs from clients and handles cross-cutting concerns (security, monitoring, resilience). Its costs: another component to run, an extra network hop, and a single point of failure unless replicated.</li>
+<li><strong>Spring Cloud Gateway</strong> (built on WebFlux and Reactor) works with <strong>routes</strong> (ID, predicates, URI, filters). <strong>Predicates</strong> match requests; <strong>filters</strong> change requests before forwarding and responses after.</li>
+<li>A <strong>circuit breaker</strong> (Spring Cloud Circuit Breaker with Resilience4J) stops calls to a failing service: closed, open, half-open. A fallback URI degrades gracefully.</li>
+<li>The <strong>RequestRateLimiter</strong> filter uses a <strong>token bucket</strong> stored in <strong>Redis</strong>, so all gateway replicas share one count; excess requests get <strong>429</strong>.</li>
+<li>Apps stay stateless by keeping state in data services: <strong>Spring Session Data Redis</strong> stores web sessions. A Kubernetes <strong>Ingress</strong>, enforced by an <strong>ingress controller</strong>, lets external traffic into the cluster.</li>
+</ul>
+</div></div>
+<h2 id="introduction">Introduction</h2>
+<ul>
+<li>The chapter adds <strong>Edge Service</strong> (an API gateway) and <strong>Redis</strong> to Polar Bookshop, then exposes the system outside Kubernetes with an Ingress.</li>
+</ul>
+<p><img src="/book-digest/cloud-native-spring-in-action/img/cnsa-09-architecture.svg" alt="Polar Bookshop after chapter 9" loading="lazy" /></p>
+<h2 id="9-1-edge-servers-and-spring-cloud-gateway">9.1 Edge servers and Spring Cloud Gateway</h2>
+<ul>
+<li>What an API gateway gives you:
+<ul>
+<li><strong>decoupling</strong>: clients see a stable public API while internal services split, merge or change;</li>
+<li><strong>monolith strangler</strong>: during a migration to microservices it wraps legacy apps, so clients do not notice the move;</li>
+<li><strong>backend-for-frontend</strong>: a tailored API per client type (single-page app, mobile, desktop, IoT);</li>
+<li><strong>API composition</strong>: query and join data from several services (for example with Spring for GraphQL);</li>
+<li><strong>routing</strong> like a reverse proxy, so a client needs one host and fewer calls.</li>
+</ul>
+</li>
+<li>An <strong>edge server</strong> is an app at the system's edge that implements a gateway plus cross-cutting concerns:
+<ul>
+<li>circuit breakers, retries and timeouts towards internal services;</li>
+<li>quotas on ingress traffic (for example by membership level: basic, premium, pro);</li>
+<li>authentication and authorisation, passing tokens downstream (chapters 11 and 12).</li>
+</ul>
+</li>
+<li>Costs:
+<ul>
+<li>one more component to build, deploy and manage;</li>
+<li>an extra network hop, which adds latency (usually small);</li>
+<li>a single point of failure: deploy <strong>at least two replicas</strong>, as for Config Service in chapter 4.</li>
+</ul>
+</li>
+<li>Being reactive, Spring Cloud Gateway scales well under the high load typical at the edge.</li>
+</ul>
+<h3 id="9-1-1-bootstrapping-an-edge-server">9.1.1 Bootstrapping an edge server</h3>
+<ul>
+<li>The Initializr project has <code>spring-cloud-starter-gateway</code> and the test starter. It is a normal Spring Boot app (auto-configuration, embedded Netty, externalised configuration).</li>
+<li>Netty settings mirror chapter 8: port <strong>9000</strong>, <code>connection-timeout: 2s</code>, <code>idle-timeout: 15s</code>, graceful shutdown with a 15 s phase.</li>
+</ul>
+<div class="callout c-warning"><div class="callout-title">Version note: new gateway starter and properties</div><div class="callout-body">
+<p>Spring Cloud 2025.0 deprecated <code>spring-cloud-starter-gateway</code> in favour of <strong><code>spring-cloud-starter-gateway-server-webflux</code></strong> (there is now also a WebMVC variant) and moved properties from <code>spring.cloud.gateway.*</code> to <strong><code>spring.cloud.gateway.server.webflux.*</code></strong>. Spring Cloud 2025.1 (for Spring Boot 4) removed the deprecated artifacts. The chapter's property paths need the new prefix there.</p>
+</div></div>
+<h3 id="9-1-2-defining-routes-and-predicates">9.1.2 Defining routes and predicates</h3>
+<table>
+<thead>
+<tr>
+<th>Building block</th>
+<th>What it is</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Route</td>
+<td>unique ID, predicates, a URI to forward to, filters</td>
+</tr>
+<tr>
+<td>Predicate</td>
+<td>matches any part of the request: path, host, headers, query, cookies, body</td>
+</tr>
+<tr>
+<td>Filter</td>
+<td>changes the request before forwarding, or the response after</td>
+</tr>
+</tbody>
+</table>
+<ul>
+<li>The <strong>Gateway HandlerMapping</strong> matches a request to a route by its predicates, then the <strong>Gateway WebHandler</strong> runs it through the filter chains.</li>
+</ul>
+<p><img src="/book-digest/cloud-native-spring-in-action/img/cnsa-09-routing.svg" alt="How a request moves through Spring Cloud Gateway" loading="lazy" /></p>
+<ul>
+<li>Two routes in <code>application.yml</code>:
+<ul>
+<li><code>catalog-route</code>: <code>Path=/books/**</code> to <code>${CATALOG_SERVICE_URL:http://localhost:9001}/books</code>;</li>
+<li><code>order-route</code>: <code>Path=/orders/**</code> to <code>${ORDER_SERVICE_URL:http://localhost:9002}/orders</code>.</li>
+<li>The <code>${VAR:default}</code> form reads an environment variable with a fallback, an alternative to chapter 8's custom properties.</li>
+</ul>
+</li>
+<li>Built-in predicates include Cookie, Header, Host, Method, Path, Query and RemoteAddr; listed predicates combine with AND.</li>
+</ul>
+<div class="callout c-note"><div class="callout-title">Configuration versus Java/Kotlin DSL</div><div class="callout-body">
+<p>Routes in properties can change per environment and at runtime (for example via Config Server) without a rebuild. The DSL allows more complex routes, including OR and NOT, where properties allow only AND.</p>
+</div></div>
+<ul>
+<li>Trying it:
+<ul>
+<li>run Catalog and Order Service with Docker Compose, run Edge Service with <code>./gradlew bootRun</code>, then call <code>http :9000/books</code> and <code>http :9000/orders</code></li>
+<li>One host and port now reach both services.</li>
+</ul>
+</li>
+<li>The gateway forwards with Netty's HTTP client, so set timeouts under <code>spring.cloud.gateway.httpclient</code>: <code>connect-timeout: 2000</code> (ms) and <code>response-timeout: 5s</code>.</li>
+<li>The connection pool defaults to <strong>elastic</strong> (grows with load)
+<ul>
+<li>For more control, set <code>pool.type</code> to <code>fixed</code> (other values: <code>elastic</code>, <code>disabled</code>), plus <code>max-idle-time</code> (15s in the book) and <code>max-life-time</code> (60s).</li>
+</ul>
+</li>
+</ul>
+<h3 id="9-1-3-processing-requests-and-responses-through-filters">9.1.3 Processing requests and responses through filters</h3>
+<ul>
+<li>Filters are what make the gateway more than a proxy.
+<ul>
+<li><strong>Pre-filters</strong> can change request headers, apply rate limiting and circuit breaking, set retries and timeouts, or start an OAuth2 and OpenID Connect login.</li>
+<li><strong>Post-filters</strong> can set security headers or strip sensitive data from the response body.</li>
+</ul>
+</li>
+<li>The <strong>Retry</strong> filter as a <code>default-filters</code> entry (applies to every route):
+<ul>
+<li><code>retries: 3</code>, <code>methods: GET</code>, <code>series: SERVER_ERROR</code> (5xx only; a 404 is not worth retrying);</li>
+<li><code>exceptions</code>: <code>java.io.IOException</code>, <code>java.util.concurrent.TimeoutException</code>;</li>
+<li>backoff: <code>firstBackoff: 50ms</code>, a 500 ms maximum, <code>factor: 2</code>, <code>basedOnPreviousValue: false</code>.</li>
+<li>The delay is <code>firstBackoff * factor^n</code>; with <code>basedOnPreviousValue: true</code> it becomes <code>prevBackoff * factor</code>.</li>
+</ul>
+</li>
+<li>Retries help when a service is down for a moment. When it stays down, stop calling it: that is the circuit breaker.</li>
+</ul>
+<h2 id="9-2-fault-tolerance-with-spring-cloud-circuit-breaker-and-resilience4j">9.2 Fault tolerance with Spring Cloud Circuit Breaker and Resilience4J</h2>
+<ul>
+<li>A <strong>circuit breaker</strong> stops a failure in one component from cascading into those that depend on it
+<ul>
+<li>It cuts communication with the faulty component until it recovers, like an electrical breaker that opens the circuit to protect the house from an overload.</li>
+</ul>
+</li>
+<li>The states:
+<ul>
+<li><strong>closed</strong>: calls flow and each server error is recorded;</li>
+<li><strong>open</strong>: once failures pass a threshold the breaker trips. Calls fail at once, with an error or a fallback;</li>
+<li><strong>half-open</strong>: after a wait, a few trial calls go through. Success resets the breaker to closed; failure sends it back to open.</li>
+</ul>
+</li>
+</ul>
+<p><img src="/book-digest/cloud-native-spring-in-action/img/cnsa-09-circuit-states.svg" alt="Circuit breaker states" loading="lazy" /></p>
+<ul>
+<li>Compared with retries, an open breaker allows <strong>no</strong> calls at all
+<ul>
+<li>Like retries, it depends on a threshold and a timeout and can call a fallback: a default value, or for GET the last cached value.</li>
+</ul>
+</li>
+<li>Spring Cloud Circuit Breaker abstracts implementations; it offers reactive and non-reactive <strong>Resilience4J</strong>
+<ul>
+<li>Hystrix entered maintenance mode in 2018, and Resilience4J became the preferred choice</li>
+<li>Spring Cloud Gateway has a native <strong>CircuitBreaker</strong> filter.</li>
+</ul>
+</li>
+</ul>
+<h3 id="9-2-1-introducing-circuit-breakers">9.2.1 Introducing circuit breakers</h3>
+<ul>
+<li>Add <code>spring-cloud-starter-circuitbreaker-reactor-resilience4j</code>.</li>
+<li>Both routes get a CircuitBreaker filter (<code>catalogCircuitBreaker</code>, <code>orderCircuitBreaker</code>). Only the catalog route sets <code>fallbackUri: forward:/catalog-fallback</code>, to show both cases.</li>
+</ul>
+<h3 id="9-2-2-configuring-a-circuit-breaker-with-resilience4j">9.2.2 Configuring a circuit breaker with Resilience4J</h3>
+<ul>
+<li>Configure with Resilience4J properties or a <code>Customizer&lt;ReactiveResilience4JCircuitBreakerFactory&gt;</code> bean, per breaker or as defaults. The book's defaults:</li>
+</ul>
+<table>
+<thead>
+<tr>
+<th>Property</th>
+<th>Value</th>
+<th>Meaning</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>slidingWindowSize</code></td>
+<td>20</td>
+<td>calls recorded while closed; each new call drops the oldest</td>
+</tr>
+<tr>
+<td><code>failureRateThreshold</code></td>
+<td>50</td>
+<td>at 50% failures or more the breaker opens</td>
+</tr>
+<tr>
+<td><code>waitDurationInOpenState</code></td>
+<td>15000</td>
+<td>ms before moving to half-open</td>
+</tr>
+<tr>
+<td><code>permittedNumberOfCallsInHalfOpenState</code></td>
+<td>5</td>
+<td>trial calls; 50% failures reopen it</td>
+</tr>
+<tr>
+<td><code>timelimiter.timeoutDuration</code></td>
+<td>5s</td>
+<td>required time limiter</td>
+</tr>
+</tbody>
+</table>
+<ul>
+<li>The Resilience4J time limiter <strong>takes precedence</strong> over the gateway's <code>response-timeout</code>.</li>
+</ul>
+<h3 id="9-2-3-defining-fallback-rest-apis-with-spring-webflux">9.2.3 Defining fallback REST APIs with Spring WebFlux</h3>
+<ul>
+<li>Fallback endpoints are written as a <strong>router function</strong>:
+<ul>
+<li>a <code>RouterFunction&lt;ServerResponse&gt;</code> bean built with <code>RouterFunctions.route()</code></li>
+<li>Because Retry also applies to the route, the fallback runs too when all retries fail.</li>
+</ul>
+</li>
+</ul>
+<pre class="hl"><code><span class="c1">// FallbackRoutes.java (illustrative)</span>
+<span class="nd">@Configuration</span>
+<span class="kd">public</span><span class="w"> </span><span class="kd">class</span> <span class="nc">FallbackRoutes</span>
+<span class="p">{</span>
+<span class="w">    </span><span class="nd">@Bean</span>
+<span class="w">    </span><span class="kd">public</span><span class="w"> </span><span class="n">RouterFunction</span><span class="o">&lt;</span><span class="n">ServerResponse</span><span class="o">&gt;</span><span class="w"> </span><span class="nf">fallbackRouter</span><span class="p">()</span>
+<span class="w">    </span><span class="p">{</span>
+<span class="w">        </span><span class="k">return</span><span class="w"> </span><span class="n">RouterFunctions</span><span class="p">.</span><span class="na">route</span><span class="p">()</span>
+<span class="w">            </span><span class="p">.</span><span class="na">GET</span><span class="p">(</span><span class="s">"/items-fallback"</span><span class="p">,</span><span class="w"> </span><span class="n">request</span><span class="w"> </span><span class="o">-&gt;</span><span class="w"> </span><span class="n">ServerResponse</span><span class="p">.</span><span class="na">ok</span><span class="p">().</span><span class="na">body</span><span class="p">(</span><span class="n">Mono</span><span class="p">.</span><span class="na">just</span><span class="p">(</span><span class="s">""</span><span class="p">),</span><span class="w"> </span><span class="n">String</span><span class="p">.</span><span class="na">class</span><span class="p">))</span>
+<span class="w">            </span><span class="p">.</span><span class="na">POST</span><span class="p">(</span><span class="s">"/items-fallback"</span><span class="p">,</span><span class="w"> </span><span class="n">request</span><span class="w"> </span><span class="o">-&gt;</span><span class="w"> </span><span class="n">ServerResponse</span><span class="p">.</span><span class="na">status</span><span class="p">(</span><span class="n">HttpStatus</span><span class="p">.</span><span class="na">SERVICE_UNAVAILABLE</span><span class="p">).</span><span class="na">build</span><span class="p">())</span>
+<span class="w">            </span><span class="p">.</span><span class="na">build</span><span class="p">();</span>
+<span class="w">    </span><span class="p">}</span>
+<span class="p">}</span>
+</code></pre>
+<ul>
+<li>The book returns an empty string for GET and <strong>503</strong> for POST to keep it simple. Real fallbacks might throw a custom exception for the client to handle, or return the last cached value.</li>
+</ul>
+<h3 id="9-2-4-combining-circuit-breakers-retries-and-time-limiters">9.2.4 Combining circuit breakers, retries and time limiters</h3>
+<ul>
+<li>Order matters
+<ul>
+<li>The gateway applies the <strong>TimeLimiter</strong> (or HTTP client timeout) first, then the <strong>CircuitBreaker</strong>, and finally <strong>Retry</strong></li>
+<li>A <strong>rate limiter</strong>, when present, runs before all of them and rejects over-limit requests at once.</li>
+</ul>
+</li>
+</ul>
+<p><img src="/book-digest/cloud-native-spring-in-action/img/cnsa-09-pattern-order.svg" alt="Order of the resilience patterns" loading="lazy" /></p>
+<ul>
+<li>The book tests with Apache Benchmark (<code>ab</code>) with both downstream services stopped and <code>io.github.resilience4j</code> logging at DEBUG.</li>
+<li><strong>21 POST requests to <code>/orders</code></strong> (no retry for POST, no fallback):
+<ul>
+<li>all 21 fail;</li>
+<li>the first 20 each log an <code>ERROR</code> event;</li>
+<li>at the 20th, <code>FAILURE_RATE_EXCEEDED</code>, then <code>STATE_TRANSITION</code> from CLOSED to OPEN;</li>
+<li>the 21st logs <code>NOT_PERMITTED</code> and never reaches Order Service.</li>
+</ul>
+</li>
+<li><strong>21 GET requests to <code>/books</code></strong> (fresh restart): the breaker behaves the same, but all 21 succeed for the client because they go to the fallback.
+<ul>
+<li>No retries happen: a stopped service raises <code>ConnectException</code>, which is not in the Retry filter's exception list.</li>
+</ul>
+</li>
+<li>Monitor breakers in production; chapter 13 exports their state as Prometheus metrics for Grafana. The author's Spring I/O 2022 talk is at <a href="http://mng.bz/z55A" target="_blank" rel="noopener noreferrer">http://mng.bz/z55A</a>.</li>
+</ul>
+<h2 id="9-3-request-rate-limiting-with-spring-cloud-gateway-and-redis">9.3 Request rate limiting with Spring Cloud Gateway and Redis</h2>
+<ul>
+<li><strong>Rate limiting</strong> controls the rate of traffic sent or received.</li>
+</ul>
+<table>
+<thead>
+<tr>
+<th>Kind</th>
+<th>Limits</th>
+<th>Use</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Client-side</td>
+<td>requests you send to a downstream service</td>
+<td>third-party or pay-per-use APIs, to avoid charges above your plan</td>
+</tr>
+<tr>
+<td>Server-side</td>
+<td>requests you accept from callers</td>
+<td>at the gateway, to protect the system from overload and DoS; per-tier limits (basic, premium, enterprise)</td>
+</tr>
+</tbody>
+</table>
+<ul>
+<li>For calls to your <strong>own</strong> services, a <strong>bulkhead</strong> (a limit on concurrent requests, queueing the rest) fits better than a rate limiter
+<ul>
+<li>An <strong>adaptive bulkhead</strong> adjusts that limit by algorithm as the infrastructure scales.</li>
+</ul>
+</li>
+<li>Over-limit requests get <strong>HTTP 429 Too Many Requests</strong>. The limit can be keyed per session, IP address, user or tenant.</li>
+<li>Resilience4J offers client-side rate limiters and bulkheads; Spring Cloud Gateway offers the server-side rate limiter.</li>
+</ul>
+<h3 id="9-3-1-running-redis-as-a-container">9.3.1 Running Redis as a container</h3>
+<ul>
+<li>Why not count in memory? Each replica would see only its own traffic, so a limit of 10 requests per second would become 10 per second <strong>per instance</strong>. A shared data service fixes that.</li>
+<li><strong>Redis</strong> is an in-memory store used as a cache, message broker or database. Compose adds <code>polar-redis</code> (<code>redis:7.0</code>, port 6379).</li>
+</ul>
+<h3 id="9-3-2-integrating-spring-with-redis">9.3.2 Integrating Spring with Redis</h3>
+<ul>
+<li>Add <code>spring-boot-starter-data-redis-reactive</code>. The book configures <code>spring.redis.host</code>, <code>port</code>, <code>connect-timeout: 2s</code> and <code>timeout: 1s</code>.</li>
+</ul>
+<div class="callout c-warning"><div class="callout-title">Version note: Redis property prefix</div><div class="callout-body">
+<p>Spring Boot 3.0 renamed <code>spring.redis.*</code> to <strong><code>spring.data.redis.*</code></strong>. With the old prefix on Boot 3 or 4, the settings are ignored and the defaults apply.</p>
+</div></div>
+<h3 id="9-3-3-configuring-a-request-rate-limiter">9.3.3 Configuring a request rate limiter</h3>
+<ul>
+<li><code>RequestRateLimiter</code> on Redis uses the <strong>token bucket</strong> algorithm:
+<ul>
+<li>each key gets a bucket that tokens drip into at the <strong>replenish rate</strong>;</li>
+<li>the bucket holds at most the <strong>burst capacity</strong>;</li>
+<li>each request takes tokens; an empty bucket means the request is refused until more tokens arrive.</li>
+</ul>
+</li>
+<li>The book's settings: <code>replenishRate: 10</code>, <code>burstCapacity: 20</code>, <code>requestedTokens: 1</code>.
+<ul>
+<li>A spike of up to 20 requests in a second passes.</li>
+<li>Because refilling is slower than the burst, a second spike right after the first loses requests to 429s.</li>
+</ul>
+</li>
+<li>Stripe's article on the token bucket is recommended: <a href="https://stripe.com/blog/rate-limiters" target="_blank" rel="noopener noreferrer">https://stripe.com/blog/rate-limiters</a>.</li>
+</ul>
+<p><img src="/book-digest/cloud-native-spring-in-action/img/cnsa-09-token-bucket.svg" alt="Token bucket in the Redis rate limiter" loading="lazy" /></p>
+<div class="callout c-warning"><div class="callout-title">Listing 9.14 as printed</div><div class="callout-body">
+<p>The <code>default-filters</code> entry lacks the <code>-</code> list marker before <code>name: RequestRateLimiter</code>, and <code>args</code> is indented under <code>name</code>. As printed it is not the list form of listing 9.5; use <code>- name: RequestRateLimiter</code> with <code>args</code> aligned under <code>name</code>.</p>
+</div></div>
+<ul>
+<li>No rule gives the right numbers: start from requirements, analyse production traffic, tune, and keep monitoring.</li>
+<li>If Redis goes down, the gateway keeps serving but <strong>rate limiting is off</strong> until Redis returns.</li>
+<li>A <strong><code>KeyResolver</code></strong> bean picks the bucket. The default is the authenticated user; until chapter 11, a resolver returning the constant <code>&quot;anonymous&quot;</code> puts every request in one bucket.</li>
+<li>Responses carry headers such as <code>X-RateLimit-Burst-Capacity: 20</code> and <code>X-RateLimit-Remaining: 19</code>. Hide or rename them via <code>spring.cloud.gateway.redis-rate-limiter</code> if they would help an attacker.</li>
+</ul>
+<h2 id="9-4-distributed-session-management-with-redis">9.4 Distributed session management with Redis</h2>
+<ul>
+<li>Cloud native apps are scaled in and out, so in-memory state is lost
+<ul>
+<li>The applications stay <strong>stateless</strong> and keep state in data services: PostgreSQL for books and orders, Redis for rate-limit counters.</li>
+</ul>
+</li>
+<li>Sessions follow the same rule. Once chapter 11 adds login at the edge, session data kept in one instance would force users to log in again whenever a request hits a different replica.</li>
+<li>In production, use the cloud provider's managed PostgreSQL and Redis for availability, replication and durability.</li>
+</ul>
+<h3 id="9-4-1-handling-sessions-with-spring-session-data-redis">9.4.1 Handling sessions with Spring Session Data Redis</h3>
+<ul>
+<li><strong>Spring Session</strong> stores sessions in memory by default. <strong>Spring Session Data Redis</strong> moves them to Redis, so they survive restarts and every instance shares them.</li>
+<li>Add <code>spring-session-data-redis</code> and Testcontainers <code>junit-jupiter</code> (1.17.3 via BOM in the book).</li>
+<li>Configuration: <code>spring.session.store-type: redis</code>, <code>timeout: 10m</code> (default 30 minutes), <code>redis.namespace: polar:edge</code> as the key prefix.</li>
+<li>Add the <strong><code>SaveSession</code></strong> default filter so the session is saved to Redis <strong>before</strong> a request is forwarded
+<ul>
+<li>That matters once Spring Security is combined with Spring Session (chapters 11 and 12).</li>
+</ul>
+</li>
+<li>The test loads the full context against a Redis <code>GenericContainer</code> (<code>redis:7.0</code>, port 6379), passing its host and mapped port via <code>@DynamicPropertySource</code>
+<ul>
+<li>Set <code>spring.session.store-type: none</code> to turn Redis sessions off in tests.</li>
+</ul>
+</li>
+</ul>
+<div class="callout c-note"><div class="callout-title">Version note</div><div class="callout-body">
+<p><code>spring.session.store-type</code> was removed in Spring Boot 3.0, which picks the store from the classpath (unverified). The Redis keys follow the <code>spring.data.redis.*</code> rename above. Testcontainers wiring can use <code>@ServiceConnection</code> (Boot 3.1+).</p>
+</div></div>
+<div class="callout c-note"><div class="callout-title">Polar Labs</div><div class="callout-body">
+<p>Give Edge Service a Config Client, Buildpacks packaging and a commit-stage workflow, Deployment and Service manifests, and a Tiltfile. Backing services (PostgreSQL and Redis) are in <code>Chapter09/09-end/polar-deployment/kubernetes/platform/development</code>, applied with <code>kubectl apply -f services</code>.</p>
+</div></div>
+<h2 id="9-5-managing-external-access-with-kubernetes-ingress">9.5 Managing external access with Kubernetes Ingress</h2>
+<ul>
+<li>Inside the cluster, Edge Service is reachable only via its <strong>ClusterIP</strong> Service. <code>kubectl port-forward</code> (chapter 7) suits development, not production.</li>
+</ul>
+<h3 id="9-5-1-ingress-api-and-ingress-controller">9.5.1 Ingress API and ingress controller</h3>
+<table>
+<thead>
+<tr>
+<th>Option</th>
+<th>How it works</th>
+<th>Limits</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Service type <code>LoadBalancer</code></td>
+<td>the cloud provisions a load balancer with a public IP</td>
+<td>one IP per exposed service; no extra network configuration such as TLS termination</td>
+</tr>
+<tr>
+<td>Ingress</td>
+<td>one external IP routes to many services; load balancing, name-based hosts, TLS termination</td>
+<td>needs an ingress controller</td>
+</tr>
+</tbody>
+</table>
+<ul>
+<li>You could handle TLS and routing for everything in Edge Service with Spring. On Kubernetes, the book prefers handling them at the <strong>platform</strong> level to keep apps simpler.</li>
+<li>An <strong>Ingress</strong> only declares routing and TLS
+<ul>
+<li>An <strong>ingress controller</strong> enforces it</li>
+<li>Kubernetes ships none by default; options are built on reverse proxies such as NGINX, HAProxy or Envoy (Ambassador Emissary, Contour, Ingress NGINX).</li>
+</ul>
+</li>
+<li>The book uses <strong>Ingress NGINX</strong> (maintained by the Kubernetes project), not F5's commercial NGINX Controller.</li>
+<li>Local setup:
+<ol>
+<li>start the cluster: <code>minikube start --cpus 2 --memory 4g --driver docker --profile polar</code>;</li>
+<li>enable the add-on: <code>minikube addons enable ingress --profile polar</code>;</li>
+<li>inspect it: <code>kubectl get all -n ingress-nginx</code>.</li>
+</ol>
+</li>
+<li>A <strong>namespace</strong> isolates groups of resources in one cluster. Polar apps stay in <code>default</code>; platform services such as Ingress NGINX get their own.</li>
+<li>The book's <code>create-cluster.sh</code> and <code>destroy-cluster.sh</code> scripts automate this.</li>
+</ul>
+<div class="callout c-warning"><div class="callout-title">Ingress NGINX is retired</div><div class="callout-body">
+<p>On 11 November 2025 the Kubernetes project announced the retirement of Ingress NGINX for lack of maintainers. Best-effort maintenance ended in March 2026, after which there are no further releases or security fixes. The project recommends moving to the <strong>Gateway API</strong> or another Ingress controller; none of the alternatives is a drop-in replacement. Existing installs keep working.</p>
+</div></div>
+<h3 id="9-5-2-working-with-ingress-objects">9.5.2 Working with Ingress objects</h3>
+<ul>
+<li>Edge Service owns application routing
+<ul>
+<li>the Ingress owns infrastructure and networking. Developers maintain the gateway while a platform team manages the controller (perhaps with a service mesh such as Linkerd or Istio).</li>
+</ul>
+</li>
+<li>Reaching the cluster locally:
+<ul>
+<li>on Linux, use <code>minikube ip --profile polar</code> (for example 192.168.49.2);</li>
+<li>on macOS and Windows with the Docker driver, run <code>minikube tunnel --profile polar</code> and use 127.0.0.1. Keep it running; it may ask for your password.</li>
+</ul>
+</li>
+<li>The <code>polar-ingress</code> manifest (<code>networking.k8s.io/v1</code>, <code>ingressClassName: nginx</code>) has one rule: path <code>/</code> with <code>pathType: Prefix</code> goes to Service <code>edge-service</code> on port 80.</li>
+<li>After <code>kubectl apply -f k8s</code>, <code>kubectl get ingress</code> lists it
+<ul>
+<li><code>http 127.0.0.1/books</code> returns <strong>200 with an empty body</strong>: Catalog Service is not deployed, so the fallback answers, which proves the Ingress works.</li>
+</ul>
+</li>
+</ul>
+<h2 id="summary-points">Summary points</h2>
+<ul>
+<li>An API gateway decouples internal services from the external API and centralises security, monitoring and resilience.</li>
+<li>Spring Cloud Gateway is reactive and integrates with Spring Security, Spring Cloud Circuit Breaker and Spring Session.</li>
+<li>Routes combine an ID, predicates, a URI and filters.</li>
+<li>Retry, RequestRateLimiter (with Redis) and CircuitBreaker (with Resilience4J time limiters and fallbacks) are filters.</li>
+<li>Apps stay stateless; PostgreSQL and Redis hold the state.</li>
+<li>An Ingress manages external access to the cluster, enforced by an ingress controller.</li>
+</ul>
+<details class="callout c-note"><summary>Terms to carry forward</summary><div class="callout-body">
+<ul>
+<li><strong>API gateway, edge server, backend-for-frontend, API composition, monolith strangler</strong>.</li>
+<li><strong>Route, predicate, filter, default filter, pre-filter, post-filter</strong>.</li>
+<li><strong>Circuit breaker (closed, open, half-open), time limiter, fallback</strong>.</li>
+<li><strong>Rate limiter (client-side, server-side), token bucket, replenish rate, burst capacity, KeyResolver, bulkhead, adaptive bulkhead</strong>.</li>
+<li><strong>Spring Session, SaveSession</strong>.</li>
+<li><strong>Ingress, ingress controller, LoadBalancer Service, namespace, TLS termination, Gateway API</strong>.</li>
+</ul>
+</div></details>
+<h2 id="q-a">Q&amp;A</h2>
+<h2 id="source">Source</h2>
+<ul>
+<li>Thomas Vitale, <em>Cloud Native Spring in Action</em> (Manning Publications, 2023, ISBN 9781617298424), chapter 9: <a href="https://learning.oreilly.com/library/view/cloud-native-spring/9781617298424/OEBPS/Text/09.htm" target="_blank" rel="noopener noreferrer">https://learning.oreilly.com/library/view/cloud-native-spring/9781617298424/OEBPS/Text/09.htm</a></li>
+<li>Spring Cloud Gateway:
+<ul>
+<li><a href="https://spring.io/projects/spring-cloud-gateway" target="_blank" rel="noopener noreferrer">https://spring.io/projects/spring-cloud-gateway</a></li>
+<li>starter reference: <a href="https://docs.spring.io/spring-cloud-gateway/reference/spring-cloud-gateway-server-webflux/starter.html" target="_blank" rel="noopener noreferrer">https://docs.spring.io/spring-cloud-gateway/reference/spring-cloud-gateway-server-webflux/starter.html</a></li>
+</ul>
+</li>
+<li>Spring Cloud 2025.0.0 release (gateway starter and property changes): <a href="https://spring.io/blog/2025/05/29/spring-cloud-2025-0-0-is-abvailable" target="_blank" rel="noopener noreferrer">https://spring.io/blog/2025/05/29/spring-cloud-2025-0-0-is-abvailable</a>
+<ul>
+<li>2025.1.0 release: <a href="https://spring.io/blog/2025/11/25/spring-cloud-2025-1-0-aka-oakwood-has-been-released/" target="_blank" rel="noopener noreferrer">https://spring.io/blog/2025/11/25/spring-cloud-2025-1-0-aka-oakwood-has-been-released/</a></li>
+</ul>
+</li>
+<li>Resilience4J: <a href="https://resilience4j.readme.io" target="_blank" rel="noopener noreferrer">https://resilience4j.readme.io</a></li>
+<li>Reactor Netty docs: <a href="https://projectreactor.io/docs" target="_blank" rel="noopener noreferrer">https://projectreactor.io/docs</a></li>
+<li>Apache Benchmark: <a href="https://httpd.apache.org/docs/2.4/programs/ab.html" target="_blank" rel="noopener noreferrer">https://httpd.apache.org/docs/2.4/programs/ab.html</a></li>
+<li>Paul Tarjan, &quot;Scaling your API with rate limiters&quot; (Stripe): <a href="https://stripe.com/blog/rate-limiters" target="_blank" rel="noopener noreferrer">https://stripe.com/blog/rate-limiters</a></li>
+<li>Redis: <a href="https://redis.com" target="_blank" rel="noopener noreferrer">https://redis.com</a></li>
+<li>Spring Boot 3.0 migration guide (<code>spring.data.redis</code>): <a href="https://github.com/spring-projects/spring-boot/wiki/Spring-Boot-3.0-Migration-Guide" target="_blank" rel="noopener noreferrer">https://github.com/spring-projects/spring-boot/wiki/Spring-Boot-3.0-Migration-Guide</a></li>
+<li>Kubernetes Ingress: <a href="https://kubernetes.io/docs/concepts/services-networking/ingress/" target="_blank" rel="noopener noreferrer">https://kubernetes.io/docs/concepts/services-networking/ingress/</a> ; Ingress NGINX: <a href="https://github.com/kubernetes/ingress-nginx" target="_blank" rel="noopener noreferrer">https://github.com/kubernetes/ingress-nginx</a></li>
+<li>Ingress NGINX retirement (Kubernetes blog, 11 November 2025):
+<ul>
+<li><a href="https://kubernetes.io/blog/2025/11/11/ingress-nginx-retirement/" target="_blank" rel="noopener noreferrer">https://kubernetes.io/blog/2025/11/11/ingress-nginx-retirement/</a></li>
+<li>follow-up statement (29 January 2026): <a href="https://kubernetes.io/blog/2026/01/29/ingress-nginx-statement/" target="_blank" rel="noopener noreferrer">https://kubernetes.io/blog/2026/01/29/ingress-nginx-statement/</a></li>
+</ul>
+</li>
+<li>Book code: <a href="https://github.com/ThomasVitale/cloud-native-spring-in-action" target="_blank" rel="noopener noreferrer">https://github.com/ThomasVitale/cloud-native-spring-in-action</a></li>
+<li>Own-words summary, read in O'Reilly online
+<ul>
+<li>code shown as one short generic illustration, not the book's listings. Figures 9.1 and 9.6 combined and redrawn, 9.3 to 9.5 redrawn</li>
+<li>the token bucket diagram drawn from section 9.3.3</li>
+<li>figure 9.2 (Initializr screenshot) described in text.</li>
+</ul>
+</li>
+</ul>
+<h2 id="related">Related</h2>
+<ul>
+<li><a href="/book-digest/cloud-native-spring-in-action/cnsa-08-reactive-spring-resilience-and-scalability/">Cloud Native Spring in Action 8: Reactive Spring, Resilience and Scalability</a></li>
+<li><a href="/book-digest/cloud-native-spring-in-action/cnsa-10-event-driven-applications-and-functions/">Cloud Native Spring in Action 10: Event-Driven Applications and Functions</a></li>
+<li><a href="/book-digest/cloud-native-spring-in-action/cnsa-07-kubernetes-fundamentals-for-spring-boot/">Cloud Native Spring in Action 7: Kubernetes Fundamentals for Spring Boot</a></li>
+<li><a href="/book-digest/release-it/">Release It: contents</a></li>
+</ul>
+<nav class="pager"><a href="/book-digest/cloud-native-spring-in-action/cnsa-08-reactive-spring-resilience-and-scalability/">&larr; Cloud Native Spring in Action 8: Reactive Spring, Resilience and Scalability</a><a href="/book-digest/cloud-native-spring-in-action/">Contents</a><a href="/book-digest/cloud-native-spring-in-action/cnsa-10-event-driven-applications-and-functions/">Cloud Native Spring in Action 10: Event-Driven Applications and Functions &rarr;</a></nav></main>
+<style>
+main img{cursor:zoom-in}
+#zb{position:fixed;inset:0;background:rgba(0,0,0,.92);z-index:9999;display:none;touch-action:none;overflow:hidden}
+#zb img{position:absolute;left:0;top:0;transform-origin:0 0;max-width:none;background:#fff;border-radius:6px;user-select:none;-webkit-user-drag:none;cursor:grab}
+#zx{position:fixed;top:10px;right:12px;z-index:10000;display:none;font:600 15px system-ui;color:#fff;background:rgba(255,255,255,.18);border:0;border-radius:20px;padding:8px 14px}
+</style>
+<div id="zb"></div><button id="zx" aria-label="Close">Close</button>
+<script>
+(function(){
+var zb=document.getElementById('zb'),zx=document.getElementById('zx'),im=null,s=1,x=0,y=0,mn=1,P={},d0=0,s0=1,last=0,moved=false;
+function ap(){im.style.transform='translate('+x+'px,'+y+'px) scale('+s+')';}
+function fit(){var W=zb.clientWidth,H=zb.clientHeight,w=im.naturalWidth||W,h=im.naturalHeight||H;mn=Math.min(W/w,H/h,1);im.style.width=w+'px';im.style.height=h+'px';s=mn;x=(W-w*s)/2;y=(H-h*s)/2;ap();}
+function clamp(){var W=zb.clientWidth,H=zb.clientHeight,w=im.naturalWidth*s,h=im.naturalHeight*s;x=w<=W?(W-w)/2:Math.min(0,Math.max(W-w,x));y=h<=H?(H-h)/2:Math.min(0,Math.max(H-h,y));}
+function zoomAt(cx,cy,ns){ns=Math.max(mn,Math.min(ns,mn*8));x=cx-(cx-x)*ns/s;y=cy-(cy-y)*ns/s;s=ns;clamp();ap();}
+function open(src,alt){im=new Image();im.alt=alt||'';im.draggable=false;zb.innerHTML='';zb.appendChild(im);zb.style.display='block';zx.style.display='block';document.body.style.overflow='hidden';im.onload=fit;im.src=src;if(im.complete&&im.naturalWidth)fit();}
+function close(){zb.style.display='none';zx.style.display='none';zb.innerHTML='';document.body.style.overflow='';P={};}
+document.addEventListener('click',function(e){var t=e.target;if(t.tagName==='IMG'&&t.closest('main')&&zb.style.display!=='block'){e.preventDefault();open(t.currentSrc||t.src,t.alt);}});
+zx.addEventListener('click',close);
+document.addEventListener('keydown',function(e){if(e.key==='Escape')close();});
+zb.addEventListener('wheel',function(e){e.preventDefault();zoomAt(e.clientX,e.clientY,s*(e.deltaY<0?1.15:1/1.15));},{passive:false});
+zb.addEventListener('pointerdown',function(e){zb.setPointerCapture(e.pointerId);P[e.pointerId]={x:e.clientX,y:e.clientY};moved=false;var k=Object.keys(P);if(k.length===2){var a=P[k[0]],b=P[k[1]];d0=Math.hypot(a.x-b.x,a.y-b.y);s0=s;}});
+zb.addEventListener('pointermove',function(e){if(!P[e.pointerId])return;var k=Object.keys(P),o=P[e.pointerId];if(k.length===1){x+=e.clientX-o.x;y+=e.clientY-o.y;if(Math.abs(e.clientX-o.x)+Math.abs(e.clientY-o.y)>2)moved=true;P[e.pointerId]={x:e.clientX,y:e.clientY};clamp();ap();}else if(k.length===2){P[e.pointerId]={x:e.clientX,y:e.clientY};var a=P[k[0]],b=P[k[1]];moved=true;zoomAt((a.x+b.x)/2,(a.y+b.y)/2,s0*Math.hypot(a.x-b.x,a.y-b.y)/d0);}});
+function up(e){if(!P[e.pointerId])return;var wasOne=Object.keys(P).length===1;delete P[e.pointerId];if(wasOne&&!moved){var n=Date.now();if(n-last<300){zoomAt(e.clientX,e.clientY,s>mn*1.5?mn:mn*3);last=0;}else last=n;}}
+zb.addEventListener('pointerup',up);zb.addEventListener('pointercancel',function(e){delete P[e.pointerId];});
+})();
+</script>
+<script>
+(function(){var d=document.documentElement,b=document.getElementById('th');if(!b)return;
+var mq=window.matchMedia?matchMedia('(prefers-color-scheme: dark)'):null;
+function cur(){return d.getAttribute('data-theme')||(mq&&mq.matches?'dark':'light');}
+function lab(){b.textContent=cur()==='dark'?'Light':'Dark';}
+b.addEventListener('click',function(){var n=cur()==='dark'?'light':'dark';d.setAttribute('data-theme',n);try{localStorage.setItem('theme',n);}catch(e){}lab();});
+if(mq&&mq.addEventListener)mq.addEventListener('change',lab);lab();})();
+</script>
+<script>
+(function(){
+var h=document.documentElement;
+if(!/(^|\s)k(\s|$)/.test(h.className))return;
+try{
+var main=document.querySelector('main');if(!main)return;
+var G=32,W=0,PH=0,pg=0,np=1,fs=1.25,KEY='kpg:'+location.pathname,tm=null;
+function ls(k,v){try{if(v===undefined)return localStorage.getItem(k);localStorage.setItem(k,v);}catch(e){}return null;}
+var s0=parseFloat(ls('kfs'));if(s0>0.8&&s0<2.6)fs=s0;
+var kpn=main.querySelector('#kpn'),dP=kpn?kpn.getAttribute('data-prev'):'',dN=kpn?kpn.getAttribute('data-next'):'',lP=kpn?kpn.getAttribute('data-pl'):'',lN=kpn?kpn.getAttribute('data-nl'):'';
+var kp=document.createElement('div');kp.id='kp';
+while(main.firstChild)kp.appendChild(main.firstChild);
+main.appendChild(kp);
+var f=document.createElement('div');f.id='kf';
+// One bar at the top, so the whole screen below it is for reading: the site's own links (Index, Contents) first, then the page controls
+var nav='',tl=document.querySelectorAll('.top a.btn');
+for(var t=0;t<tl.length;t++){if(tl[t].id==='kt'||tl[t].getAttribute('aria-label'))continue;nav+='<a href="'+tl[t].getAttribute('href')+'">'+(tl[t].textContent||'').replace(/^\s*\u2630\s*/,'')+'</a>';}
+f.innerHTML=nav+'<button id="kfm" type="button">A&minus;</button><button id="kfp" type="button">A+</button><button id="kpv" type="button">&lsaquo; Back</button><span id="kn">1 / 1</span><button id="knx" type="button">Next &rsaquo;</button><a href="?kindle=0">Exit</a>';
+main.parentNode.insertBefore(f,main);
+h.className+=' kp';
+var kn=document.getElementById('kn'),bp=document.getElementById('kpv'),bn=document.getElementById('knx');
+function lay(keep){
+  var fr=np>1?pg/(np-1):0;
+  document.body.style.height=window.innerHeight+'px';
+  document.body.style.fontSize=fs+'em';
+  var cs=getComputedStyle(main);
+  W=Math.floor(main.clientWidth-parseFloat(cs.paddingLeft)-parseFloat(cs.paddingRight));
+  PH=Math.floor(main.clientHeight-parseFloat(cs.paddingTop)-parseFloat(cs.paddingBottom));
+  if(W<100||PH<100)return;
+  kp.style.width=W+'px';kp.style.height=PH+'px';
+  kp.style.webkitColumnWidth=W+'px';kp.style.columnWidth=W+'px';
+  kp.style.webkitColumnGap=G+'px';kp.style.columnGap=G+'px';
+  var im=kp.getElementsByTagName('img');
+  for(var i=0;i<im.length;i++)im[i].style.maxHeight=(PH-12)+'px';
+  var r0=kp.getBoundingClientRect().left,le=kp.lastElementChild,rt=le?le.getBoundingClientRect().right-r0:0;
+  var w=Math.max(kp.scrollWidth,rt);
+  np=Math.max(1,Math.ceil((w+G-4)/(W+G)));
+  pg=keep===false?pg:Math.round(fr*(np-1));
+  pg=Math.max(0,Math.min(np-1,pg));
+}
+function show(){
+  var tx='translateX('+(-pg*(W+G))+'px)';
+  kp.style.webkitTransform=tx;kp.style.transform=tx;
+  kn.textContent=(pg+1)+' / '+np;
+  bp.disabled=pg<=0&&!dP;bn.disabled=pg>=np-1&&!dN;
+  bp.innerHTML=(pg<=0&&dP)?'&lsaquo; Previous '+lP:'&lsaquo; Back';
+  bn.innerHTML=(pg>=np-1&&dN)?'Next '+lN+' &rsaquo;':'Next &rsaquo;';
+  main.scrollLeft=0;main.scrollTop=0;window.scrollTo(0,0);
+  ls(KEY,np>1?String(pg/(np-1)):'0');
+}
+function go(n){pg=Math.max(0,Math.min(np-1,n));show();}
+// At the last page Next goes on to the next chapter (or the next book); at the first page Back goes to the end of the previous one
+function leave(href,toEnd){try{var u=document.createElement('a');u.href=href;ls('kpg:'+u.pathname,toEnd?'1':'0');}catch(e){}location.href=href;}
+function nextP(){if(pg<np-1)go(pg+1);else if(dN)leave(dN,false);}
+function prevP(){if(pg>0)go(pg-1);else if(dP)leave(dP,true);}
+function sched(){clearTimeout(tm);tm=setTimeout(function(){lay(true);show();},60);}
+function toId(id){
+  var el=id&&document.getElementById(id);if(!el)return false;
+  var d=el.getBoundingClientRect().left-kp.getBoundingClientRect().left;
+  go(Math.floor((d+2)/(W+G)));return true;
+}
+function closest(n,sel){
+  var m=Element.prototype.matches||Element.prototype.webkitMatchesSelector||Element.prototype.msMatchesSelector;
+  while(n&&n.nodeType===1){if(m.call(n,sel))return n;n=n.parentNode;}
+  return null;
+}
+lay(false);
+var hid=location.hash?decodeURIComponent(location.hash.slice(1)):'';
+if(!(hid&&toId(hid))){
+  var sv=parseFloat(ls(KEY));
+  if(sv>=0&&sv<=1)pg=Math.round(sv*(np-1));
+  show();
+}
+document.addEventListener('click',function(e){
+  var n=e.target,a=closest(n,'a[href^="#"]');
+  if(a&&closest(a,'#kp')){e.preventDefault();toId(decodeURIComponent(a.getAttribute('href').slice(1)));return;}
+  if(closest(n,'a,button,summary,input,#kf,#zb,#zx,.top')||n.tagName==='IMG')return;
+  if(e.clientX/window.innerWidth<0.3)prevP();else nextP();
+});
+bp.addEventListener('click',prevP);
+bn.addEventListener('click',nextP);
+document.getElementById('kfm').addEventListener('click',function(){fs=Math.max(0.9,Math.round((fs-0.1)*10)/10);ls('kfs',String(fs));lay(true);show();});
+document.getElementById('kfp').addEventListener('click',function(){fs=Math.min(2.4,Math.round((fs+0.1)*10)/10);ls('kfs',String(fs));lay(true);show();});
+document.addEventListener('keydown',function(e){
+  var k=e.key;
+  if(k==='ArrowRight'||k==='PageDown'||k===' ')nextP();
+  else if(k==='ArrowLeft'||k==='PageUp')prevP();
+});
+main.addEventListener('scroll',function(){main.scrollLeft=0;main.scrollTop=0;});
+window.addEventListener('resize',sched);window.addEventListener('orientationchange',sched);window.addEventListener('load',sched);
+document.addEventListener('toggle',sched,true);
+kp.addEventListener('load',function(e){if(e.target&&e.target.tagName==='IMG')sched();},true);
+}catch(err){h.className=h.className.replace(/(^|\s)kp(\s|$)/,' ');}
+})();
+</script></body></html>

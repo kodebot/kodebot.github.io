@@ -1,0 +1,609 @@
+<!doctype html>
+<html lang="en-GB"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex,nofollow,noarchive,nosnippet">
+<meta name="referrer" content="no-referrer">
+<title>Cloud Native Spring in Action 14: Configuration and Secrets Management</title>
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/book-digest/style.css">
+<script>
+(function(){var d=document.documentElement,q=location.search,m=null;
+try{var th=localStorage.getItem('theme');if(th=='dark'||th=='light')d.setAttribute('data-theme',th);}catch(e){}
+try{if(/[?&]kindle=1/.test(q)){localStorage.setItem('kmode','1');document.cookie='kmode=1;path=/book-digest;max-age=31536000';}
+else if(/[?&]kindle=0/.test(q)){localStorage.setItem('kmode','0');document.cookie='kmode=0;path=/book-digest;max-age=31536000';}}catch(e){}
+try{m=localStorage.getItem('kmode');}catch(e){}
+if(m===null){var c=document.cookie.match(/(?:^|; )kmode=(\d)/);if(c)m=c[1];}
+if(/[?&]kindle=1/.test(q))m='1';else if(/[?&]kindle=0/.test(q))m='0';
+if(m==='1'||(m!=='0'&&/Kindle|Silk|KF[A-Z]{2,}|Kobo/i.test(navigator.userAgent))){d.className+=' k';d.setAttribute('data-theme','light');}})();
+</script></head><body>
+<div class="top"><a class="btn" href="/book-digest/">&#9776; Index</a><a class="btn" href="/book-digest/cloud-native-spring-in-action/">Contents</a><span class="ttl">Cloud Native Spring In Action</span><span class="sp"></span><a class="btn" href="/book-digest/cloud-native-spring-in-action/cnsa-13-observability-and-monitoring/" aria-label="Previous">&lsaquo; Prev</a><a class="btn" href="/book-digest/cloud-native-spring-in-action/cnsa-15-continuous-delivery-and-gitops/" aria-label="Next">Next &rsaquo;</a><button class="btn" id="th" type="button" title="Switch between light and dark theme">Dark</button><a class="btn" id="kt" href="?kindle=1" title="Page-turning view for e-readers">Kindle</a></div>
+<main>
+<div id="kpn" hidden data-prev="/book-digest/cloud-native-spring-in-action/cnsa-13-observability-and-monitoring/" data-pl="chapter" data-next="/book-digest/cloud-native-spring-in-action/cnsa-15-continuous-delivery-and-gitops/" data-nl="chapter"></div><h1 id="cloud-native-spring-in-action-14-configuration-and-secrets-management">Cloud Native Spring in Action 14: Configuration and Secrets Management</h1>
+<p>Source: Thomas Vitale, <em>Cloud Native Spring in Action</em> (Manning, 2023), chapter 14. Previous: <a href="/book-digest/cloud-native-spring-in-action/cnsa-13-observability-and-monitoring/">Cloud Native Spring in Action 13: Observability and Monitoring</a>. Next: <a href="/book-digest/cloud-native-spring-in-action/cnsa-15-continuous-delivery-and-gitops/">Cloud Native Spring in Action 15: Continuous Delivery and GitOps</a>.</p>
+<div class="callout c-abstract"><div class="callout-title">Takeaways</div><div class="callout-body">
+<ul>
+<li>A release is an <strong>artifact plus its configuration</strong>. On Kubernetes the book swaps Config Service for <strong>ConfigMaps and Secrets</strong> but keeps Config Service working, switched off by default.</li>
+<li>To run Spring Cloud Config in production, it needs <strong>security</strong>, a <strong>refresh broadcast</strong> (Spring Cloud Bus plus the Monitor's webhook) and <strong>encrypted secrets</strong>.</li>
+<li><strong>Mount ConfigMaps as volumes</strong> rather than environment variables: Spring Boot reads <code>/workspace/config</code> automatically, and mounted files update in place.</li>
+<li><strong>Secrets are not secret</strong>: the values are only Base64-encoded. Protecting them is the platform's job (encryption at rest, Sealed Secrets, External Secrets).</li>
+<li><strong>Kustomize</strong> composes manifests, generates hash-named ConfigMaps (so a config change causes a rolling restart) and customises a <strong>base</strong> with per-environment <strong>overlays</strong>.</li>
+</ul>
+</div></div>
+<h2 id="introduction">Introduction</h2>
+<ul>
+<li>Chapter 4 externalised configuration; this chapter prepares it for a production Kubernetes deployment (chapter 15).</li>
+<li>Order: options on Kubernetes and what Config Service still lacks, then ConfigMaps and Secrets (with Spring Cloud Kubernetes), then Kustomize.</li>
+</ul>
+<h2 id="14-1-configuring-applications-on-kubernetes">14.1 Configuring applications on Kubernetes</h2>
+<ul>
+<li>Configuration is anything that changes between deployment environments (15-Factor). The book has used three strategies:</li>
+</ul>
+<table>
+<thead>
+<tr>
+<th>Strategy</th>
+<th>Good for</th>
+<th>Example</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Property files packaged with the app</td>
+<td>documenting supported config, sensible defaults (mostly for development)</td>
+<td><code>application.yml</code></td>
+</tr>
+<tr>
+<td>Environment variables</td>
+<td>values that depend on the platform: profiles, hostnames, service names, ports</td>
+<td>Docker and Kubernetes <code>env</code></td>
+</tr>
+<tr>
+<td>Configuration service</td>
+<td>app-specific values that need persistence, auditing and accountability</td>
+<td>feature flags, pools, timeouts, third-party URLs (Spring Cloud Config)</td>
+</tr>
+</tbody>
+</table>
+<ul>
+<li>Kubernetes adds <strong>ConfigMaps and Secrets</strong>, a good fit for platform-dependent data: Service names, credentials and certificates for platform services, graceful shutdown, logging and monitoring settings. They can complement or replace a configuration service
+<ul>
+<li>Spring Boot supports all these options.</li>
+</ul>
+</li>
+<li>Polar Bookshop uses ConfigMaps and Secrets on Kubernetes. The next three subsections list what Config Service would still need for production.</li>
+</ul>
+<h3 id="14-1-1-securing-the-configuration-server">14.1.1 Securing the configuration server</h3>
+<ul>
+<li>Config Service is still unprotected, but it is a Spring Boot app, so Spring Security applies. Two options:
+<ul>
+<li>the <strong>OAuth2 Client Credentials flow</strong>, designed for service-to-service calls, with an access token;</li>
+<li><strong>HTTP Basic</strong> over HTTPS, with the clients setting <code>spring.cloud.config.username</code> and <code>spring.cloud.config.password</code>.</li>
+</ul>
+</li>
+</ul>
+<h3 id="14-1-2-refreshing-configuration-at-runtime-with-spring-cloud-bus">14.1.2 Refreshing configuration at runtime with Spring Cloud Bus</h3>
+<ul>
+<li>A POST to <code>/actuator/refresh</code> raises a <code>RefreshScopeRefreshedEvent</code>, which reloads <code>@ConfigurationProperties</code> and <code>@RefreshScope</code> beans (chapter 4)
+<ul>
+<li>Calling that on every instance of every app by hand does not scale.</li>
+</ul>
+</li>
+<li><strong>Spring Cloud Bus</strong> broadcasts events to every app linked to it, over AMQP (RabbitMQ) or Kafka, using Spring Cloud Stream (chapter 10).</li>
+<li><strong>Spring Cloud Config Monitor</strong> adds a <code>/monitor</code> endpoint. A <strong>webhook</strong> from GitHub, GitLab or Bitbucket calls it on every push, and Config Service sends the change event over the Bus.</li>
+</ul>
+<p><img src="/book-digest/cloud-native-spring-in-action/img/cnsa-14-bus-refresh.svg" alt="Refresh broadcast with Spring Cloud Bus" loading="lazy" /></p>
+<ul>
+<li>The Bus also works with Consul, Azure Key Vault, AWS Parameter Store or Secrets Manager, and Google Cloud Secret Manager
+<ul>
+<li>Those have no push notifications, so you trigger the refresh yourself or build your own monitor.</li>
+</ul>
+</li>
+</ul>
+<h3 id="14-1-3-managing-secrets-with-spring-cloud-config">14.1.3 Managing secrets with Spring Cloud Config</h3>
+<ul>
+<li>So far passwords have sat unencrypted in property files and environment variables, so they cannot go into version control
+<ul>
+<li>The aim is to keep everything in Git as the single source of truth (a GitOps principle, chapter 15)</li>
+<li>That works only if secrets are encrypted.</li>
+</ul>
+</li>
+<li>Config Server has <code>/encrypt</code> and <code>/decrypt</code> endpoints and supports symmetric or asymmetric keys:
+<ul>
+<li><strong>symmetric</strong>:
+<ul>
+<li>the server decrypts and sends plain values</li>
+<li>That is acceptable if all traffic uses HTTPS</li>
+<li>Alternatively clients decrypt, but then every app needs the key and pays the decryption cost.</li>
+</ul>
+</li>
+<li><strong>asymmetric</strong>: stronger, but key management adds complexity and maintenance.</li>
+</ul>
+</li>
+<li>With that complexity, consider a dedicated secrets manager:
+<ul>
+<li>cloud services through Spring Cloud Azure, AWS or GCP;</li>
+<li><strong>HashiCorp Vault</strong> (open source), used directly through <strong>Spring Vault</strong> or as a Config Server backend.</li>
+</ul>
+</li>
+</ul>
+<h3 id="14-1-4-disabling-spring-cloud-config">14.1.4 Disabling Spring Cloud Config</h3>
+<ul>
+<li>The rest of the book keeps the Config Service code but turns the client off: <code>spring.config.import: &quot;&quot;</code> and <code>spring.cloud.config.enabled: false</code>
+<ul>
+<li>Both can be switched back on, for example when running on Docker.</li>
+</ul>
+</li>
+</ul>
+<h2 id="14-2-using-configmaps-and-secrets-in-kubernetes">14.2 Using ConfigMaps and Secrets in Kubernetes</h2>
+<ul>
+<li>15-Factor keeps code, configuration and credentials separate
+<ul>
+<li>Kubernetes offers one API for configuration (<strong>ConfigMap</strong>) and one for credentials (<strong>Secret</strong>), and Spring Boot supports both natively.</li>
+</ul>
+</li>
+<li>The book's <code>create-cluster.sh</code> starts minikube with the backing services: Keycloak, PostgreSQL, RabbitMQ, Redis and Polar UI.</li>
+</ul>
+<h3 id="14-2-1-configuring-spring-boot-with-configmaps">14.2.1 Configuring Spring Boot with ConfigMaps</h3>
+<ul>
+<li>Kubernetes defines a ConfigMap as an object for <strong>non-confidential</strong> key/value data, used as environment variables, command-line arguments or files in a volume
+<ul>
+<li>Kept in Git with the other manifests, it gives persistence, auditing and accountability.</li>
+</ul>
+</li>
+<li>A ConfigMap can be built from literal pairs, a file or a binary object
+<ul>
+<li>For Spring Boot the easiest is a key named <code>application.yml</code> whose value is the file's content</li>
+<li>Catalog Service's ConfigMap sets three values:</li>
+<li>the greeting;</li>
+<li>the PostgreSQL URL (<code>polar-postgres</code>);</li>
+<li>the Keycloak issuer URI.</li>
+</ul>
+</li>
+<li>Environment variables and arguments have two drawbacks:
+<ul>
+<li>every new property means editing the Deployment;</li>
+<li>a changed ConfigMap is not seen until the Pod is re-created.</li>
+<li><strong>Volumes</strong> avoid both.</li>
+</ul>
+</li>
+</ul>
+<p><img src="/book-digest/cloud-native-spring-in-action/img/cnsa-14-configmap-volume.svg" alt="A ConfigMap mounted as a volume, two shapes" loading="lazy" /></p>
+<ul>
+<li>A mounted volume has one of two shapes:
+<ul>
+<li><strong>embedded property file</strong>:
+<ul>
+<li>the file appears at the mount path. Spring Boot automatically loads files from a <code>config</code> folder next to the executable (or a subfolder)</li>
+<li><code>spring.config.additional-location</code> adds other paths</li>
+</ul>
+</li>
+<li><strong>key/value pairs</strong>: a <strong>config tree</strong>, one file per key containing its value, read with <code>spring.config.import=configtree:&lt;path&gt;</code>.</li>
+</ul>
+</li>
+<li>Buildpacks put the app in <code>/workspace</code>, so mounting at <strong><code>/workspace/config</code></strong> needs no extra settings
+<ul>
+<li>The Deployment keeps only <code>BPL_JVM_THREAD_COUNT</code> and the Spring profile as environment variables, and declares a <code>configMap</code> volume plus a <code>volumeMount</code>.</li>
+</ul>
+</li>
+<li>To verify: <code>kubectl port-forward service/catalog-service 9001:80</code>, then <code>http :9001/</code> returns the Kubernetes greeting.</li>
+</ul>
+<h3 id="14-2-2-storing-sensitive-information-with-secrets-or-not">14.2.2 Storing sensitive information with Secrets (or not)</h3>
+<ul>
+<li>A <strong>Secret</strong> holds passwords, OAuth tokens and SSH keys, used as environment variables or volume files
+<ul>
+<li>It is just like a ConfigMap except the values are usually <strong>Base64-encoded</strong>, a choice made to support binary data</li>
+<li>Base64 is <strong>encoding, not encryption</strong>.</li>
+</ul>
+</li>
+</ul>
+<pre class="hl"><code><span class="gp">$ </span><span class="nb">echo</span><span class="w"> </span><span class="s1">'cGFzc3dvcmQ='</span><span class="w"> </span><span class="p">|</span><span class="w"> </span>base64<span class="w"> </span>--decode
+<span class="go">password</span>
+</code></pre>
+<ul>
+<li>Create one imperatively with <code>kubectl create secret generic test-credentials --from-literal=...</code>; its type is <code>Opaque</code>. Mounted, key/value Secrets become config trees.</li>
+<li>Plain Secrets cannot go into version control. Ways to protect them, which the author assigns to the platform team:</li>
+</ul>
+<table>
+<thead>
+<tr>
+<th>Approach</th>
+<th>What it does</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>etcd encryption at rest</td>
+<td>protects stored Secrets in the cluster; does nothing for Git</td>
+</tr>
+<tr>
+<td>Sealed Secrets (Bitnami)</td>
+<td>you commit an encrypted <code>SealedSecret</code>; the in-cluster controller decrypts it into a normal Secret</td>
+</tr>
+<tr>
+<td>External Secrets</td>
+<td>you commit an <code>ExternalSecret</code> reference; the controller fetches the value from Vault, Azure Key Vault and similar and creates a Secret</td>
+</tr>
+</tbody>
+</table>
+<div class="callout c-note"><div class="callout-title">Version note: External Secrets</div><div class="callout-body">
+<p>The book links <code>external-secrets/kubernetes-external-secrets</code>. That project has since been replaced by the <strong>External Secrets Operator</strong> (<a href="https://external-secrets.io" target="_blank" rel="noopener noreferrer">https://external-secrets.io</a>) (unverified: check the repository's status before use).</p>
+</div></div>
+<ul>
+<li>For more, the author points to chapter 7 of <em>GitOps and Kubernetes</em> (Yuen, Matyushentsev, Ekenstam, Suen; Manning, 2021) and <em>Kubernetes Secrets Management</em> (Soto Bueno, Block; Manning, 2022).</li>
+</ul>
+<h3 id="14-2-3-refreshing-configuration-at-runtime-with-spring-cloud-kubernetes">14.2.3 Refreshing configuration at runtime with Spring Cloud Kubernetes</h3>
+<ul>
+<li>Kubernetes updates <strong>mounted</strong> ConfigMaps and Secrets inside running Pods
+<ul>
+<li>environment variables never change. Spring Boot, however, reads configuration only at start-up. Three ways to refresh:</li>
+</ul>
+</li>
+</ul>
+<table>
+<thead>
+<tr>
+<th>Option</th>
+<th>How</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Rolling restart (the book's choice, via Kustomize)</td>
+<td>restart affected Pods after a change; Pods stay immutable</td>
+</tr>
+<tr>
+<td>Spring Cloud Kubernetes <strong>Configuration Watcher</strong></td>
+<td>a controller watches mounted ConfigMaps and Secrets and calls <code>/actuator/refresh</code> or the Bus</td>
+</tr>
+<tr>
+<td>Spring Cloud Kubernetes <strong>Config Server</strong></td>
+<td>a Spring Cloud Config server that also reads ConfigMaps and Secrets, so Git and Kubernetes share one refresh path</td>
+</tr>
+</tbody>
+</table>
+<ul>
+<li><strong>Spring Cloud Kubernetes</strong>
+<ul>
+<li>integrates Spring Boot with the Kubernetes API</li>
+<li>It implements Spring Cloud's discovery and load-balancing interfaces and loads ConfigMaps and Secrets</li>
+<li>It was built to ease moving Spring Cloud systems onto Kubernetes.</li>
+</ul>
+</li>
+<li>The author advises <strong>against</strong> it in ordinary apps:
+<ul>
+<li><strong>greenfield</strong>: Kubernetes already does discovery and load balancing, and Spring Boot already reads ConfigMaps and Secrets;</li>
+<li><strong>brownfield</strong> (Eureka, Ribbon, Spring Cloud LoadBalancer): prefer refactoring to native Kubernetes features;</li>
+<li>it needs <strong>API server access</strong>, which is a security concern and couples the app to Kubernetes.</li>
+</ul>
+</li>
+<li>Where it fits:
+<ul>
+<li>Spring Cloud Gateway can register routes from Service metadata and choose load-balancing strategies. The <strong>Discovery Server</strong> component limits API access to one place.</li>
+<li><strong>Kubernetes controllers</strong> for admin tasks, such as the Configuration Watcher, which the Spring team built with it.</li>
+</ul>
+</li>
+<li>Configuration Watcher and Config Server ship as images on Docker Hub. You could also build a protected Config Service on top of the Config Server's source.</li>
+</ul>
+<h2 id="14-3-configuration-management-with-kustomize">14.3 Configuration management with Kustomize</h2>
+<ul>
+<li>Real deployments involve many, partly redundant YAML manifests. How do you vary ConfigMap values, image versions, Secrets, volumes or probes per environment?</li>
+<li><strong>Kustomize</strong> is declarative, layers configuration per environment, outputs standard manifests, and is built into <code>kubectl</code>. Alternatives are <strong>ytt</strong> (Carvel) and <strong>Helm</strong>.</li>
+</ul>
+<h3 id="14-3-1-using-kustomize-to-manage-and-configure-spring-boot">14.3.1 Using Kustomize to manage and configure Spring Boot</h3>
+<ul>
+<li>A <strong>Kustomization</strong> (<code>k8s/kustomization.yml</code>) lists <code>resources</code> (<code>deployment.yml</code>, <code>service.yml</code>) so they are handled as one unit
+<ul>
+<li>Apply it with <strong><code>kubectl apply -k k8s</code></strong> (<code>-f</code> is for plain manifests).</li>
+</ul>
+</li>
+<li>Rather than shipping <code>configmap.yml</code>, move its body to <code>k8s/application.yml</code> and let a <strong><code>configMapGenerator</code></strong> build <code>catalog-config</code> from it, with labels
+<ul>
+<li>Kustomize can generate Secrets the same way.</li>
+</ul>
+</li>
+<li>Generated names get a <strong>hash suffix</strong>, such as <code>catalog-config-btcmff5d78</code>
+<ul>
+<li>Changing the input changes the hash, so the Deployment changes and the Pods get a <strong>rolling restart</strong>: one at a time, with no downtime</li>
+<li>That refreshes config without extra components.</li>
+</ul>
+</li>
+</ul>
+<p><img src="/book-digest/cloud-native-spring-in-action/img/cnsa-14-hash-restart.svg" alt="Hash-suffixed ConfigMaps trigger a rolling restart" loading="lazy" /></p>
+<ul>
+<li>Without Kustomize, the mounted file would change but the app would keep returning the old value.</li>
+<li>To reload at runtime instead, set <code>disableNameSuffixHash: true</code> and use something like the Configuration Watcher.</li>
+<li>Follow-ups:
+<ul>
+<li>the Tiltfile switches to <code>k8s_yaml(kustomize('k8s'))</code>;</li>
+<li>the commit stage validates with <code>kustomize build k8s | kubeval --strict -</code>.</li>
+</ul>
+</li>
+</ul>
+<h3 id="14-3-2-managing-configuration-for-multiple-environments">14.3.2 Managing configuration for multiple environments</h3>
+<ul>
+<li>A <strong>base</strong> is a folder with a <code>kustomization.yml</code> composing manifests; it knows nothing of overlays
+<ul>
+<li>An <strong>overlay</strong> is a folder whose <code>kustomization.yml</code> builds on one or more bases and applies <strong>patches</strong></li>
+<li>There is one overlay per environment: development, test, staging, production</li>
+<li>The same release artifacts are used throughout, with no source changes.</li>
+</ul>
+</li>
+</ul>
+<p><img src="/book-digest/cloud-native-spring-in-action/img/cnsa-14-kustomize.svg" alt="Kustomize base and staging overlay" loading="lazy" /></p>
+<ul>
+<li>Placement choices in the book:
+<ul>
+<li>bases in each app's <code>k8s</code> folder, so apps are easy to run locally with or without Tilt;</li>
+<li>overlays in a separate <strong>polar-deployment</strong> repo, which gives one place to deploy the whole system, focused auditing and compliance checks, and fits GitOps (delivery decoupled from deployment).</li>
+<li>Both placements are valid.</li>
+</ul>
+</li>
+</ul>
+<div class="callout c-note"><div class="callout-title">Patches versus templates (book&#x27;s sidebar)</div><div class="callout-body">
+<ul>
+<li><strong>Helm</strong> templates the fields you want to vary (the template files are not valid YAML); untemplated fields cannot change. It is more powerful (complex rollouts and upgrades) but has a steep learning curve and is not declarative.</li>
+<li><strong>Kustomize</strong> patches valid YAML, purely declaratively, built into <code>kubectl</code>. Teams sometimes chain Helm then Kustomize to cover each other's gaps.</li>
+<li><strong>ytt</strong> supports both patches and templates on valid YAML and works on any YAML (GitHub Actions, Ansible, Jenkins). The author rates it highest but it takes more learning.</li>
+</ul>
+</div></div>
+<h3 id="14-3-3-defining-a-configuration-overlay-for-staging">14.3.3 Defining a configuration overlay for staging</h3>
+<ul>
+<li>Create <code>kubernetes/applications/catalog-service/staging/kustomization.yml</code> in polar-deployment
+<ul>
+<li>Its <code>resources</code> entry points at the <strong>remote base</strong> <code>github.com/&lt;user&gt;/catalog-service/k8s?ref=main</code></li>
+<li>A real setup pins a tag or digest (chapter 15); the repos are assumed public.</li>
+</ul>
+</li>
+</ul>
+<h3 id="14-3-4-customising-environment-variables">14.3.4 Customising environment variables</h3>
+<ul>
+<li>A <strong>strategic merge patch</strong> (<code>patch-env.yml</code>) names the Deployment and container and sets <code>SPRING_PROFILES_ACTIVE</code>; it is listed under <code>patchesStrategicMerge</code>
+<ul>
+<li>Keep patches small and focused</li>
+<li>The same approach changes replicas, probes, shutdown timeout, volumes and so on.</li>
+</ul>
+</li>
+</ul>
+<div class="callout c-warning"><div class="callout-title">Book listing slips</div><div class="callout-body">
+<ul>
+<li>Listing 14.11 sets <code>SPRING_PROFILES_ACTIVE</code> to <code>prod</code>, but the text and the later log check expect the <strong>staging</strong> profile.</li>
+<li>Listing 14.12 shows <code>patchesStrategicMerge</code> indented by one space, which would make the YAML invalid.</li>
+</ul>
+</div></div>
+<div class="callout c-warning"><div class="callout-title">Version note: `patchesStrategicMerge` is deprecated</div><div class="callout-body">
+<p>Kustomize v5 deprecates <code>patchesStrategicMerge</code> in favour of the unified <strong><code>patches</code></strong> field, and <code>kustomize edit fix</code> rewrites old files.</p>
+</div></div>
+<pre class="hl"><code><span class="c1"># kustomization.yml (illustrative, current syntax)</span>
+<span class="nt">patches</span><span class="p">:</span>
+<span class="w">  </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">path</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">patch-env.yml</span>
+</code></pre>
+<h3 id="14-3-5-customising-configmaps">14.3.5 Customising ConfigMaps</h3>
+<ul>
+<li>Instead of patching values, use Spring profiles
+<ul>
+<li>Add <code>application-staging.yml</code> (new greeting) to the overlay, and a <code>configMapGenerator</code> entry with the same name <code>catalog-config</code> and <strong><code>behavior: merge</code></strong></li>
+<li>The resulting ConfigMap holds both files, and the staging profile's file wins.</li>
+</ul>
+</li>
+</ul>
+<h3 id="14-3-6-customising-image-name-and-version">14.3.6 Customising image name and version</h3>
+<ul>
+<li>The base uses a local image with no tag (<code>latest</code>)
+<ul>
+<li>Staging pulls from GitHub Container Registry</li>
+<li>Running <code>kustomize edit set image catalog-service=ghcr.io/&lt;user&gt;/catalog-service:latest</code> writes an <code>images</code> entry (<code>name</code>, <code>newName</code>, <code>newTag</code>)</li>
+<li>The user name must be lower case, and the package must be public.</li>
+</ul>
+</li>
+</ul>
+<h3 id="14-3-7-customising-the-number-of-replicas">14.3.7 Customising the number of replicas</h3>
+<ul>
+<li>Staging should test availability, so it runs at least two instances: <code>replicas: - name: catalog-service, count: 2</code>.</li>
+<li>Deploy from the overlay with <code>kubectl apply -k .</code>.
+<ul>
+<li>The logs show the staging profile, and the root endpoint returns the staging greeting.</li>
+<li><code>/books</code> is empty because the <code>testdata</code> profile is off.</li>
+</ul>
+</li>
+<li>Kubernetes tries to place replicas on different nodes, so one node failing leaves the app up; <code>kubectl get pod -o wide</code> shows placement. minikube has one node, so both replicas share it.</li>
+<li>Editing <code>application-staging.yml</code> and re-applying shows Pods restarting one after another (<code>kubectl get pods -l app=catalog-service --watch</code>).</li>
+</ul>
+<h2 id="summary-points">Summary points</h2>
+<ul>
+<li>Secure a Config Server with Spring Security, for example HTTP Basic.</li>
+<li><code>/actuator/refresh</code> reloads configuration. Spring Cloud Bus broadcasts the refresh, and Config Monitor's <code>/monitor</code> webhook automates it on every push.</li>
+<li>Secrets management is critical and dangerous to get wrong. Options:
+<ul>
+<li>Spring Cloud Config encryption (symmetric or asymmetric keys);</li>
+<li>cloud secret managers via Spring Cloud Azure, AWS or GCP;</li>
+<li>HashiCorp Vault, used directly or as a Config Server backend.</li>
+</ul>
+</li>
+<li>On Kubernetes, use ConfigMaps for non-sensitive data and Secrets for sensitive data. Mounting them as volumes is preferred, and Spring Boot supports it natively.</li>
+<li>Secrets are not encrypted by default, so keep them out of Git. The platform protects them, for example with Sealed Secrets.</li>
+<li>Kustomize manages, configures and upgrades apps
+<ul>
+<li>Generators build ConfigMaps and Secrets and trigger rolling restarts on change</li>
+<li>Overlays patch bases: environment variables, ConfigMaps, images and replicas.</li>
+</ul>
+</li>
+</ul>
+<details class="callout c-note"><summary>Terms to carry forward</summary><div class="callout-body">
+<ul>
+<li><strong>ConfigMap, Secret, Base64, config tree, <code>/workspace/config</code>, <code>spring.config.import=configtree:</code></strong>.</li>
+<li><strong>Spring Cloud Bus, Config Monitor, <code>/monitor</code>, webhook, <code>RefreshScopeRefreshedEvent</code></strong>.</li>
+<li><strong><code>/encrypt</code>, <code>/decrypt</code>, HashiCorp Vault, Spring Vault, Sealed Secrets, External Secrets</strong>.</li>
+<li><strong>Spring Cloud Kubernetes, Configuration Watcher, Kubernetes Config Server, Discovery Server</strong>.</li>
+<li><strong>Kustomize, Kustomization, <code>-k</code>, <code>configMapGenerator</code>, hash suffix, base, overlay, strategic merge patch, <code>behavior: merge</code>, <code>images</code>, <code>replicas</code></strong>.</li>
+<li><strong>Helm, ytt, patches versus templates</strong>.</li>
+</ul>
+</div></details>
+<h2 id="q-a">Q&amp;A</h2>
+<h2 id="source">Source</h2>
+<ul>
+<li>Thomas Vitale, <em>Cloud Native Spring in Action</em> (Manning Publications, 2023, ISBN 9781617298424), chapter 14: <a href="https://learning.oreilly.com/library/view/cloud-native-spring/9781617298424/OEBPS/Text/14.htm" target="_blank" rel="noopener noreferrer">https://learning.oreilly.com/library/view/cloud-native-spring/9781617298424/OEBPS/Text/14.htm</a></li>
+<li>Spring Security:
+<ul>
+<li><a href="https://spring.io/projects/spring-security" target="_blank" rel="noopener noreferrer">https://spring.io/projects/spring-security</a></li>
+<li>Spring Cloud Config: <a href="https://spring.io/projects/spring-cloud-config" target="_blank" rel="noopener noreferrer">https://spring.io/projects/spring-cloud-config</a></li>
+<li>Spring Cloud Bus: <a href="https://spring.io/projects/spring-cloud-bus" target="_blank" rel="noopener noreferrer">https://spring.io/projects/spring-cloud-bus</a></li>
+<li>Spring Vault: <a href="https://spring.io/projects/spring-vault" target="_blank" rel="noopener noreferrer">https://spring.io/projects/spring-vault</a></li>
+<li>Spring Cloud Kubernetes: <a href="https://spring.io/projects/spring-cloud-kubernetes" target="_blank" rel="noopener noreferrer">https://spring.io/projects/spring-cloud-kubernetes</a></li>
+</ul>
+</li>
+<li>HashiCorp Vault: <a href="https://www.vaultproject.io" target="_blank" rel="noopener noreferrer">https://www.vaultproject.io</a></li>
+<li>Kubernetes ConfigMap: <a href="https://kubernetes.io/docs/concepts/configuration/configmap" target="_blank" rel="noopener noreferrer">https://kubernetes.io/docs/concepts/configuration/configmap</a> ; Secret: <a href="https://kubernetes.io/docs/concepts/configuration/secret" target="_blank" rel="noopener noreferrer">https://kubernetes.io/docs/concepts/configuration/secret</a></li>
+<li>Sealed Secrets:
+<ul>
+<li><a href="https://github.com/bitnami-labs/sealed-secrets" target="_blank" rel="noopener noreferrer">https://github.com/bitnami-labs/sealed-secrets</a></li>
+<li>Kubernetes External Secrets (as linked by the book): <a href="https://github.com/external-secrets/kubernetes-external-secrets" target="_blank" rel="noopener noreferrer">https://github.com/external-secrets/kubernetes-external-secrets</a></li>
+<li>External Secrets Operator: <a href="https://external-secrets.io" target="_blank" rel="noopener noreferrer">https://external-secrets.io</a></li>
+</ul>
+</li>
+<li>Kustomize: <a href="https://kustomize.io" target="_blank" rel="noopener noreferrer">https://kustomize.io</a> ; Helm: <a href="https://helm.sh" target="_blank" rel="noopener noreferrer">https://helm.sh</a> ; ytt: <a href="https://carvel.dev/ytt" target="_blank" rel="noopener noreferrer">https://carvel.dev/ytt</a></li>
+<li><code>patchesStrategicMerge</code> deprecation and <code>kustomize edit fix</code>: <a href="https://nickjanetakis.com/blog/replace-kustomize-commonlabels-patchesstrategicmerge-and-patchesjson6902" target="_blank" rel="noopener noreferrer">https://nickjanetakis.com/blog/replace-kustomize-commonlabels-patchesstrategicmerge-and-patchesjson6902</a></li>
+<li>Book code: <a href="https://github.com/ThomasVitale/cloud-native-spring-in-action" target="_blank" rel="noopener noreferrer">https://github.com/ThomasVitale/cloud-native-spring-in-action</a></li>
+<li>Own-words summary, read in O'Reilly online
+<ul>
+<li>the Base64 command and one Kustomize fragment shown as illustrations, not listings. Figures 14.1, 14.2, 14.3 and 14.4 redrawn (14.3 and 14.4 combined)</li>
+<li>the hash-and-restart diagram drawn from section 14.3.1.</li>
+</ul>
+</li>
+</ul>
+<h2 id="related">Related</h2>
+<ul>
+<li><a href="/book-digest/cloud-native-spring-in-action/cnsa-13-observability-and-monitoring/">Cloud Native Spring in Action 13: Observability and Monitoring</a></li>
+<li><a href="/book-digest/cloud-native-spring-in-action/cnsa-15-continuous-delivery-and-gitops/">Cloud Native Spring in Action 15: Continuous Delivery and GitOps</a></li>
+<li><a href="/book-digest/cloud-native-spring-in-action/cnsa-04-externalized-configuration-management/">Cloud Native Spring in Action 4: Externalised Configuration Management</a></li>
+<li><a href="/book-digest/cloud-native-spring-in-action/cnsa-07-kubernetes-fundamentals-for-spring-boot/">Cloud Native Spring in Action 7: Kubernetes Fundamentals for Spring Boot</a></li>
+</ul>
+<nav class="pager"><a href="/book-digest/cloud-native-spring-in-action/cnsa-13-observability-and-monitoring/">&larr; Cloud Native Spring in Action 13: Observability and Monitoring</a><a href="/book-digest/cloud-native-spring-in-action/">Contents</a><a href="/book-digest/cloud-native-spring-in-action/cnsa-15-continuous-delivery-and-gitops/">Cloud Native Spring in Action 15: Continuous Delivery and GitOps &rarr;</a></nav></main>
+<style>
+main img{cursor:zoom-in}
+#zb{position:fixed;inset:0;background:rgba(0,0,0,.92);z-index:9999;display:none;touch-action:none;overflow:hidden}
+#zb img{position:absolute;left:0;top:0;transform-origin:0 0;max-width:none;background:#fff;border-radius:6px;user-select:none;-webkit-user-drag:none;cursor:grab}
+#zx{position:fixed;top:10px;right:12px;z-index:10000;display:none;font:600 15px system-ui;color:#fff;background:rgba(255,255,255,.18);border:0;border-radius:20px;padding:8px 14px}
+</style>
+<div id="zb"></div><button id="zx" aria-label="Close">Close</button>
+<script>
+(function(){
+var zb=document.getElementById('zb'),zx=document.getElementById('zx'),im=null,s=1,x=0,y=0,mn=1,P={},d0=0,s0=1,last=0,moved=false;
+function ap(){im.style.transform='translate('+x+'px,'+y+'px) scale('+s+')';}
+function fit(){var W=zb.clientWidth,H=zb.clientHeight,w=im.naturalWidth||W,h=im.naturalHeight||H;mn=Math.min(W/w,H/h,1);im.style.width=w+'px';im.style.height=h+'px';s=mn;x=(W-w*s)/2;y=(H-h*s)/2;ap();}
+function clamp(){var W=zb.clientWidth,H=zb.clientHeight,w=im.naturalWidth*s,h=im.naturalHeight*s;x=w<=W?(W-w)/2:Math.min(0,Math.max(W-w,x));y=h<=H?(H-h)/2:Math.min(0,Math.max(H-h,y));}
+function zoomAt(cx,cy,ns){ns=Math.max(mn,Math.min(ns,mn*8));x=cx-(cx-x)*ns/s;y=cy-(cy-y)*ns/s;s=ns;clamp();ap();}
+function open(src,alt){im=new Image();im.alt=alt||'';im.draggable=false;zb.innerHTML='';zb.appendChild(im);zb.style.display='block';zx.style.display='block';document.body.style.overflow='hidden';im.onload=fit;im.src=src;if(im.complete&&im.naturalWidth)fit();}
+function close(){zb.style.display='none';zx.style.display='none';zb.innerHTML='';document.body.style.overflow='';P={};}
+document.addEventListener('click',function(e){var t=e.target;if(t.tagName==='IMG'&&t.closest('main')&&zb.style.display!=='block'){e.preventDefault();open(t.currentSrc||t.src,t.alt);}});
+zx.addEventListener('click',close);
+document.addEventListener('keydown',function(e){if(e.key==='Escape')close();});
+zb.addEventListener('wheel',function(e){e.preventDefault();zoomAt(e.clientX,e.clientY,s*(e.deltaY<0?1.15:1/1.15));},{passive:false});
+zb.addEventListener('pointerdown',function(e){zb.setPointerCapture(e.pointerId);P[e.pointerId]={x:e.clientX,y:e.clientY};moved=false;var k=Object.keys(P);if(k.length===2){var a=P[k[0]],b=P[k[1]];d0=Math.hypot(a.x-b.x,a.y-b.y);s0=s;}});
+zb.addEventListener('pointermove',function(e){if(!P[e.pointerId])return;var k=Object.keys(P),o=P[e.pointerId];if(k.length===1){x+=e.clientX-o.x;y+=e.clientY-o.y;if(Math.abs(e.clientX-o.x)+Math.abs(e.clientY-o.y)>2)moved=true;P[e.pointerId]={x:e.clientX,y:e.clientY};clamp();ap();}else if(k.length===2){P[e.pointerId]={x:e.clientX,y:e.clientY};var a=P[k[0]],b=P[k[1]];moved=true;zoomAt((a.x+b.x)/2,(a.y+b.y)/2,s0*Math.hypot(a.x-b.x,a.y-b.y)/d0);}});
+function up(e){if(!P[e.pointerId])return;var wasOne=Object.keys(P).length===1;delete P[e.pointerId];if(wasOne&&!moved){var n=Date.now();if(n-last<300){zoomAt(e.clientX,e.clientY,s>mn*1.5?mn:mn*3);last=0;}else last=n;}}
+zb.addEventListener('pointerup',up);zb.addEventListener('pointercancel',function(e){delete P[e.pointerId];});
+})();
+</script>
+<script>
+(function(){var d=document.documentElement,b=document.getElementById('th');if(!b)return;
+var mq=window.matchMedia?matchMedia('(prefers-color-scheme: dark)'):null;
+function cur(){return d.getAttribute('data-theme')||(mq&&mq.matches?'dark':'light');}
+function lab(){b.textContent=cur()==='dark'?'Light':'Dark';}
+b.addEventListener('click',function(){var n=cur()==='dark'?'light':'dark';d.setAttribute('data-theme',n);try{localStorage.setItem('theme',n);}catch(e){}lab();});
+if(mq&&mq.addEventListener)mq.addEventListener('change',lab);lab();})();
+</script>
+<script>
+(function(){
+var h=document.documentElement;
+if(!/(^|\s)k(\s|$)/.test(h.className))return;
+try{
+var main=document.querySelector('main');if(!main)return;
+var G=32,W=0,PH=0,pg=0,np=1,fs=1.25,KEY='kpg:'+location.pathname,tm=null;
+function ls(k,v){try{if(v===undefined)return localStorage.getItem(k);localStorage.setItem(k,v);}catch(e){}return null;}
+var s0=parseFloat(ls('kfs'));if(s0>0.8&&s0<2.6)fs=s0;
+var kpn=main.querySelector('#kpn'),dP=kpn?kpn.getAttribute('data-prev'):'',dN=kpn?kpn.getAttribute('data-next'):'',lP=kpn?kpn.getAttribute('data-pl'):'',lN=kpn?kpn.getAttribute('data-nl'):'';
+var kp=document.createElement('div');kp.id='kp';
+while(main.firstChild)kp.appendChild(main.firstChild);
+main.appendChild(kp);
+var f=document.createElement('div');f.id='kf';
+// One bar at the top, so the whole screen below it is for reading: the site's own links (Index, Contents) first, then the page controls
+var nav='',tl=document.querySelectorAll('.top a.btn');
+for(var t=0;t<tl.length;t++){if(tl[t].id==='kt'||tl[t].getAttribute('aria-label'))continue;nav+='<a href="'+tl[t].getAttribute('href')+'">'+(tl[t].textContent||'').replace(/^\s*\u2630\s*/,'')+'</a>';}
+f.innerHTML=nav+'<button id="kfm" type="button">A&minus;</button><button id="kfp" type="button">A+</button><button id="kpv" type="button">&lsaquo; Back</button><span id="kn">1 / 1</span><button id="knx" type="button">Next &rsaquo;</button><a href="?kindle=0">Exit</a>';
+main.parentNode.insertBefore(f,main);
+h.className+=' kp';
+var kn=document.getElementById('kn'),bp=document.getElementById('kpv'),bn=document.getElementById('knx');
+function lay(keep){
+  var fr=np>1?pg/(np-1):0;
+  document.body.style.height=window.innerHeight+'px';
+  document.body.style.fontSize=fs+'em';
+  var cs=getComputedStyle(main);
+  W=Math.floor(main.clientWidth-parseFloat(cs.paddingLeft)-parseFloat(cs.paddingRight));
+  PH=Math.floor(main.clientHeight-parseFloat(cs.paddingTop)-parseFloat(cs.paddingBottom));
+  if(W<100||PH<100)return;
+  kp.style.width=W+'px';kp.style.height=PH+'px';
+  kp.style.webkitColumnWidth=W+'px';kp.style.columnWidth=W+'px';
+  kp.style.webkitColumnGap=G+'px';kp.style.columnGap=G+'px';
+  var im=kp.getElementsByTagName('img');
+  for(var i=0;i<im.length;i++)im[i].style.maxHeight=(PH-12)+'px';
+  var r0=kp.getBoundingClientRect().left,le=kp.lastElementChild,rt=le?le.getBoundingClientRect().right-r0:0;
+  var w=Math.max(kp.scrollWidth,rt);
+  np=Math.max(1,Math.ceil((w+G-4)/(W+G)));
+  pg=keep===false?pg:Math.round(fr*(np-1));
+  pg=Math.max(0,Math.min(np-1,pg));
+}
+function show(){
+  var tx='translateX('+(-pg*(W+G))+'px)';
+  kp.style.webkitTransform=tx;kp.style.transform=tx;
+  kn.textContent=(pg+1)+' / '+np;
+  bp.disabled=pg<=0&&!dP;bn.disabled=pg>=np-1&&!dN;
+  bp.innerHTML=(pg<=0&&dP)?'&lsaquo; Previous '+lP:'&lsaquo; Back';
+  bn.innerHTML=(pg>=np-1&&dN)?'Next '+lN+' &rsaquo;':'Next &rsaquo;';
+  main.scrollLeft=0;main.scrollTop=0;window.scrollTo(0,0);
+  ls(KEY,np>1?String(pg/(np-1)):'0');
+}
+function go(n){pg=Math.max(0,Math.min(np-1,n));show();}
+// At the last page Next goes on to the next chapter (or the next book); at the first page Back goes to the end of the previous one
+function leave(href,toEnd){try{var u=document.createElement('a');u.href=href;ls('kpg:'+u.pathname,toEnd?'1':'0');}catch(e){}location.href=href;}
+function nextP(){if(pg<np-1)go(pg+1);else if(dN)leave(dN,false);}
+function prevP(){if(pg>0)go(pg-1);else if(dP)leave(dP,true);}
+function sched(){clearTimeout(tm);tm=setTimeout(function(){lay(true);show();},60);}
+function toId(id){
+  var el=id&&document.getElementById(id);if(!el)return false;
+  var d=el.getBoundingClientRect().left-kp.getBoundingClientRect().left;
+  go(Math.floor((d+2)/(W+G)));return true;
+}
+function closest(n,sel){
+  var m=Element.prototype.matches||Element.prototype.webkitMatchesSelector||Element.prototype.msMatchesSelector;
+  while(n&&n.nodeType===1){if(m.call(n,sel))return n;n=n.parentNode;}
+  return null;
+}
+lay(false);
+var hid=location.hash?decodeURIComponent(location.hash.slice(1)):'';
+if(!(hid&&toId(hid))){
+  var sv=parseFloat(ls(KEY));
+  if(sv>=0&&sv<=1)pg=Math.round(sv*(np-1));
+  show();
+}
+document.addEventListener('click',function(e){
+  var n=e.target,a=closest(n,'a[href^="#"]');
+  if(a&&closest(a,'#kp')){e.preventDefault();toId(decodeURIComponent(a.getAttribute('href').slice(1)));return;}
+  if(closest(n,'a,button,summary,input,#kf,#zb,#zx,.top')||n.tagName==='IMG')return;
+  if(e.clientX/window.innerWidth<0.3)prevP();else nextP();
+});
+bp.addEventListener('click',prevP);
+bn.addEventListener('click',nextP);
+document.getElementById('kfm').addEventListener('click',function(){fs=Math.max(0.9,Math.round((fs-0.1)*10)/10);ls('kfs',String(fs));lay(true);show();});
+document.getElementById('kfp').addEventListener('click',function(){fs=Math.min(2.4,Math.round((fs+0.1)*10)/10);ls('kfs',String(fs));lay(true);show();});
+document.addEventListener('keydown',function(e){
+  var k=e.key;
+  if(k==='ArrowRight'||k==='PageDown'||k===' ')nextP();
+  else if(k==='ArrowLeft'||k==='PageUp')prevP();
+});
+main.addEventListener('scroll',function(){main.scrollLeft=0;main.scrollTop=0;});
+window.addEventListener('resize',sched);window.addEventListener('orientationchange',sched);window.addEventListener('load',sched);
+document.addEventListener('toggle',sched,true);
+kp.addEventListener('load',function(e){if(e.target&&e.target.tagName==='IMG')sched();},true);
+}catch(err){h.className=h.className.replace(/(^|\s)kp(\s|$)/,' ');}
+})();
+</script></body></html>

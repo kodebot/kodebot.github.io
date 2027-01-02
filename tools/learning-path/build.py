@@ -3,7 +3,7 @@
 Edit the .txt files here (one line per session: title | read | do | question | key points | expected result), then run:
     python3 tools/learning-path/build.py
 It stops if a linked digest chapter does not exist."""
-import html, pathlib, re, shutil, sys
+import hashlib, html, pathlib, re, shutil, sys
 HERE = pathlib.Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 SITE = 'https://kodebot.com'
@@ -321,15 +321,18 @@ HEAD = '''<!doctype html>
 <link rel="alternate" type="text/plain" title="Plain text for AI tools" href="plan.txt">
 <title>{title}</title>
 <link rel="icon" href="/favicon.svg" type="image/svg+xml">
-<link rel="stylesheet" href="/learning-path/style.css">
+<link rel="stylesheet" href="/learning-path/style.css?v=VER">
 <script>try{{var t=localStorage.getItem('theme');if(t=='dark'||t=='light')document.documentElement.setAttribute('data-theme',t)}}catch(e){{}}</script>
 </head><body>
 <div class="top"><a class="btn" href="/learning-path/">&#9776; Plan</a><span class="ttl">{title}</span><span class="sp"></span>{nav}<button class="btn" id="th" type="button">Dark</button></div>
 <main>
 '''
 FOOT = '''
-</main><script src="/learning-path/page.js"></script></body></html>
+</main><script src="/learning-path/page.js?v=VER"></script></body></html>
 '''
+# a new address whenever the style or script changes, so browsers don't keep an old copy
+VER = hashlib.sha1((HERE / 'style.css').read_bytes() + (HERE / 'page.js').read_bytes()).hexdigest()[:8]
+HEAD, FOOT = HEAD.replace('VER', VER), FOOT.replace('VER', VER)
 def share(p, what):
     return f'''<div class="share"><strong>{what}</strong><p class="pt">{html.escape(p)}</p><button class="btn cp" type="button" data-p="{html.escape(p)}">Copy prompt</button> <a class="txt" href="plan.txt">Plain text for AI tools</a></div>\n'''
 

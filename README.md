@@ -155,3 +155,4 @@ It is served at `/learning-path/`, carries `noindex`, and is linked from nowhere
 for an AI tutor, so its link can be given to any AI; `plan.txt` beside each page is the same text without HTML.
 To change a session, edit its line in `tools/learning-path/<topic>.txt`, run `python3 tools/learning-path/build.py`, commit and push.
 The build stops if a linked digest chapter does not exist.
+Videos are in `tools/learning-path/videos.txt`, one line each, tied to a session by its name.

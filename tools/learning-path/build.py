@@ -119,6 +119,16 @@ mise can also install the other tools in this topic. Use a personal GitLab proje
 MAIN = sum(1 for t in T if t[3])
 TITLES = {}
 
+def videos():
+    """videos.txt: topic address | session name it goes before | * if first choice | title | YouTube id or list=id | why"""
+    out = []
+    for l in (HERE / 'videos.txt').read_text().splitlines():
+        if not l.strip(): continue
+        slug, ses, star, title, vid, why = [c.strip() for c in l.split('|')]
+        out.append(dict(slug=slug, ses=ses, star=bool(star), title=title, vid=vid, why=why,
+                        url='https://www.youtube.com/' + (f'playlist?{vid}' if vid.startswith('list=') else f'watch?v={vid}')))
+    return out
+
 def inline(s):
     s = html.escape(s, quote=False)
     keep = []
@@ -334,6 +344,7 @@ def main():
     OUT.mkdir(parents=True)
     for f in ('style.css', 'page.js'): shutil.copy(HERE / f, OUT / f)
     n, idx, total = 1, [], []
+    V = videos()
     for k, (file, slug, title, core, goal, fits, env) in enumerate(T, 1):
         rows = [[c.strip() for c in l.split('|')] for l in (HERE / f'{file}.txt').read_text().splitlines() if l.strip()]
         assert all(len(r) == 6 for r in rows), file
@@ -347,9 +358,13 @@ def main():
         B = [f'<h1>{k}. {title}</h1><p>{lead}</p>', share(prompt(url), 'Learn this with any AI: copy this prompt'), '<h2 id="contents">Sessions at a glance</h2><ol class="toc" start="%d">' % first,
              ''.join(f'<li><a href="#s{n+i}">{inline(r[0])}</a></li>' for i, r in enumerate(rows)), '</ol>', md(top), '<h2 id="sessions">Sessions</h2>']
         X = [f'# {k}. {title}', lead, f'Web page: {url}', top, '## Sessions']
+        names = {r[0]: first + i for i, r in enumerate(rows)}
+        for v in V:
+            if v['slug'] == slug: v['n'] = names[v['ses']]; v['topic'] = f'{k}. {title}'
         for r in rows:
             name, rd, do, q, key, exp = r
             R = reads(rd) or ['Nothing new. Work from memory.']
+            R += [f"Video, for a day away from the desk: [{v['title']}]({v['url']})" for v in V if v.get('n') == n]
             B.append(f'''<section class="ses" id="s{n}"><h3><label><input type="checkbox" data-s="{n}"> {n}. {inline(name)}</label></h3>
 <p><strong>Read:</strong></p><ul>{"".join(f"<li>{inline(x)}</li>" for x in R)}</ul>
 <p><strong>Do, then break:</strong> {inline(do)}</p>
@@ -366,6 +381,21 @@ def main():
     su = f'{SITE}/learning-path/setup/'
     p = f'Open {su} and help me set up this practice environment one step at a time. Follow its section "Guide for the AI tutor". If you cannot open the page, try {su}plan.txt, and if that fails too, tell me instead of guessing.'
     write('setup', '0. Safe practice setup', f'<h1>0. Safe practice setup on a Mac</h1>{share(p, "Set this up with any AI: copy this prompt")}{md(SETUP)}', '# 0. Safe practice setup on a Mac\n\n' + SETUP)
+    assert all('n' in v for v in V), 'video with an unknown topic'
+    assert [v['n'] for v in V] == sorted(v['n'] for v in V), 'videos out of order'
+    intro = ('For days away from the desk. They are in the same order as the plan, so watch the next one without a tick. A video can take the place of the reading for its session; do the practical part later. '
+             'A star marks the one to watch if there is time for only one in a topic.\n\nAfterwards, explain the main idea aloud for two minutes, without notes. On a day with no wish to learn, rest and carry on another day.')
+    care = 'These were chosen by title, description and speaker, not watched in full. Where a video and the official documentation disagree, trust the documentation.'
+    vb, vx, last_t = [], [], None
+    for i, v in enumerate(V, 1):
+        if v['topic'] != last_t:
+            if last_t: vb.append('</ul>')
+            last_t = v['topic']; vb.append(f"<h2>{html.escape(last_t)}</h2><ul class=\"vids\">"); vx.append(f'## {last_t}')
+        star = '&#9733; ' if v['star'] else ''
+        vb.append(f"<li><label><input type=\"checkbox\" data-s=\"v-{v['vid']}\" aria-label=\"Watched video {i}\"> {i}.</label> {star}<a href=\"{v['url']}\">{html.escape(v['title'])}</a><small>{html.escape(v['why'])} <a href=\"/learning-path/{v['slug']}/#s{v['n']}\">Session {v['n']}: {html.escape(v['ses'])}</a></small></li>")
+        vx.append(f"{i}. {'(first choice) ' if v['star'] else ''}{v['title']}: {v['url']}\n   {v['why']} Goes with session {v['n']}, {v['ses']}.")
+    vb.append('</ul>')
+    write('videos', 'Videos', f'<h1>Videos for days away from the desk</h1>{md(intro)}' + '\n'.join(vb) + f'<p class="muted">{care}</p>', '# Videos for days away from the desk\n\n' + intro + '\n\n' + '\n\n'.join(vx) + '\n\n' + care)
     iu = f'{SITE}/learning-path/'
     lead = f'The goal is to know each technology well enough to **judge a design or a piece of code, find the cause of a failure and explain it clearly**. The main plan has {main_n} one-hour sessions, about {main_w} weeks at five a week, one topic at a time. Two later topics add {later_n} more.'
     ip = f'Open {iu} and use it as my study plan. Ask which topic and session I am on, then open that topic\'s page and follow its section "Guide for the AI tutor". If you cannot open the pages, tell me instead of guessing what they say.'
@@ -373,8 +403,8 @@ def main():
         f'<li><a href="/learning-path/{s}/">{k}. {t}</a><small>Sessions {a} to {b}, {w} <span class="pg" data-a="{a}" data-b="{b}"></span></small><small>{html.escape(g)}</small></li>' for k, s, t, w, a, b, g, m in idx if m == c)
     def text(x): return f'- {x[0]}. {x[2]}, sessions {x[4]} to {x[5]}, {x[3]}: {iu}{x[1]}/ (plain text: {iu}{x[1]}/plan.txt)'
     lis = '<li><a href="/learning-path/setup/">0. Safe practice setup on a Mac</a><small>One session, before the rest</small></li>' + items(True)
-    write('', 'Learning path', f'<h1>Learning path</h1>{md(lead)}{share(ip, "Learn with any AI: copy this prompt")}<h2 id="topics">Main plan, in order</h2><ul class="books">{lis}</ul><h2 id="later">Later, in any order</h2><ul class="books">{items(False)}</ul>{md(ROUTINE)}{md(LEARNER)}<p class="muted">Ticks are kept only in this browser. Every page also has a plain-text copy at <code>plan.txt</code>.</p>',
-          '# Learning path\n\n' + lead + '\n\n## Main plan, in order\n\n' + f'- 0. Safe practice setup on a Mac: {su}\n' + '\n'.join(text(x) for x in idx if x[7]) + '\n\n## Later, in any order\n\n' + '\n'.join(text(x) for x in idx if not x[7]) + '\n\n' + ROUTINE + '\n\n' + LEARNER)
+    write('', 'Learning path', f'<h1>Learning path</h1>{md(lead)}{share(ip, "Learn with any AI: copy this prompt")}<h2 id="topics">Main plan, in order</h2><ul class="books">{lis}</ul><h2 id="later">Later, in any order</h2><ul class="books">{items(False)}</ul><h2 id="videos">Away from the desk</h2><ul class="books"><li><a href="/learning-path/videos/">Videos, in plan order</a><small>{len(V)} videos to watch when sitting at a desk is not possible</small></li></ul>{md(ROUTINE)}{md(LEARNER)}<p class="muted">Ticks are kept only in this browser. Every page also has a plain-text copy at <code>plan.txt</code>.</p>',
+          '# Learning path\n\n' + lead + '\n\n## Main plan, in order\n\n' + f'- 0. Safe practice setup on a Mac: {su}\n' + '\n'.join(text(x) for x in idx if x[7]) + '\n\n## Later, in any order\n\n' + '\n'.join(text(x) for x in idx if not x[7]) + f'\n\n## Away from the desk\n\n- Videos, in plan order: {iu}videos/ (plain text: {iu}videos/plan.txt)\n\n' + ROUTINE + '\n\n' + LEARNER)
     dst = ROOT / 'docs/learning-path'
     if dst.exists(): shutil.rmtree(dst)
     shutil.copytree(OUT, dst)
